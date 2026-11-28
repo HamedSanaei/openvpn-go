@@ -312,13 +312,24 @@ reset and reconnect. An isolated pacing-only experiment preserved the
 connection and showed delayed gateway responses across a handoff.
 [Wire draft §7.2.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-7.2.4)
 
-The final Direct TCP run with a configured two-second interval verified
-ten consecutive rekeys and eleven gateway echoes in one connection.
-It exercised rollover from key ID 7 to 1. The observed spacing includes
-time for the peer to activate each key. All 37 provided Proton profiles
-passed offline import with the original trust material. The qualification
-covers the tested client-facing samples and records successful echoes
-across each transition. Some attempts during transitions went unanswered.
+All 37 provided Proton profiles passed offline import with the original
+trust material. The final live tests used one selected export and remote
+per group and transport. After authenticating the peer on each new key,
+the probe verified a fresh gateway echo.
+
+| Live sample | Configured interval | Verified rekeys | Connections |
+|---|---:|---:|---:|
+| Direct TCP | 2 seconds | 10 | 1 |
+| Direct TCP | 10 seconds | 3 | 1 |
+| Direct UDP | 2 seconds | 3 | 1 |
+| Country TCP | 2 seconds | 3 | 1 |
+| Secure Core TCP | 2 seconds | 3 | 1 |
+
+The ten-rekey run exercised rollover from key ID 7 to 1. The observed
+spacing includes time for the peer to activate each key. Some echo
+attempts during transitions went unanswered. A separate Direct TCP
+test preserved the imported `reneg-sec 0` and verified gateway traffic
+before and after an intentional transport interruption.
 
 ~~~sh
 OVPN_EXTERNAL_PROFILE="$VPN_PROFILE" \
