@@ -188,15 +188,17 @@ func (c *Client) recordAttempt(report AttemptReport) {
 // RekeyReport identifies a completed soft-reset attempt without peer data.
 // A nonzero Code indicates that the attempt did not install data keys.
 type RekeyReport struct {
-	Generation    uint64        `json:"generation"`
-	KeyID         uint8         `json:"key_id"`
-	PeerInitiated bool          `json:"peer_initiated"`
-	KeyUsage      bool          `json:"key_usage_triggered,omitempty"`
-	Started       time.Time     `json:"started"`
-	Duration      time.Duration `json:"duration_ns"`
-	AdmissionWait time.Duration `json:"admission_wait_ns,omitempty"`
-	Phase         AttemptPhase  `json:"phase"`
-	Code          ErrorCode     `json:"code,omitempty"`
+	Generation    uint64 `json:"generation"`
+	KeyID         uint8  `json:"key_id"`
+	PeerInitiated bool   `json:"peer_initiated"`
+	KeyUsage      bool   `json:"key_usage_triggered,omitempty"`
+	// PeerDataReceived is set after an authenticated packet arrives on this key.
+	PeerDataReceived bool          `json:"peer_data_received,omitempty"`
+	Started          time.Time     `json:"started"`
+	Duration         time.Duration `json:"duration_ns"`
+	AdmissionWait    time.Duration `json:"admission_wait_ns,omitempty"`
+	Phase            AttemptPhase  `json:"phase"`
+	Code             ErrorCode     `json:"code,omitempty"`
 }
 
 // GenerationReport uses connection-local packet and plaintext byte counters.
@@ -302,7 +304,7 @@ func appendRekeyReports(reports []RekeyReport, active *connection) []RekeyReport
 	if reporter, ok := active.link.(interface{ RekeyResults() []session.RekeyResult }); ok {
 		for _, result := range reporter.RekeyResults() {
 			report := RekeyReport{Generation: active.generation, KeyID: result.KeyID, PeerInitiated: result.PeerInitiated,
-				KeyUsage: result.KeyUsage, Started: result.Started, Duration: result.Duration,
+				KeyUsage: result.KeyUsage, PeerDataReceived: result.PeerDataReceived, Started: result.Started, Duration: result.Duration,
 				AdmissionWait: result.AdmissionWait, Phase: result.Phase}
 			if result.Err != nil {
 				report.Code = packetErrorCode(result.Err, CodeProtocol)

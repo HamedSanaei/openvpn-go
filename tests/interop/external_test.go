@@ -113,6 +113,19 @@ func TestExternalProfileHarness(t *testing.T) {
 		result.TLS != "TLS 1.2" || result.AEAD != "AES-256-GCM" || !result.Credentials || !result.Identity {
 		t.Fatalf("unexpected synthetic probe result: %+v", result)
 	}
+	t.Setenv("OVPN_EXTERNAL_REKEY", "1")
+	t.Setenv("OVPN_EXTERNAL_REKEY_COUNT", "3")
+	t.Setenv("OVPN_EXTERNAL_REKEY_SECONDS", "2")
+	result = probeExternalProfile(t.Context(), probe)
+	if result.Stage != "rekey_verified" || result.Rekeys != 3 || result.RoundTrips != 4 ||
+		len(result.Generations) != 1 || len(result.RekeyAttempts) != 3 {
+		t.Fatalf("unexpected synthetic rekey result: %+v", result)
+	}
+	for _, rekey := range result.RekeyAttempts {
+		if !rekey.PeerDataReceived {
+			t.Fatalf("unconfirmed synthetic rekey: %+v", rekey)
+		}
+	}
 }
 
 func TestExternalProfileReportRedaction(t *testing.T) {
@@ -332,7 +345,7 @@ func probeExternalProfileWithDialer(ctx context.Context, name string, dialer tra
 	result.Stage, result.TLS, result.AEAD = "connected", tls.VersionName(info.TLSVersion), info.DataCipher
 	result.Derivation, result.DataFormat = info.KeyDerivation, info.DataFormat
 	if peer.IsValid() || echoTarget == "gateway" {
-		budget := max(35*time.Second, time.Duration(rekeyCount)*(cfg.RekeyInterval+6*time.Second)+5*time.Second)
+		budget := max(35*time.Second, time.Duration(rekeyCount)*(cfg.RekeyInterval+75*time.Second)+5*time.Second)
 		result.Stage, result.Code, result.RoundTrips = probeExternalData(ctx, c, first, peer, rekeyCount, budget)
 		if rekeyCount != 0 {
 			result.Rekeys = max(0, result.RoundTrips-1)
@@ -437,41 +450,66 @@ func probeExternalData(ctx context.Context, c *client.Client, first transport.Pa
 }
 
 func probeExternalRekey(ctx context.Context, c *client.Client, app transport.PacketConn, peer netip.Addr, done <-chan error, count int) (string, string, int) {
-	ticker := time.NewTicker(25 * time.Millisecond)
+	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
 	trips := 1
 	var previous uint8
+	var installed, confirmed bool
 	for trips <= count {
 		select {
 		case err := <-done:
 			return "rekey", externalError(err), trips
 		case <-ctx.Done():
-			return "rekey", "generation_timeout", trips
-		case <-ticker.C:
-			if c.Stats().Connections != 1 {
-				return "rekey", "replaced_connection", trips
-			}
-			info, ok := c.ControlInfo()
-			if !ok || info.KeyID == previous {
-				continue
-			}
-			if info.KeyID != previous%7+1 {
-				return "rekey", "unexpected_key_id", trips
-			}
-			if err := externalControlEcho(ctx, app, info, peer); err != nil {
+			if installed {
+				if !confirmed {
+					return "rekey", "peer_data_unverified", trips
+				}
 				return "rekey", "echo_failed", trips
 			}
-			if c.Stats().Connections != 1 {
-				return "rekey", "replaced_connection", trips
-			}
-			if after, ok := c.ControlInfo(); !ok || after.KeyID != info.KeyID {
-				return "rekey", "echo_spanned_key_change", trips
-			}
-			previous = info.KeyID
-			trips++
+			return "rekey", "generation_timeout", trips
+		case <-ticker.C:
 		}
+		if c.Stats().Connections != 1 {
+			return "rekey", "replaced_connection", trips
+		}
+		info, ok := c.ControlInfo()
+		if !ok {
+			continue
+		}
+		expected := previous%7 + 1
+		if info.KeyID != previous && info.KeyID != expected {
+			return "rekey", "unexpected_key_id", trips
+		}
+		installed = info.KeyID == expected
+		confirmed = installed && externalPeerKeyReceived(c.RekeyReports(), expected)
+		// Continue synthetic traffic while either key is still in use.
+		// Count a fresh nonce exchange only after the peer's new key is verified.
+		round, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		err := externalControlEcho(round, app, info, peer)
+		cancel()
+		if err != nil || !confirmed {
+			continue
+		}
+		if c.Stats().Connections != 1 {
+			return "rekey", "replaced_connection", trips
+		}
+		if after, ok := c.ControlInfo(); !ok || after.KeyID != expected {
+			return "rekey", "echo_spanned_key_change", trips
+		}
+		previous, installed, confirmed = expected, false, false
+		trips++
 	}
 	return "rekey_verified", "", trips
+}
+
+func externalPeerKeyReceived(reports []client.RekeyReport, key uint8) bool {
+	for i := len(reports) - 1; i >= 0; i-- {
+		r := reports[i]
+		if r.Generation == 1 && r.KeyID == key {
+			return r.Code == "" && r.PeerDataReceived
+		}
+	}
+	return false
 }
 
 func externalEcho(ctx context.Context, app transport.PacketConn, source, peer netip.Addr) error {

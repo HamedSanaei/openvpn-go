@@ -56,7 +56,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M3-005 Implement ChaCha20-Poly1305 using the pinned Go module. [Dependency record](PROVENANCE.md)
 - [x] M3-006 Enforce packet IDs, nonce limits and per-generation replay protection. [Replay window](../internal/data/replay.go)
 - [x] M3-007 Select negotiated generations by key ID and wrap from 7 to 1. [Generation logic](../internal/data/channel.go)
-- [x] M3-008 Rekey from either endpoint and allow bounded old-key receive overlap. [Session lifecycle](../internal/session/rekey.go)
+- [x] M3-008 Rekey from either endpoint and bound previous-key overlap and TCP transmit handoff. [Session lifecycle](../internal/session/rekey.go)
 - [x] M3-009 Cover tampering, truncation, replay, key limits and rollover. [Data tests](../internal/data/channel_test.go)
 - [x] M3-010 Pass bidirectional traffic and rekey tests against OpenVPN 2.6.23. [Interop evidence](COMPATIBILITY_MATRIX.md#evidence-records)
 

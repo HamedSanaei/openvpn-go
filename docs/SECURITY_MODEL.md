@@ -108,8 +108,14 @@ The send reserve covers the handshake and admission deadline plus
 500 ms of scheduling margin. The receive reserve adds a 65-second
 allowance for peers that delay activation of their transmit key.
 An authenticated packet on the new key restores the usual 30-second
-maximum remaining overlap. The old key stays receive-only and retains
-its original hard packet limit. [OpenVPN wire draft §7.2.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-7.2.4)
+maximum remaining overlap. The old key retains its original hard packet
+limit. Timer-driven TCP exchanges with exporter keys can continue
+transmitting with the preceding key for at most four seconds, using its
+existing nonce counter and hard limit. It becomes receive-only as soon
+as the new key authenticates a packet, the transmit grace expires, or the
+previous send budget is consumed. Peer-initiated and usage-triggered
+exchanges install the replacement transmit key immediately.
+[OpenVPN wire draft §7.2.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-7.2.4)
 
 Both reserves are capped at one quarter of the key limit and retain a
 1,024-packet minimum. With AES-GCM and a four-second exchange budget, the

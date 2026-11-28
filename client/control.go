@@ -124,10 +124,12 @@ type ControlInfo struct {
 	KeyDerivation KeyDerivation
 	DataFormat    string
 	PeerID        uint32
-	KeyID         uint8
-	TunnelIP      netip.Addr
-	TunnelIPv6    netip.Prefix
-	Tunnel        tunnel.Configuration
+	// KeyID identifies the newest installed key. TCP data transmission can
+	// finish a bounded handoff using the previous key.
+	KeyID      uint8
+	TunnelIP   netip.Addr
+	TunnelIPv6 netip.Prefix
+	Tunnel     tunnel.Configuration
 	// MaxTunnelPacketSize is the active ceiling for a complete inner IP packet.
 	MaxTunnelPacketSize int
 }

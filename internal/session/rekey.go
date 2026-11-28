@@ -17,17 +17,19 @@ import (
 )
 
 const rekeyHistorySize = 8
+const timedTCPTransmitHandoff = 4 * time.Second
 
 // RekeyResult is an internal snapshot of one soft reset attempt.
 type RekeyResult struct {
-	KeyID         uint8
-	PeerInitiated bool
-	KeyUsage      bool
-	Started       time.Time
-	Duration      time.Duration
-	AdmissionWait time.Duration
-	Phase         observability.Phase
-	Err           error
+	KeyID            uint8
+	PeerInitiated    bool
+	KeyUsage         bool
+	PeerDataReceived bool
+	Started          time.Time
+	Duration         time.Duration
+	AdmissionWait    time.Duration
+	Phase            observability.Phase
+	Err              error
 }
 
 type replacement struct {
@@ -71,6 +73,17 @@ func (s *Session) recordRekeyLocked(report RekeyResult) {
 	}
 	s.rekeys.entries[s.rekeys.count%rekeyHistorySize] = report
 	s.rekeys.count++
+}
+
+func (s *Session) recordRekeyPeerDataLocked(epoch uint64) {
+	if s.rekeys == nil {
+		return
+	}
+	report := &s.rekeys.entries[(s.rekeys.count-1)%rekeyHistorySize]
+	if !report.PeerDataReceived && report.Err == nil && report.KeyID == s.keyID &&
+		epoch == s.channel.KeyUsage().Epoch {
+		report.PeerDataReceived = true
+	}
 }
 
 type controlEnd struct {
@@ -306,14 +319,25 @@ func (s *Session) run(active *tlscontrol.Link) {
 			}
 			s.mu.Lock()
 			usage := s.channel.KeyUsage()
-			awaitingPeerKey := result.report.KeyUsage || usage.Limit-usage.Received <= s.rate.receiveHeadroom
+			// A TCP peer can complete the control exchange before using its
+			// new data key. Pace timer resets through the data-key handoff.
+			timedTCP := !result.report.PeerInitiated && !result.report.KeyUsage &&
+				s.opts.TLS.FixedAEAD == "" && strings.HasPrefix(s.opts.TLS.Network, "tcp")
+			awaitingPeerKey := timedTCP || result.report.KeyUsage || usage.Limit-usage.Received <= s.rate.receiveHeadroom
 			overlap := rekeyOverlap
 			if awaitingPeerKey {
 				overlap = usageReceiveOverlap
 			}
-			err := s.channel.Promote(result.report.KeyID, result.keys, time.Now().Add(overlap))
+			now := time.Now()
+			expires := now.Add(overlap)
+			err := s.channel.Promote(result.report.KeyID, result.keys, expires)
 			if err == nil {
 				s.awaitingPeerKey, s.retiringReceiveExhausted = awaitingPeerKey, false
+				s.timedRekeyAfter = time.Time{}
+				if timedTCP {
+					s.timedRekeyAfter = expires
+					s.channel.HoldPreviousTransmit(now.Add(min(timedTCPTransmitHandoff, s.opts.HandshakeLimit)))
+				}
 				if s.fragments != nil {
 					s.fragments.retire(s.channel)
 				}
@@ -363,7 +387,8 @@ func (s *Session) run(active *tlscontrol.Link) {
 					keepaliveResults <- s.write(s.ctx, []byte(data.Keepalive), true)
 				})
 			}
-			if s.opts.RekeyInterval > 0 && pending == nil && waiting == nil && !now.Before(nextRekey) {
+			if s.opts.RekeyInterval > 0 && pending == nil && waiting == nil && !now.Before(nextRekey) &&
+				s.timedRekeyReady(now) {
 				if err := start(control.Reset{}, false); err != nil {
 					s.terminal = err
 					return
@@ -383,6 +408,12 @@ func peerEndedSession(err error) bool {
 	return errors.Is(err, tlscontrol.ErrAuth) || errors.Is(err, tlscontrol.ErrPeerStopped) ||
 		errors.Is(err, tlscontrol.ErrPeerRestart) || errors.Is(err, tlscontrol.ErrPeerRestartSame) ||
 		errors.Is(err, tlscontrol.ErrNegotiation)
+}
+
+func (s *Session) timedRekeyReady(now time.Time) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !now.Before(s.timedRekeyAfter)
 }
 
 func (s *Session) maintain(now time.Time) (bool, error) {

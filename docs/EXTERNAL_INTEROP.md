@@ -254,11 +254,9 @@ comparison using the same TCP profile, the reference verified the IP SAN
 and used a null device with route and interface effects disabled.
 During an 18-second two-second-rekey probe it initialized three times
 and reported two restarts; during a 24-second ten-second-rekey probe
-it initialized once and reported one restart. The reference test did
-not measure gateway traffic. These observations indicate that forced
-TCP rekey instability is not unique to this Go implementation but do
-not prove its root cause or qualify forced rekey. The original
-`reneg-sec 0` remains unchanged and #49 remains open.
+it initialized once and reported one restart. This control-only
+comparison established that both clients could restart. The original
+exports use `reneg-sec 0`.
 
 The provider's server build is undisclosed. These observations cover the
 uploaded profiles, one authorized account and one IPv4 endpoint. The
@@ -281,14 +279,55 @@ go test -race -v -count=1 -timeout 1m -run '^TestExternalProfile$' ./tests/inter
 `OVPN_EXTERNAL_REMOTE` selects a one-based candidate. Use
 `OVPN_EXTERNAL_REKEY=1` and `OVPN_EXTERNAL_EXPECT=rekey_verified` for the
 separate forced-rekey probe. `OVPN_EXTERNAL_REKEY_COUNT` selects one to
-ten consecutive key changes; each must retain the connection and return
-a gateway echo with the expected new key ID. Increase the test timeout
-for longer sequences. `Client.RekeyReports()` provides bounded redacted
-phase, key ID, duration, initiation direction and failure category
-snapshots. This telemetry does not establish provider compatibility by
-itself. `OVPN_EXTERNAL_REKEY_SECONDS` selects a
+ten consecutive key changes. Each must retain the connection, authenticate
+a packet from the peer on the installed key, then return a fresh gateway
+echo while that key remains installed. The probe continues synthetic
+traffic throughout the handoff. Allow several minutes for ten TCP
+rotations. `Client.RekeyReports()` provides bounded redacted phase, key ID,
+duration, initiation direction, peer-data confirmation and failure
+category snapshots. `OVPN_EXTERNAL_REKEY_SECONDS` selects a
 bounded interval of 1–20 seconds instead of the two-second default.
 [Synthetic negative tests](../tests/interop/password_test.go)
+
+#### Timed TCP rekey qualification
+
+On baseline `829e3f4`, the new private Direct Linux TCP export passed
+ordinary gateway traffic and reconnect. With a two-second timer, the
+client drained and installed key 1, transmitted on it, and saw TCP EOF
+after requesting key 2. No traffic arrived on key 1 in the traced
+failure. Ten- and twenty-second probes also installed replacement keys
+without always receiving a post-rekey echo. A test using the same TCP
+export and strict IP-SAN verification with Community 2.6.23 sent
+gateway traffic through an isolated TUN. The reference also restarted on
+a two-second timer. Its ten-second sample initialized once, received
+traffic on key 1, and sent on key 2 before the probe ended. The provider's
+internal reason for closing TCP is undisclosed.
+
+The revised client distinguishes control installation from use of the
+key by the peer. It holds the preceding transmit key for up to four
+seconds during this TCP handoff and starts the next timer interval once
+the peer uses the replacement, subject to a bounded wait. As a control,
+continuous probes with the baseline handoff reproduced the early second
+reset and reconnect. An isolated pacing-only experiment preserved the
+connection and showed delayed gateway responses across a handoff.
+[Wire draft §7.2.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-7.2.4)
+
+The final Direct TCP run with a configured two-second interval verified
+ten consecutive rekeys and eleven gateway echoes in one connection.
+It exercised rollover from key ID 7 to 1. The observed spacing includes
+time for the peer to activate each key. All 37 provided Proton profiles
+passed offline import with the original trust material. The qualification
+covers the tested client-facing samples and records successful echoes
+across each transition. Some attempts during transitions went unanswered.
+
+~~~sh
+OVPN_EXTERNAL_PROFILE="$VPN_PROFILE" \
+OVPN_EXTERNAL_PASSWORD_ONLY=1 OVPN_EXTERNAL_PROTON_VERIFY_IP=1 \
+OVPN_EXTERNAL_AUTH_FILE="$VPN_AUTH_FILE" OVPN_EXTERNAL_ECHO=gateway \
+OVPN_EXTERNAL_REKEY=1 OVPN_EXTERNAL_REKEY_SECONDS=2 \
+OVPN_EXTERNAL_REKEY_COUNT=10 OVPN_EXTERNAL_EXPECT=rekey_verified \
+go test -race -v -count=1 -timeout 5m -run '^TestExternalProfile$' ./tests/interop
+~~~
 
 #### Country and Secure Core exports
 
