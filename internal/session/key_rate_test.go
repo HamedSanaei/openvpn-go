@@ -112,8 +112,10 @@ func TestUsageRekeyPreservesBoundedReceiveHandoff(t *testing.T) {
 	if err := receiver.Promote(1, next, now.Add(usageReceiveOverlap)); err != nil {
 		t.Fatal(err)
 	}
-	s := &Session{channel: receiver, awaitingPeerKey: true,
-		info: tlscontrol.Negotiation{PingTimeout: time.Second}}
+	const interval = 2 * time.Second
+	s := &Session{channel: receiver, keyID: 1, awaitingPeerKey: true, timedRekeyAfter: now.Add(usageReceiveOverlap),
+		opts: Options{RekeyInterval: interval}, info: tlscontrol.Negotiation{PingTimeout: time.Second}}
+	s.recordRekey(RekeyResult{KeyID: 1, Started: now})
 	deliver := func() {
 		t.Helper()
 		encoded, err := sender.Seal([]byte(data.Keepalive))
@@ -125,6 +127,12 @@ func TestUsageRekeyPreservesBoundedReceiveHandoff(t *testing.T) {
 		}
 	}
 	deliver()
+	if s.RekeyResults()[0].PeerDataReceived {
+		t.Fatal("retiring key traffic confirmed the replacement")
+	}
+	if s.timedRekeyReady(now.Add(10*time.Second)) || !s.timedRekeyReady(now.Add(usageReceiveOverlap)) {
+		t.Fatal("unconfirmed peer traffic changed the bounded timer gate")
+	}
 	if _, err := s.maintain(s.lastRecv.Add(time.Second)); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("ordinary idle outcome = %v", err)
 	}
@@ -138,6 +146,12 @@ func TestUsageRekeyPreservesBoundedReceiveHandoff(t *testing.T) {
 	deliver()
 	if s.awaitingPeerKey || s.retiringReceiveExhausted {
 		t.Fatal("authenticated replacement traffic did not finish the handoff")
+	}
+	if !s.RekeyResults()[0].PeerDataReceived {
+		t.Fatal("authenticated current key traffic did not confirm the replacement")
+	}
+	if s.timedRekeyReady(s.lastRecv.Add(interval-time.Nanosecond)) || !s.timedRekeyReady(s.lastRecv.Add(interval)) {
+		t.Fatal("timer did not restart from the authenticated handoff")
 	}
 	receiver.Retire(s.lastRecv.Add(rekeyOverlap))
 	if receiver.HasEpoch(1) {

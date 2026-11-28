@@ -32,15 +32,16 @@ type generation struct {
 	expires time.Time
 }
 
-// Channel holds the current data keys and at most one receive-only retiring
-// generation. Its caller serializes access by the session's I/O workers.
+// Channel holds the current data keys and at most one previous generation.
+// Its caller serializes access by the session's I/O workers.
 type Channel struct {
-	peerID   uint32
-	dataV1   bool
-	udp      bool
-	current  *generation
-	retiring *generation
-	nonce    [12]byte
+	peerID                uint32
+	dataV1                bool
+	udp                   bool
+	current               *generation
+	retiring              *generation
+	nonce                 [12]byte
+	previousTransmitUntil time.Time
 }
 
 func NewChannel(peerID uint32, udp bool, keys crypt.DataKeys) (*Channel, error) {
@@ -87,12 +88,22 @@ func (c *Channel) Promote(id uint8, keys crypt.DataKeys, expires time.Time) erro
 	c.current.expires = expires
 	c.retiring = c.current
 	c.current = &generation{keys: keys, id: id, epoch: c.current.epoch + 1}
+	c.previousTransmitUntil = time.Time{}
 	return nil
+}
+
+// HoldPreviousTransmit allows the previous key to send while a peer finishes
+// its handoff. The original nonce counter and key limit still apply.
+func (c *Channel) HoldPreviousTransmit(until time.Time) {
+	if c.retiring != nil {
+		c.previousTransmitUntil = until
+	}
 }
 
 func (c *Channel) Retire(now time.Time) {
 	if c.retiring != nil && !now.Before(c.retiring.expires) {
 		c.retiring = nil
+		c.previousTransmitUntil = time.Time{}
 	}
 }
 
@@ -117,6 +128,15 @@ func (c *Channel) SealInto(dst, payload []byte) ([]byte, error) {
 		return nil, ErrPacket
 	}
 	g := c.current
+	if !c.previousTransmitUntil.IsZero() {
+		now := time.Now()
+		if old := c.retiring; old != nil && now.Before(c.previousTransmitUntil) &&
+			now.Before(old.expires) && old.sent < old.keys.PacketLimit {
+			g = old
+		} else {
+			c.previousTransmitUntil = time.Time{}
+		}
+	}
 	if g.sent >= g.keys.PacketLimit {
 		return nil, ErrKeyLimit
 	}
@@ -206,6 +226,9 @@ func (c *Channel) open(packet []byte, now time.Time, owned bool) ([]byte, uint64
 		return nil, 0, ErrPacket
 	}
 	g.replay.commit(pid, c.udp, now)
+	if g == c.current && !c.previousTransmitUntil.IsZero() {
+		c.previousTransmitUntil = time.Time{}
+	}
 	return plain, g.epoch, nil
 }
 

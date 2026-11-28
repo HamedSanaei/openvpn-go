@@ -218,6 +218,14 @@ connections alone use ID 0. If rotation misses the old key's hard limit,
 stop sending under it and close the session if a replacement is unavailable.
 [Wire draft §§6.2 and 7](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-6.2) · [Security budgets](SECURITY_MODEL.md)
 
+After a timer-driven TCP exchange with negotiated exporter keys, the
+new key can receive immediately. The preceding transmit key can continue
+for up to four seconds within the handshake budget. A verified packet on
+the new key, expiry of the handoff, or exhaustion of the preceding
+transmit key ends its use for transmission. Start the next timer interval
+from authenticated peer activation. A 65-second bound limits the wait
+for proof when the peer stays idle. [Wire draft §7.2.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-7.2.4) · [FR-013](REQUIREMENTS.md)
+
 ## Profile and endpoint precedence
 
 With top-level `remote` entries, apply the final top-level connection

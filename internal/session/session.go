@@ -70,6 +70,7 @@ type Session struct {
 	rate                     keyConsumptionRate
 	awaitingPeerKey          bool
 	retiringReceiveExhausted bool
+	timedRekeyAfter          time.Time
 
 	terminal error
 	closeErr error
@@ -359,6 +360,9 @@ func (s *Session) receive(wrapped []byte) error {
 			if epoch == s.channel.KeyUsage().Epoch {
 				s.channel.ShortenRetiringOverlap(now.Add(rekeyOverlap))
 				s.awaitingPeerKey, s.retiringReceiveExhausted = false, false
+				if !s.timedRekeyAfter.IsZero() {
+					s.timedRekeyAfter = now.Add(s.opts.RekeyInterval)
+				}
 			} else if s.channel.RetiringReceiveExhausted() {
 				s.retiringReceiveExhausted = true
 			}
@@ -372,6 +376,7 @@ func (s *Session) receive(wrapped []byte) error {
 		validIP = len(packet) <= s.packetMTU && data.IsIP(packet) && !(s.info.Tunnel.BlockIPv6 && packet[0]>>4 == 6)
 		if keepalive || validIP {
 			s.lastRecv = now
+			s.recordRekeyPeerDataLocked(epoch)
 		}
 	}
 	due := err == nil && s.rekeyDueLocked()

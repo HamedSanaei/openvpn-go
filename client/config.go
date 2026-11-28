@@ -116,6 +116,8 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	// RekeyInterval sets the interval for client-initiated data rekey.
 	// Zero uses one hour. The peer may also initiate a rekey.
+	// Timer-driven TCP rekeys wait for the preceding data-key handoff
+	// within a bounded window.
 	RekeyInterval time.Duration
 	// DisableTimedRekey disables only timer-driven client rekeys. Peer
 	// requests and data-channel key usage limits still require rekeying.

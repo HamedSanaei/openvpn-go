@@ -140,6 +140,11 @@ traffic and reconnect using numeric IP SAN verification. UDP DNS and
 HTTPS passed in a TUN namespace on both transports in each group.
 [Country and Secure Core evidence](EXTERNAL_INTEROP.md#country-and-secure-core-exports)
 
+The sampled Direct TCP profile verified ten consecutive timer-driven
+key changes and gateway traffic in one connection, including key-ID
+rollover. The probe required authenticated peer traffic on each new key.
+[Timed TCP rekey evidence](EXTERNAL_INTEROP.md#timed-tcp-rekey-qualification)
+
 ## OpenVPN Access Server 3.2.4
 
 An authorized lab on Ubuntu 26.04 amd64 verified unchanged auto-login

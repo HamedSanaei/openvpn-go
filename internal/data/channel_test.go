@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/crypt"
@@ -82,6 +83,53 @@ func TestTamperTruncationAndReplay(t *testing.T) {
 				t.Fatalf("forgery changed the replay state: %v", err)
 			}
 			reject(t, receiver, valid, time.Now())
+		})
+	}
+}
+
+func TestPreviousTransmitHandoff(t *testing.T) {
+	for _, activation := range []string{"authenticated peer traffic", "deadline", "old key limit"} {
+		t.Run(activation, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, peer := pair(t, false, crypt.AES256GCM, 1)
+				if activation == "old key limit" {
+					local.current.keys.PacketLimit = 2
+				}
+				check := func(wantKey byte, wantSequence uint32) {
+					t.Helper()
+					frame := seal(t, local)
+					if key, sequence := frame[0]&7, binary.BigEndian.Uint32(frame[4:8]); key != wantKey || sequence != wantSequence {
+						t.Fatalf("transmit key/sequence = %d/%d, want %d/%d", key, sequence, wantKey, wantSequence)
+					}
+					if _, err := peer.Open(frame, time.Now()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				check(0, 1)
+				now := time.Now()
+				oldPeerPacket := seal(t, peer)
+				rotate(t, local, peer, 1, 2, now.Add(time.Minute))
+				local.HoldPreviousTransmit(now.Add(4 * time.Second))
+				check(0, 2)
+				if _, err := local.Open(oldPeerPacket, time.Now()); err != nil {
+					t.Fatal(err)
+				}
+				switch activation {
+				case "authenticated peer traffic":
+					newPeerPacket := seal(t, peer)
+					invalid := bytes.Clone(newPeerPacket)
+					invalid[len(invalid)-1] ^= 1
+					reject(t, local, invalid, time.Now())
+					check(0, 3)
+					if _, err := local.Open(newPeerPacket, time.Now()); err != nil {
+						t.Fatal(err)
+					}
+				case "deadline":
+					time.Sleep(4 * time.Second)
+				}
+				check(1, 1)
+				check(1, 2)
+			})
 		})
 	}
 }
