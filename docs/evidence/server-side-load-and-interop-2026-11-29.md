@@ -139,6 +139,14 @@ This is a successful two-session external data-plane smoke on the pinned Go tool
 
 The expected completion is approximately 2026-11-30T12:03:37Z if the run reaches all windows. The systemd service has a 26-hour runtime guard. These files remain on their respective lab hosts and are not committed; only sanitized evidence and summaries are stored in Git.
 
+## Interim UDP echo response shortfall (2026-11-29 12:18 UTC)
+
+After 15 of 1,440 windows, the active two-session soak reported 154,644 client packets queued/sent and 140,305 matching echo replies consumed, leaving 14,339 unmatched (9.272%). Per-window unmatched ratios were 9.13%-9.34%. The maximum p95 among received replies was 26.31 ms; client queue drops, kernel UDP input/receive-buffer/send-buffer errors, silent tunnels, and failed tunnels all remained zero. The run had observed 29 rekeys.
+
+The peer-side echo service was logging approximately 10.3k received-and-echoed packets per minute, broadly consistent with the send rate. This does not yet prove whether the gap is actual return-path packet loss or a measurement/client receive-path issue. The load harness uses a 250 ms context deadline for each four-packet batch, so late replies discarded after the sequence advances are one specific hypothesis to test.
+
+Tracked as [issue #209](https://github.com/HamedSanaei/openvpn-go/issues/209). Do not treat the shortfall as zero loss, and do not close performance qualification issues until sequence-level correlation, late-response accounting, and an independent capture explain it. The 24-hour soak remains active to collect further diagnostic evidence.
+
 ## Measurement defect found and tracked
 
 The native-load JSON field `recent_rekeys` previously counted the full retained `RekeyReports()` history on every sample window, so it was cumulative rather than per-window. This would distort long-soak analysis.
