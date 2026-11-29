@@ -147,6 +147,12 @@ The peer-side echo service was logging approximately 10.3k received-and-echoed p
 
 Tracked as [issue #209](https://github.com/HamedSanaei/openvpn-go/issues/209). Do not treat the shortfall as zero loss, and do not close performance qualification issues until sequence-level correlation, late-response accounting, and an independent capture explain it. The 24-hour soak remains active to collect further diagnostic evidence.
 
+### Updated checkpoint — 2026-11-29 12:24 UTC
+
+At 21 of 1,440 windows, the aggregate was 216,280 client sends and 196,185 matching echo replies consumed, leaving 20,095 unmatched (9.291%). Per-window unmatched ratios were 9.13%-9.375%; maximum p95 among received replies remained 26.31 ms. The harness observed 41 rekeys, with zero client queue drops, zero kernel UDP input/receive/send-buffer errors, and no silent or failed tunnels.
+
+The shortfall remains stable. The per-batch 250 ms context deadline and late-response accounting remain hypotheses, not a confirmed root cause. Updated details are recorded in issue #209. The soak is still active.
+
 ## Measurement defect found and tracked
 
 The native-load JSON field `recent_rekeys` previously counted the full retained `RekeyReports()` history on every sample window, so it was cumulative rather than per-window. This would distort long-soak analysis.
