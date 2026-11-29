@@ -349,3 +349,11 @@ Added unit tests verify that late responses are counted exactly once and wrong-s
 ### 24-hour runner prepared
 
 The client runner script /root/run-openvpn-go-community-24h.sh and systemd unit ovpn-go-community-24h.service are prepared but are not yet started at this report checkpoint. The planned run uses two sessions, 1,440 one-minute windows, 60-second rekeys, mixed UDP payloads and the corrected response accounting. This two-session lifecycle soak is not a 64-4,096 session capacity qualification. Capacity ramp, saturated UDP/TCP A/B, SoftEther compatibility and physical-NIC/DCO comparisons remain separate gates.
+
+## Live Community 24-hour soak started - 2026-11-29 13:23:58 UTC
+
+The prepared systemd unit ovpn-go-community-24h.service was started on the independent client runner at 2026-11-29T13:23:58Z. At the immediate post-start check it was active/running with MainPID 75669, test binary PID 75698 and NRestarts=0. The JSONL was initially empty because the configured 60-second warmup had just begun.
+
+Run configuration: Go 1.26.11, Linux ARM64, CGO_ENABLED=0, OpenVPN Community Edition 2.7.0 on UDP/1194, two simultaneous UDP sessions, mixed 64/256/1400-byte payloads, 1 ms batch pause, 60-second rekey interval, 1,440 one-minute measurement windows, pending-sequence accounting, a 1-second final response drain and a 26-hour systemd/runtime timeout. The peer-side 60-second monitor and UDP echo service are active.
+
+Expected measurement completion is approximately 2026-11-30T13:24:58Z (after the 60-second warmup plus 24 hours of windows). This is an active two-session lifecycle/rekey soak only; it is not a capacity qualification. No completion or passing result is claimed at start.
