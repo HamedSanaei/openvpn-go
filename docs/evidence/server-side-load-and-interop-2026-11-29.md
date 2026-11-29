@@ -202,6 +202,46 @@ Therefore, a response arriving after the 250 ms batch deadline can be counted as
 
 This remains a two-session lifecycle/rekey soak, not a 64-1,000 session capacity qualification. The 24-hour run is only 31/1,440 windows complete at this checkpoint; 72-hour qualification remains a separate later gate.
 
+## Live external soak checkpoint - 2026-11-29 12:45 UTC
+
+A fresh direct check at 2026-11-29T12:44:57Z confirms the second client unit is still active, has zero restarts, and has run continuously since 12:02:37Z. The client JSONL now contains 41/1,440 completed measurement windows. The peer monitor is active with 46 samples through 12:44:23Z, and the echo service is active with zero restarts.
+
+### Client cumulative results (41 / 1,440 windows)
+
+| Metric | Result |
+|---|---:|
+| Client packets queued/sent | 422,288 |
+| Matching echo replies consumed | 383,057 |
+| Unmatched at measurement-window end | 39,231 (9.2901%) |
+| Per-window unmatched ratio | 9.1304%-9.375%; median 9.2888% |
+| Successful rekeys observed | 81 |
+| p50 latency | 24.76 ms |
+| Median / maximum p95 | 26.31 / 26.31 ms |
+| Maximum observed p99 | 27.95 ms |
+| Client RSS | 15.21-15.95 MB; median 15.38 MB |
+| Client heap | 0.90-3.72 MB; median 3.04 MB |
+| Goroutines / FDs | 22 / 10 throughout |
+| Driver CPU across 41 measured windows | 71.64 seconds |
+| Driver allocations / allocated bytes | 8,178,943 / 1,506,003,504 bytes |
+| Client queue drops | 0 |
+| Kernel UDP input / receive-buffer / send-buffer errors | 0 / 0 / 0 |
+| Silent / failed tunnel windows | 0 / 0 |
+
+Window 41 queued 10,284 packets and consumed 9,324 matching replies. The aggregate unmatched ratio remains approximately 9.29%.
+
+### Peer-side cross-check
+
+- Both AES-256-GCM sessions remain active on Access Server 3.2.4 from the client VPS, with tunnel addresses 172.27.232.21 and 172.27.232.22.
+- The 46-sample peer monitor reports CPU busy 0.23%-1.97% (median 0.68%), available memory 2.79-2.82 GB, stable OpenVPN process RSS (approximately 11.8 MB, 3.3 MB and 11.0 MB) and stable FD counts (8, 5 and 7).
+- UDP InErrors, RcvbufErrors, SndbufErrors and InCsumErrors remained zero. No increase in sampled tunnel-interface error/drop counters was observed.
+- The echo server implementation was inspected: it calls socket.sendto(payload, peer) before incrementing its HEALTH packet counter. The last health interval advanced from 441,617 to 451,905 packets (+10,288) in 60 seconds, close to the client's approximately 10.3k sends/minute. This confirms the peer's sendto calls are succeeding for those counted datagrams; it does not prove that every reply is delivered to or consumed by the client.
+
+### Interpretation
+
+The peer receive-and-send counters now align closely with the client send rate, while the client still accounts for approximately 9.29% fewer matching replies. Combined with zero client/server kernel UDP errors and the confirmed 250 ms batch-deadline / sequence-advance hazard described in the prior checkpoint, late-response accounting is the leading hypothesis. It is not yet a proven complete explanation: the return path and client receive path still need sequence-level correlation and an independent packet capture.
+
+The active binary remains unchanged. Do not restart or interrupt the soak. It is still a two-session lifecycle/rekey run, not a 64-1,000 session capacity test. At this checkpoint it has completed 41/1,440 windows; the 24-hour run remains far from completion and 72-hour qualification remains pending.
+
 ## Measurement defect found and tracked
 
 The native-load JSON field `recent_rekeys` previously counted the full retained `RekeyReports()` history on every sample window, so it was cumulative rather than per-window. This would distort long-soak analysis.
