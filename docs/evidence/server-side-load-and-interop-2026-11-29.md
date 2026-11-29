@@ -267,3 +267,85 @@ The next Access Server run is limited to two sessions by the server's license. I
 ## Release interpretation
 
 The current evidence demonstrates functional interoperability and passing in-process performance budgets on a small ARM64 VM. It does **not** establish production capacity, high-throughput behavior on physical NICs, 64–1,000 concurrent sessions, or 24h/72h stability. OpenVPN-Go remains targeted at long-lived, server-side, high-traffic use, and those requirements remain release gates.
+
+## 2026-11-29 migration to OpenVPN Community Edition
+
+### Access Server run archived, not classified as a failure
+
+The Go 1.26.11 / CGO_ENABLED=0 Access Server run was intentionally stopped at 2026-11-29 13:06:19 UTC to move the primary lab peer to OpenVPN Community Edition. It completed 62 of 1,440 one-minute windows and is an interrupted exploratory run, not a completed pass/fail qualification.
+
+| Metric | Final Access Server checkpoint |
+|---|---:|
+| Windows | 62 / 1,440 |
+| Packets queued/sent | 636,540 |
+| Matching replies consumed by the old harness | 576,969 |
+| Unmatched by the old harness | 59,571 (9.3586%) |
+| Observed rekeys | 123 |
+| p50 / max p95 / max p99 | 24.758 / 26.305 / 27.949 ms |
+| Client RSS | 15.21-15.99 MB |
+| Client goroutines / FDs | 22 / 10 |
+| Queue drops / kernel UDP errors | 0 / 0 |
+| Silent / failed tunnel windows | 0 / 0 |
+
+The 9.3586% value is an old-harness accounting result, not a verified network packet-loss rate. The harness had a stale-sequence accounting defect; see the corrected accounting section below.
+
+Access Server remains installed, but openvpnas.service is stopped and disabled so Community Edition owns the standard UDP/1194 endpoint. Its configuration, database and certificates were backed up to /root/openvpnas-backup-20261129/; the config/database/certificate archive SHA-256 is e91a9f2b0fde1ac2be0c4f9b756ce956f7f3fda5d39d292eadb224db582accc9. The client-side Access Server run evidence archive is /root/openvpn-go-access-server-run-20261129.tar.gz, SHA-256 b52446f47873b4c161e19ee26d3e8da3381577f04e413de0aba1c3a2be0af191. The original private Access Server profile remains outside Git on the client runner. No private profile, key or password was added to the repository.
+
+### Community Edition lab peer
+
+The existing OpenVPN Community package on the x86_64 peer is version 2.7.0. It is now the primary external test peer.
+
+| Setting | Value |
+|---|---|
+| Server | Linux x86_64, Ubuntu 26.04, 2 vCPU / approximately 3.7 GiB RAM |
+| OpenVPN | Community Edition 2.7.0 |
+| Listener | UDP/1194 |
+| Tunnel interface | tun0, server address 10.77.0.1/16 |
+| Echo endpoint | 10.77.0.1:26619/UDP |
+| Data ciphers | AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305 |
+| TLS | TLS 1.3 in the smoke run; ECDSA P-256 test certificates |
+| Rekey | 60 seconds in server configuration |
+| Max clients | 4,096 configured |
+| Service limits | NOFILE 65,536; NPROC 8,192; TasksMax unlimited |
+
+A dedicated 60-second peer monitor records CPU, memory, process RSS/FDs, UDP/TCP counters and tun0 counters to /var/tmp/ovpn-go-community-peer-monitor-20261129.jsonl. The UDP echo endpoint is a separate systemd service. The Community server, echo endpoint and peer monitor are active and enabled at boot. The Access Server package and backup remain available for later compatibility testing.
+
+The test profile uses certificate authentication and is stored only on the client runner under /root/community-openvpn-go*; the CA/server private material remains on the peer under /root/openvpn-community-pki/. These are lab credentials and are not committed.
+
+### External Community smoke results
+
+The Go 1.26.11 Linux ARM64 client (CGO_ENABLED=0) connected to the Community 2.7.0 peer over UDP/1194. Two simultaneous sessions received tunnel addresses 10.77.0.2 and 10.77.0.3. The test used mixed 64/256/1400-byte packets, a 1 ms batch pause and 30-second rekey intervals.
+
+The final tail-guard smoke completed two 30-second windows:
+
+| Metric | Result |
+|---|---:|
+| Packets sent | 18,480 |
+| Matching replies | 18,472 |
+| Unmatched after the 1-second drain | 8 (0.04329%) |
+| Late responses counted | 0 |
+| Successful rekeys | 4 |
+| p50 / max p95 / max p99 | 24.758 / 26.305 / 26.305 ms |
+| Client RSS | 13.83-14.23 MB |
+| Goroutines / FDs | 22 / 11 |
+| Queue drops / kernel UDP errors | 0 / 0 |
+| Silent / failed tunnels | 0 / 0 |
+
+Window 1 matched all 9,280 sends. Window 2 matched 9,192 of 9,200 sends; eight remain unmatched after the one-second drain. This is a small residual that still needs sequence-level capture/correlation; it is not being declared clean packet-loss evidence. The test process and the peer monitor both remained healthy.
+
+### Load-harness accounting correction
+
+The external test previously matched replies only against the current four-packet batch. A delayed reply from an earlier batch could arrive after the next batch advanced the sequence and be discarded as stale. The corrected harness now:
+
+1. Keeps a pending map of sequence IDs across batches within each measurement window.
+2. Matches delayed replies against their original request, including the original tunnel source address.
+3. Counts replies arriving after the 250 ms batch deadline in late_responses.
+4. Drains pending responses for up to one second at the end of each window and records unmatched_after_drain.
+5. Stops starting new batches when less than one full batch timeout remains in the window.
+6. Waits for the configured measurement window to finish, so the final window duration remains accurate.
+
+Added unit tests verify that late responses are counted exactly once and wrong-sized responses do not consume pending requests. Both unit tests pass on Go 1.26.11. An intermediate smoke showed 24 late replies being recovered by the pending map; the final tail-guard smoke above is the current baseline. Issue #209 remains open until the residual is explained and the long soak confirms stable behavior.
+
+### 24-hour runner prepared
+
+The client runner script /root/run-openvpn-go-community-24h.sh and systemd unit ovpn-go-community-24h.service are prepared but are not yet started at this report checkpoint. The planned run uses two sessions, 1,440 one-minute windows, 60-second rekeys, mixed UDP payloads and the corrected response accounting. This two-session lifecycle soak is not a 64-4,096 session capacity qualification. Capacity ramp, saturated UDP/TCP A/B, SoftEther compatibility and physical-NIC/DCO comparisons remain separate gates.
