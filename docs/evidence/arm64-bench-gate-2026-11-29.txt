@@ -1,0 +1,29 @@
+go test ./client ./internal/data -run '^$' -bench 'Benchmark(IdleClient|Reconnect|DataRoundTrip|DiscardUnauthenticated)$' -benchmem -benchtime 500ms -count 3
+goos: linux
+goarch: arm64
+pkg: github.com/hamedsanaei/openvpn-go/client
+BenchmarkIdleClient-2   	    5775	     95365 ns/op	     15030 idle-B/client	   20260 B/op	     164 allocs/op
+BenchmarkIdleClient-2   	    7381	     93709 ns/op	     15030 idle-B/client	   20259 B/op	     164 allocs/op
+BenchmarkIdleClient-2   	    7530	     94671 ns/op	     15033 idle-B/client	   20259 B/op	     164 allocs/op
+BenchmarkReconnect-2    	     484	   1242096 ns/op	    3202 B/op	      54 allocs/op
+BenchmarkReconnect-2    	     475	   1256288 ns/op	    3169 B/op	      54 allocs/op
+BenchmarkReconnect-2    	     463	   1254987 ns/op	    3161 B/op	      54 allocs/op
+PASS
+ok  	github.com/hamedsanaei/openvpn-go/client	3.841s
+goos: linux
+goarch: arm64
+pkg: github.com/hamedsanaei/openvpn-go/internal/data
+BenchmarkDataRoundTrip/AES-128-GCM-2         	  205842	      3227 ns/op	 433.82 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/AES-128-GCM-2         	  157614	      3219 ns/op	 434.90 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/AES-128-GCM-2         	  258710	      2987 ns/op	 468.64 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/AES-256-GCM-2         	  232356	      3438 ns/op	 407.19 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/AES-256-GCM-2         	  169677	      3404 ns/op	 411.26 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/AES-256-GCM-2         	  158886	      3437 ns/op	 407.33 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/CHACHA20-POLY1305-2   	   68446	      8541 ns/op	 163.92 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/CHACHA20-POLY1305-2   	   68184	      8844 ns/op	 158.30 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDataRoundTrip/CHACHA20-POLY1305-2   	   71524	      8343 ns/op	 167.81 MB/s	    3072 B/op	       2 allocs/op
+BenchmarkDiscardUnauthenticated-2            	  349011	      1842 ns/op	    1536 B/op	       1 allocs/op
+BenchmarkDiscardUnauthenticated-2            	  437348	      1792 ns/op	    1536 B/op	       1 allocs/op
+BenchmarkDiscardUnauthenticated-2            	  450279	      1754 ns/op	    1536 B/op	       1 allocs/op
+PASS
+ok  	github.com/hamedsanaei/openvpn-go/internal/data	7.887s

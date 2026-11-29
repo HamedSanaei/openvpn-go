@@ -112,10 +112,11 @@ func (h *loadHistogram) percentile(total, percent uint64) time.Duration {
 }
 
 type loadTunnel struct {
-	client         *client.Client
-	app            transport.PacketConn
-	managedAddress func() netip.Addr
-	managedStatus  func() (client.Stats, bool)
+	client           *client.Client
+	app              transport.PacketConn
+	managedAddress   func() netip.Addr
+	managedStatus    func() (client.Stats, bool)
+	lastRekeyStarted time.Time
 }
 
 func (t loadTunnel) address() netip.Addr {
@@ -124,6 +125,44 @@ func (t loadTunnel) address() netip.Addr {
 	}
 	info, _ := t.client.ControlInfo()
 	return info.TunnelIP
+}
+
+func newRekeysSince(reports []client.RekeyReport, after time.Time) (int, time.Time) {
+	count, latest := 0, after
+	for _, report := range reports {
+		if !report.Started.After(after) {
+			continue
+		}
+		if report.Code == "" {
+			count++
+		}
+		if report.Started.After(latest) {
+			latest = report.Started
+		}
+	}
+	return count, latest
+}
+
+func TestNewRekeysSinceCountsOnlyNewReports(t *testing.T) {
+	base := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	reports := []client.RekeyReport{
+		{Started: base.Add(time.Second)},
+		{Started: base.Add(2 * time.Second), Code: "rejected"},
+		{Started: base.Add(3 * time.Second)},
+	}
+	count, cursor := newRekeysSince(reports, time.Time{})
+	if count != 2 || !cursor.Equal(base.Add(3*time.Second)) {
+		t.Fatalf("first window = (%d, %s), want (2, %s)", count, cursor, base.Add(3*time.Second))
+	}
+	count, next := newRekeysSince(reports, cursor)
+	if count != 0 || !next.Equal(cursor) {
+		t.Fatalf("second window repeated historical rekeys: (%d, %s)", count, next)
+	}
+	reports = append(reports, client.RekeyReport{Started: base.Add(4 * time.Second)})
+	count, next = newRekeysSince(reports, cursor)
+	if count != 1 || !next.Equal(base.Add(4*time.Second)) {
+		t.Fatalf("new window rekey = (%d, %s), want (1, %s)", count, next, base.Add(4*time.Second))
+	}
 }
 
 // Older baselines can run the overlaid direct-client harness without importing
@@ -382,11 +421,9 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 			result.failed = result.failed || done
 		} else {
 			stats = connection.client.Stats()
-			for _, rekey := range connection.client.RekeyReports() {
-				if rekey.Code == "" {
-					sample.Rekeys++
-				}
-			}
+			count, cursor := newRekeysSince(connection.client.RekeyReports(), connection.lastRekeyStarted)
+			sample.Rekeys += uint64(count)
+			tunnels[i].lastRekeyStarted = cursor
 		}
 		sample.QueueDrops += stats.CiphertextQueue.Dropped + stats.InboundQueue.Dropped
 		sample.QueueHighWater = max(sample.QueueHighWater, stats.CiphertextQueue.HighWater, stats.InboundQueue.HighWater)

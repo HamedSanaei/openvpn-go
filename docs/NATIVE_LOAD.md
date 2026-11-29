@@ -281,3 +281,37 @@ of 360 seconds, and no request pacing. It requests timed rekeys every
 60 seconds and restarts the local peer after every 20 windows. The run
 ended after 12 windows when the original synthetic certificates expired.
 The renewed 24-hour run and the 72-hour run remain qualification gates.
+
+## Two-host external-peer load mode
+
+The Linux-only `TestExternalNativeLoad` path reuses the native packet workload against an explicitly authorized remote OpenVPN peer. Unlike the local `TestNativeLoad` fixture, it does not start a peer, create a network namespace, or change host routes. It creates in-memory packet pipes, establishes the configured client sessions, and sends the existing 64/256/1400-byte mixed UDP workload through the authenticated tunnel to a lab-owned UDP echo service on the peer.
+
+The peer must run a UDP echo service bound to an address reachable **inside the VPN tunnel**. Bind it only to the private VPN-side address; do not expose the echo port publicly. The test profile must be private, mode `0600`, and must never be committed or printed.
+
+Example 24-hour Access Server run (Access Server licensing in the current lab permits at most two simultaneous sessions):
+
+```sh
+export OPENVPN_EXTERNAL_LOAD=1
+export OVPN_EXTERNAL_PROFILE=/root/private-lab-profile.ovpn
+export OVPN_EXTERNAL_ACCESS_SERVER_NAME='OpenVPN Server'
+export OVPN_EXTERNAL_REMOTE=1
+export OPENVPN_LOAD_ECHO_ADDR=VPN_GATEWAY_IP:26618
+export OPENVPN_LOAD_JSON=/var/tmp/openvpn-go-as-24h-udp.jsonl
+export OPENVPN_LOAD_NETWORK=udp
+export OPENVPN_LOAD_PACKETS=mixed
+export OPENVPN_LOAD_SESSIONS=2
+export OPENVPN_LOAD_WINDOWS=240
+export OPENVPN_LOAD_SECONDS=360
+export OPENVPN_LOAD_WARMUP=60
+export OPENVPN_LOAD_REKEY=60
+export OPENVPN_LOAD_BATCH=4
+export OPENVPN_LOAD_RESTART_EVERY=0
+
+go test -timeout=0 -run '^TestExternalNativeLoad$' -v ./tests/interop
+```
+
+This produces a JSONL sample for each six-minute window plus `.environment.json` and `.cleanup.json` sidecars. Files are created with restrictive permissions. For a 72-hour run, use 720 windows of 360 seconds. Do not start overlapping runs against a two-session Access Server license.
+
+For 64–1,000 session capacity work, use a separately provisioned Community peer with a suitable license and an independent load host; Access Server's two-session lab limit cannot qualify that target. The server-side peer must also be monitored for CPU, RSS, interface RX/TX, and kernel UDP errors. The client-side JSONL includes process/runtime resource metrics and packet latency/loss.
+
+The native-load `recent_rekeys` field is now defined as the number of successful rekeys observed since the preceding sample window (not the cumulative retained history). The client currently retains a bounded history of rekey reports, so keep the number of rekeys per sample window below that history limit; the 6-minute/60-second example stays within it. See issue #207 for the accounting fix and regression test.

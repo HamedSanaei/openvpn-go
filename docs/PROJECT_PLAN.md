@@ -14,6 +14,14 @@ Deliver a dependable Go library that implements the OpenVPN client protocol and 
 
 The first product is a client engine, not a server and not a complete VPN desktop application. It accepts a packet-oriented tunnel endpoint, establishes an authenticated OpenVPN session to one of a set of configured remotes, protects packets and exposes lifecycle, statistics and failure information to its caller.
 
+### Production operating model
+
+The intended deployment is a Linux server running OpenVPN-Go as a **client-side egress engine inside a server-side application** (initially 3x-ui/Xray). It is expected to be a long-lived component that may own many concurrent outbound tunnels and transport sustained, high-volume traffic. It is not intended to replace an OpenVPN server.
+
+Performance is therefore a first-class product requirement: bounded queues and memory, stable goroutine/FD counts, low per-packet allocations, CPU efficiency, throughput, p95/p99 latency, packet loss, session fairness, and correct rekey/reconnect under load. A passing functional test or a single-session handshake is not evidence of high-load readiness.
+
+Release qualification requires independent client and peer hosts, pinned toolchains and peer versions, reproducible workload settings, resource samples, and multi-hour/day soak runs. Same-host loopback results are useful for development but cannot qualify production capacity. No 64–1,000 session capacity claim is made until those independent tests pass.
+
 ## 2. Why a new implementation
 
 The legacy repository is MPL-2.0. This project is intended to have its own identity and a permissive license. Therefore the new implementation must not copy, translate, mechanically port or adapt implementation code, tests, comments, fixtures or documentation from that repository.

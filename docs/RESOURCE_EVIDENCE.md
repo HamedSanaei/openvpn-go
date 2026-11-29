@@ -65,3 +65,9 @@ ceiling. It keeps throughput and CPU as observations because this short
 sample varies with the host. Kernels with a working DCO device need
 separate measurements and must report the driver and backend used.
 [Benchmark harness](../tests/interop/comparative_bench_test.go) · [Go microbenchmark budgets](../tools/check_benchmarks.py) · [DCO decision](adr/0008-linux-data-offload.md)
+
+## 2026-11-29 ARM64 and server-side follow-up
+
+The pinned Go 1.26.11 Linux ARM64 race, vet, build, and three-sample benchmark gates passed on the current candidate tree. The native-load rekey counter correction, external two-host load harness, and detailed test limitations are recorded in the 2026-11-29 evidence report. The raw three-sample benchmark log is retained under docs/evidence.
+
+The long-mode seeded impairment rerun still reproduces an intermittent seed-29 Key ID 2 timeout; it is not a clean pass. No 24h/72h external load run or 64–1,000 session capacity claim is recorded yet.

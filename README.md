@@ -18,6 +18,14 @@ network adapter uses `iproute2` and can use `resolvectl` for DNS. The
 interoperability lab uses OpenVPN Community, OpenVPN 3 Core and OpenSSL as
 external test tools. [Interop test guide](tests/interop/README.md)
 
+## Production deployment target
+
+OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. It is not an OpenVPN server implementation. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
+
+That makes performance and operational stability product requirements, not optional polish. The design and release gates prioritize bounded memory and queues, low allocation rates, predictable CPU cost, packet throughput and latency, session fairness, and safe cancellation, reconnect, and rekey behavior under sustained load. High-concurrency and long-duration readiness must be demonstrated on independent client/peer hosts; loopback or same-host benchmarks are development evidence only.
+
+The project does **not** claim a production capacity number until the 24h/72h soak and multi-session tests on representative server hardware have passed. Current lab results and their limitations are recorded in the evidence documents.
+
 ## Design principles
 
 - Protocol correctness and interoperability before feature breadth.
