@@ -153,6 +153,55 @@ At 21 of 1,440 windows, the aggregate was 216,280 client sends and 196,185 match
 
 The shortfall remains stable. The per-batch 250 ms context deadline and late-response accounting remain hypotheses, not a confirmed root cause. Updated details are recorded in issue #209. The soak is still active.
 
+## Live external soak checkpoint - 2026-11-29 12:35 UTC
+
+The independent client runner and Access Server peer were re-inspected directly. The client JSONL had 31 completed measurement rows through 2026-11-29T12:34:38Z; the peer monitor had 37 samples through 12:35:23Z. The second client service, ovpn-go-external-24h-20261129b, is active with zero restarts. The earlier ovpn-go-external-24h-20261129 launch unit is failed and is not the active run. The active process has remained up since 12:02:37Z. Do not restart or interrupt it.
+
+### Client cumulative results (31 / 1,440 windows)
+
+| Metric | Result |
+|---|---:|
+| Client packets queued/sent | 319,264 |
+| Matching echo replies consumed | 289,601 |
+| Unmatched at measurement-window end | 29,663 (9.2911%) |
+| Per-window unmatched ratio | 9.1304%-9.375%; median 9.2816% |
+| Received payload bytes | 217,779,236 |
+| Successful rekeys observed in these windows | 61 |
+| p50 latency | 24.76 ms |
+| Maximum observed p95 | 26.31 ms |
+| Maximum observed p99 | 27.95 ms |
+| Client queue drops | 0 |
+| Kernel UDP input / receive-buffer / send-buffer errors | 0 / 0 / 0 |
+| Silent / failed tunnel windows | 0 / 0 |
+| Goroutines / FDs | 22 / 10 throughout |
+| Client RSS | 15.21-15.51 MB; median 15.37 MB |
+| Client heap | 0.90-3.72 MB; median 3.02 MB |
+| Driver CPU across the 31 measured windows | 54.41 seconds |
+
+The latest measured window (31) queued 10,304 packets and consumed 9,348 matching replies. The aggregate unmatched ratio remains stable rather than trending toward zero. These are harness-accounted unmatched responses, not yet confirmed tunnel packet loss.
+
+### Independent peer observations
+
+- Access Server 3.2.4 reports two active sessions from 178.105.85.25, assigned 172.27.232.21 and 172.27.232.22; both negotiate AES-256-GCM and have remained connected since 12:02:37Z.
+- The peer-side echo service and 60-second monitor are both active with zero service restarts.
+- The peer monitor recorded 37 samples. CPU busy was 0.23%-1.97% (median 0.685%); the latest available memory was approximately 2.81 GB.
+- The three OpenVPN process RSS values at the latest sample were approximately 11.8 MB, 3.3 MB and 11.0 MB, with 8, 5 and 7 file descriptors respectively.
+- Kernel UDP InErrors, RcvbufErrors and SndbufErrors remained zero. No increase in the sampled tunnel-interface error/drop counters was observed.
+- The echo service's receive counter advanced by 10,284 packets in its last 60-second health interval, close to the 10,304 client packets queued in window 31. The interval boundaries are not identical, and this counter is not a per-sequence delivery proof.
+
+### Harness accounting review - concrete late-response hazard
+
+A source review of tests/interop/native_load_test.go confirmed a measurement-harness hazard:
+
+1. Each four-packet batch uses a 250 ms context deadline (batchCtx).
+2. When ReadPacket reaches that deadline, the receive loop exits.
+3. The code then advances the sequence by the configured batch size.
+4. A reply arriving late from the previous batch has an ID below the new sequence and is discarded by the subsequent stale-ID check.
+
+Therefore, a response arriving after the 250 ms batch deadline can be counted as unmatched even if it eventually reaches the client. This is a confirmed accounting risk in the harness and a plausible contributor to the observed 9.2911% gap; it has not yet been quantified, and it does not prove that all unmatched packets are late replies. The active test binary has not been changed. Keep the current soak running unchanged, then validate a corrected drain/deadline strategy with sequence-level correlation and an independent packet capture before classifying the result as actual data-plane loss or a clean pass.
+
+This remains a two-session lifecycle/rekey soak, not a 64-1,000 session capacity qualification. The 24-hour run is only 31/1,440 windows complete at this checkpoint; 72-hour qualification remains a separate later gate.
+
 ## Measurement defect found and tracked
 
 The native-load JSON field `recent_rekeys` previously counted the full retained `RekeyReports()` history on every sample window, so it was cumulative rather than per-window. This would distort long-soak analysis.
