@@ -122,6 +122,23 @@ The peer echo service independently recorded 10,912 packets and 8,205,824 receiv
 
 This is a successful two-session external data-plane smoke on the pinned Go toolchain. It is not a throughput or concurrency-capacity claim. The lab Access Server remains limited to two concurrent sessions; the 64-1,000 session target requires a separate Community peer and load host.
 
+## 24-hour external soak: running
+
+- Start time: 2026-11-29T12:02:37Z
+- Measurement plan: 1,440 windows x 60 seconds (24 hours), plus 60 seconds of warmup
+- Rekey interval: 60 seconds
+- Concurrent sessions: 2 (the current Access Server lab limit)
+- Client runner: Linux ARM64, Go 1.26.11, CGO_ENABLED=0
+- Transport and workload: UDP, mixed 64/256/1400-byte packets, 1 ms batch pause
+- Client service: ovpn-go-external-24h-20261129b
+- Client JSONL: /var/tmp/ovpn-go-external-24h-20261129.jsonl
+- Client log: /var/tmp/ovpn-go-external-24h-20261129-run.log
+- Peer telemetry service: ovpn-go-peer-monitor-20261129 (60-second samples)
+- Peer JSONL: /var/tmp/ovpn-go-peer-monitor-20261129.jsonl
+- Echo service: tunnel-only UDP endpoint, bound to the firewall-approved server tunnel gateway and restricted to the UDP client pool
+
+The expected completion is approximately 2026-11-30T12:03:37Z if the run reaches all windows. The systemd service has a 26-hour runtime guard. These files remain on their respective lab hosts and are not committed; only sanitized evidence and summaries are stored in Git.
+
 ## Measurement defect found and tracked
 
 The native-load JSON field `recent_rekeys` previously counted the full retained `RekeyReports()` history on every sample window, so it was cumulative rather than per-window. This would distort long-soak analysis.
@@ -130,7 +147,7 @@ A per-tunnel timestamp cursor and deterministic regression test were added in th
 
 ## Long-duration and capacity status
 
-The pinned Go 1.26.11 external smoke now passes with two live data-plane sessions. The Linux-only TestExternalNativeLoad harness is opt-in and skips by default; it supports a private external profile, a lab-owned UDP echo endpoint inside the tunnel, mixed 64/256/1400-byte packets, multiple sessions, per-window metrics, and periodic rekey. The 24-hour run is being launched with 1,440 one-minute windows and a 60-second rekey interval; peer-side CPU, memory, interface, UDP/TCP, process RSS/FD, and file-handle telemetry is sampled every 60 seconds.
+The pinned Go 1.26.11 external smoke passed with two live data-plane sessions. The 24-hour run was started at 2026-11-29T12:02:37Z with 1,440 one-minute windows, a 60-second warmup, and a 60-second rekey interval. The peer-side monitor is active and records CPU, memory, interface, UDP/TCP, OpenVPN process RSS/FD, and system file-handle telemetry every 60 seconds. The run is not considered complete until all 1,440 windows finish and the final JSONL report is reviewed.
 
 The next Access Server run is limited to two sessions by the server's license. It can provide useful two-host sustained-load and resource-growth evidence, but it cannot qualify the 64–1,000 session capacity target. That requires an independent Community peer and a separate load host.
 
