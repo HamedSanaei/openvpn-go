@@ -1,0 +1,122 @@
+# Server-side load and interop evidence — 2026-11-29
+
+## Production operating target
+
+OpenVPN-Go is intended to run **on Linux servers as a long-lived VPN client engine embedded in server-side software**, initially 3x-ui/Xray gateways. It is not an OpenVPN server implementation. A production host may maintain many concurrent outbound tunnels and carry sustained, high-volume traffic through them.
+
+The product must therefore be qualified for bounded memory/queues, stable goroutine and FD counts, low per-packet allocations, CPU efficiency, packet throughput, p95/p99 latency, loss, fairness, and correct rekey/reconnect/cancellation under load. A successful handshake or a single-session test is functional evidence only; it is not a capacity claim.
+
+## Test environments
+
+| Role | Environment |
+|---|---|
+| Go client runner | Linux ARM64, 2 vCPU, approximately 3.7 GiB RAM, virtual `virtio_net` NIC |
+| External VPN peer | Linux x86_64, 2 vCPU, approximately 3.7 GiB RAM, OpenVPN Access Server 3.2.4 |
+| Local reference peer | OpenVPN Community 2.6.23, ARM64 build from the signed upstream release |
+| Pinned Go toolchain | Go 1.26.11 linux/arm64 |
+| Main source baseline | `fe4100c469ca1e1bda4de6ff4e4146100a30139e` |
+
+The signed Community 2.6.23 binary used for the deterministic impairment tests had SHA-256:
+
+`f36624daf7fb21b4809461171efd698fb21a5ff71eac625e1e42d1eade94b5fc`
+
+The Access Server interop exploration described below was initially run with Go 1.27.4, not the pinned Go 1.26.11. It is explicitly marked exploratory and must be repeated with the pinned toolchain before being treated as final release evidence.
+
+## Pinned ARM64 correctness gates
+
+The candidate working tree included the external-load test harness and the per-window rekey-metric correction. With Go 1.26.11:
+
+| Gate | Result |
+|---|---|
+| `go test -race ./...` | PASS |
+| `go vet ./...` | PASS |
+| `go build ./...` | PASS |
+| `TestNewRekeysSinceCountsOnlyNewReports` | PASS |
+| Full `go test -run '^$' -bench . -benchmem -benchtime=3s ./...` | PASS |
+| Three-sample `make bench` + `tools/check_benchmarks.py` | PASS |
+
+### Three-sample performance budget medians
+
+All measurements are ARM64 microbenchmarks, not network throughput.
+
+| Benchmark | Median | Budget | Result |
+|---|---:|---:|---|
+| AES-128-GCM data round trip | 3,219 ns/op; 3,072 B/op; 2 allocs | 10,000 ns; 3,300 B; 4 allocs | PASS |
+| AES-256-GCM data round trip | 3,437 ns/op; 3,072 B/op; 2 allocs | 10,000 ns; 3,300 B; 4 allocs | PASS |
+| ChaCha20-Poly1305 data round trip | 8,541 ns/op; 3,072 B/op; 2 allocs | 10,000 ns; 3,300 B; 4 allocs | PASS |
+| Discard unauthenticated frame | 1,792 ns/op; 1,536 B/op; 1 alloc | 8,000 ns; 1,650 B; 2 allocs | PASS |
+| Idle client | 94,671 ns/op; 20,259 B/op; 164 allocs; 15,030 idle B/client | 150,000 ns; 24,576 B; 185 allocs; 16,384 idle B/client | PASS |
+| Reconnect | 1.255 ms/op; 3,169 B/op; 54 allocs | 5 ms; 4,096 B; 55 allocs | PASS |
+
+Raw three-sample benchmark output is retained in [arm64-bench-gate-2026-11-29.txt](arm64-bench-gate-2026-11-29.txt).
+
+The broader three-second microbenchmark run also measured socket-echo and frame-write paths. On this ARM64 VM, UDP control echo was approximately 10.8–11.1 µs/op with p99 around 31–34 µs; TCP control echo was approximately 15.1–16.5 µs/op with p99 around 45–49 µs. Cancellable paths used additional allocations. TCP copy and scatter/gather frame-write paths were close in this microbenchmark, with no per-operation allocations. These are local socket benchmarks and must not be interpreted as physical-network throughput.
+
+## Seeded impairment and rekey regression
+
+The deterministic `TestLossySessionSoak` suite used the signed OpenVPN Community 2.6.23 reference peer and the pinned Go 1.26.11 toolchain.
+
+### Short mode
+
+- Base seed 29, race-enabled, `-count=5`: PASS 5/5.
+
+### Long mode
+
+`OPENVPN_SOAK_LONG=1`: four concurrent leases, 400 packets per lease, with packet loss, duplication, reordering, and rekey.
+
+| Base seed | Result | Details |
+|---:|---|---|
+| 29 | INTERMITTENT FAILURE | Three runs: two failed and one passed. Both failures timed out waiting for Key ID 2 while the affected client remained at Key ID 1; the failing lease was subtest seed 32. |
+| 34 | PASS | Four leases completed |
+| 2131 | PASS | Four leases completed |
+| 59341 | PASS | Four leases completed |
+
+This is a real unresolved regression signal, not a clean pass. The short 5/5 result does not override the long-mode failure. The long-mode runs are deterministic impairment tests lasting seconds, not 24-hour soak tests. Track this under [issue #119](https://github.com/HamedSanaei/openvpn-go/issues/119).
+
+## Access Server 3.2.4 exploratory two-host interop
+
+A private Auto-login profile was exported from the lab Access Server, transferred to the separate ARM64 client runner with restrictive file permissions, and removed from both hosts after the exploratory tests. No profile, client private key, password, or server endpoint is stored in this repository.
+
+The Go 1.27.4 exploratory run covered:
+
+- UDP remote: TLS 1.3, TLS-Crypt control protection, client certificate authentication, AES-256-GCM, TLS exporter key derivation, and Data Channel V2.
+- TCP remote: TLS 1.3, AES-256-GCM, TLS exporter, Data Channel V2, successful data exchange, and reconnect.
+- UDP rekey: three consecutive forced rekeys; the peer acknowledged Key IDs 1, 2, and 3 without replacing the session.
+- AES-128-GCM: a profile variant negotiated AES-128-GCM and completed data exchange/reconnect.
+- TLS proxy: TCP4 and TCP6 loopback listeners, certificate identity validation for two administrator-controlled DNS names, and rejection of an incorrect proxy identity before forwarding.
+
+For UDP and TCP, the external test reported two successful packet round trips across the initial and reconnect generations. The TLS-proxy test also completed two round trips across both generations.
+
+Scope limits:
+
+- This was a short interoperability test, not a throughput or capacity test.
+- The TCP/IPv6 result refers to the local TLS-proxy listener path. It does not prove direct IPv6 transport to the Access Server or inner IPv6 tunnel traffic.
+- TLS 1.2 was not independently re-qualified by this follow-up.
+- Access Server's current lab license allows at most two concurrent sessions; it cannot qualify 64–1,000 session capacity.
+- The result must be repeated using Go 1.26.11 before being treated as the pinned-toolchain release gate. See [issue #17](https://github.com/HamedSanaei/openvpn-go/issues/17).
+
+## Measurement defect found and tracked
+
+The native-load JSON field `recent_rekeys` previously counted the full retained `RekeyReports()` history on every sample window, so it was cumulative rather than per-window. This would distort long-soak analysis.
+
+A per-tunnel timestamp cursor and deterministic regression test were added in the candidate branch. The report now counts only newly observed successful rekeys since the previous window. The client currently retains a bounded rekey-report history; the documented six-minute window with a 60-second rekey interval stays below that retention limit. Track the correction under [issue #207](https://github.com/HamedSanaei/openvpn-go/issues/207).
+
+## Long-duration and capacity status
+
+No 24-hour or 72-hour external load test was active at the end of this evidence capture. The Linux-only `TestExternalNativeLoad` harness has been added in the candidate branch and compiled on ARM64; it is opt-in and skips by default. It supports a private external profile, a lab-owned UDP echo endpoint inside the tunnel, mixed 64/256/1400-byte packets, multiple sessions, per-window metrics, and periodic rekey.
+
+The next Access Server run is limited to two sessions by the server's license. It can provide useful two-host sustained-load and resource-growth evidence, but it cannot qualify the 64–1,000 session capacity target. That requires an independent Community peer and a separate load host.
+
+## Remaining qualification blockers
+
+- **#119 — Soak/rekey:** investigate the intermittent seed-29 long-mode Key ID 2 timeout, then run 24h and 72h independent-host soaks.
+- **#120 — Native load:** start the two-host external load run; then qualify higher concurrency with a separate Community peer.
+- **#115 — Session capacity:** the two-session Access Server lab is insufficient for the 64–1,000 session target.
+- **#117 — Batched UDP I/O:** current microbenchmarks are a baseline, not a saturated two-host batch-backend comparison.
+- **#118 — DCO:** available hosts expose virtual `virtio_net` NICs, not physical 1/10GbE hardware. The in-tree `ovpn` module exists, but an isolated `ip link add type ovpn` probe returned `Unknown device type`; no DCO throughput claim is made.
+- **#16 — RouterOS:** the existing CHR 7.25.2 virtual evidence remains documented; physical RB5009 qualification is still pending.
+- **#17 — Access Server/provider matrix:** repeat the exploratory run with Go 1.26.11 and continue the remaining provider-profile coverage.
+
+## Release interpretation
+
+The current evidence demonstrates functional interoperability and passing in-process performance budgets on a small ARM64 VM. It does **not** establish production capacity, high-throughput behavior on physical NICs, 64–1,000 concurrent sessions, or 24h/72h stability. OpenVPN-Go remains targeted at long-lived, server-side, high-traffic use, and those requirements remain release gates.

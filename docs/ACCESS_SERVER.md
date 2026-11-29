@@ -193,3 +193,9 @@ executions including the earlier repeated v2 cases); these are
 not a full Cartesian product or all product features.
 
 For the later accelerated rekey comparison with the bundled native client, see [additional server evidence](SERVER_INTEROP.md#access-server-accelerated-rekey-comparison-2026-11-27). The comparison does not qualify normal-interval TCP rekey.
+
+## 2026-11-29 two-host follow-up
+
+A separate exploratory two-host run was performed against Access Server 3.2.4 using an ARM64 Linux client runner and an x86_64 Linux Access Server peer. It exercised the UDP and TCP remotes, TLS 1.3, AES-256-GCM and AES-128-GCM, three forced UDP rekeys, reconnect/data exchange, and TLS-proxy identity checks on IPv4 and IPv6 loopback listeners. The detailed, explicitly scoped results and limitations are recorded in [the 2026-11-29 server-side evidence report](evidence/server-side-load-and-interop-2026-11-29.md).
+
+Important qualification note: this exploratory run used Go 1.27.4 rather than the repository-pinned Go 1.26.11. It is useful interoperability evidence, but it is not the final pinned-toolchain release gate. The profile was removed after the run; no credentials, client private keys, or raw profile are stored in the repository. A new pinned-toolchain external load run must be completed before using it as production performance evidence.

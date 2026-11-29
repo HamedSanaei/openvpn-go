@@ -81,3 +81,10 @@ Every implementation task must reference one or more requirement IDs. The
 criterion and a milestone. The [task mapping](TASKS.md#requirement-mapping)
 links the engineering work to those criteria. Each MUST requires passing
 evidence before its stated delivery gate.
+
+### Server-side production and performance requirements
+
+- **NFR-011 — Server-side operating model:** The package is a client engine intended to be embedded in long-lived Linux server processes (for example 3x-ui/Xray gateways). It is not an OpenVPN server. The implementation must support many concurrent outbound tunnels and sustained traffic without unbounded resource growth.
+- **NFR-012 — Bounded resources:** Under steady-state and churn, memory, goroutines, file descriptors, queues, and retry state must remain bounded. Measurements must include RSS/PSS, Go heap/GC, goroutines, FDs, CPU, packet/byte rates, queue drops, and connection/rekey counts.
+- **NFR-013 — Performance qualification:** Release capacity claims require independent client and peer hosts, representative server hardware, controlled 64/128/256/512/1,000-session workloads where supported, packet-size mixes, and multi-hour/day runs. Same-host loopback and single-session interop are not capacity evidence.
+- **NFR-014 — Soak and recovery:** Long-duration qualification must include at least 24h and 72h soak profiles, periodic rekey, reconnect/cancellation, packet loss/reordering, and post-cleanup resource checks. Every run must record the exact commit, Go version, peer version, workload parameters, and raw per-window metrics.

@@ -230,3 +230,6 @@ authentication, observed TLS version/cipher/data format, fixture revision and
 result. Use an immutable image digest once the harness has built the server.
 Only a passing record supports a compatibility claim. Reassess the server pin
 before certifying a release. [Interop harness plan](../tests/interop/README.md)
+
+
+> **2026-11-29 follow-up:** A separate two-host Access Server 3.2.4 exploratory run covered UDP/TCP, AES-128/256-GCM, forced UDP rekey, reconnect/data exchange, and TLS-proxy identity checks. It used Go 1.27.4 rather than the pinned Go 1.26.11 and is therefore recorded as exploratory, not as the final release gate. See [the detailed evidence report](evidence/server-side-load-and-interop-2026-11-29.md).
