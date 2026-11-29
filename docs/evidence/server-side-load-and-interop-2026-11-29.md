@@ -357,3 +357,9 @@ The prepared systemd unit ovpn-go-community-24h.service was started on the indep
 Run configuration: Go 1.26.11, Linux ARM64, CGO_ENABLED=0, OpenVPN Community Edition 2.7.0 on UDP/1194, two simultaneous UDP sessions, mixed 64/256/1400-byte payloads, 1 ms batch pause, 60-second rekey interval, 1,440 one-minute measurement windows, pending-sequence accounting, a 1-second final response drain and a 26-hour systemd/runtime timeout. The peer-side 60-second monitor and UDP echo service are active.
 
 Expected measurement completion is approximately 2026-11-30T13:24:58Z (after the 60-second warmup plus 24 hours of windows). This is an active two-session lifecycle/rekey soak only; it is not a capacity qualification. No completion or passing result is claimed at start.
+
+## 2026-11-29 13:25 UTC early-run verification
+
+A direct check at 13:25:08Z confirms the 24-hour client unit is active/running with zero restarts. The Go test process authenticated both sessions and reported tunnel addresses 10.77.0.2 and 10.77.0.3. The client JSONL still had zero completed measurement rows at this instant, as expected: the 60-second warmup and first 60-second measurement window had not yet completed.
+
+On the peer, openvpn-server@community.service, the Community UDP echo service and the peer monitor were all active/running with zero restarts. The peer monitor had 22 samples. OpenVPN Community status explicitly reports GLOBAL_STATS,dco_enabled,1: server-side DCO is enabled. This does not imply DCO on the pure-Go client or a physical-NIC offload benchmark.
