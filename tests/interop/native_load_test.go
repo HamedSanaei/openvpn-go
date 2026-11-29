@@ -354,7 +354,7 @@ func loadConfig(t *testing.T) loadSettings {
 		return fallback
 	}
 	settings := loadSettings{
-		sessions: integer("SESSIONS", 1, 1, 1000), windows: integer("WINDOWS", 3, 1, 720),
+		sessions: integer("SESSIONS", 1, 1, 1000), windows: integer("WINDOWS", 3, 1, 2000),
 		batch: integer("BATCH", 4, 1, 8), restartEvery: integer("RESTART_EVERY", 0, 0, 720),
 		duration: time.Duration(integer("SECONDS", 3, 1, 3600)) * time.Second,
 		warmup:   time.Duration(integer("WARMUP", 1, 0, 600)) * time.Second,

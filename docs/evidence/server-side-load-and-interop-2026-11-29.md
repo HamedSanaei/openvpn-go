@@ -75,7 +75,7 @@ This is a real unresolved regression signal, not a clean pass. The short 5/5 res
 
 ## Access Server 3.2.4 exploratory two-host interop
 
-A private Auto-login profile was exported from the lab Access Server, transferred to the separate ARM64 client runner with restrictive file permissions, and removed from both hosts after the exploratory tests. No profile, client private key, password, or server endpoint is stored in this repository.
+The private Auto-login profile used for the Go 1.27.4 exploratory tests was removed after that run. For the new pinned-toolchain soak, a fresh profile was exported and transferred to the separate ARM64 runner with restrictive file permissions; it remains outside Git and will be removed after the run. No profile, client private key, password, or server endpoint is stored in this repository.
 
 The Go 1.27.4 exploratory run covered:
 
@@ -95,6 +95,33 @@ Scope limits:
 - Access Server's current lab license allows at most two concurrent sessions; it cannot qualify 64–1,000 session capacity.
 - The result must be repeated using Go 1.26.11 before being treated as the pinned-toolchain release gate. See [issue #17](https://github.com/HamedSanaei/openvpn-go/issues/17).
 
+## Pinned Go 1.26.11 external two-host smoke
+
+A fresh external smoke was run against Access Server 3.2.4 from the separate Linux ARM64 runner with CGO_ENABLED=0 and Go 1.26.11. The run used two simultaneous UDP sessions, mixed 64/256/1400-byte payloads, a 5-second warmup, a 30-second measurement window, a 1 ms batch pause, and the private tunnel-side UDP echo service.
+
+The clients received distinct addresses in the Access Server UDP pool (172.27.232.0/21). The echo service is bound to the firewall-approved server tunnel gateway 172.27.224.1:26618 and only accepts source addresses from the UDP client pool. It is not exposed on the public interface.
+
+| Metric | Result |
+|---|---:|
+| Sessions | 2 |
+| Packets sent in measured window | 9,352 |
+| Echoes received in measured window | 9,344 |
+| Echoes per tunnel (min/max) | 4,672 / 4,672 |
+| Payload bytes | 7,026,688 |
+| p50 / p95 / p99 latency | 24.76 / 26.31 / 26.31 ms |
+| Client driver CPU | 1.401 s |
+| Driver allocations | 180,035; 33,673,936 bytes |
+| Heap / RSS | 2,658,208 / 14,999,552 bytes |
+| Goroutines / FDs | 22 / 10 |
+| GC cycles / pause | 13 / 2.96 ms |
+| Queue drops / high-water mark | 0 / 3 |
+| Kernel UDP input / receive-buffer / send-buffer errors | 0 / 0 / 0 |
+| Silent / failed tunnels | 0 / 0 |
+
+The peer echo service independently recorded 10,912 packets and 8,205,824 received bytes during the run interval, including the warmup phase. The eight-packet difference between measured sends and measured echoes is retained as a window-boundary observation; it is not reported as zero packet loss. No client queue drops or kernel UDP errors were observed.
+
+This is a successful two-session external data-plane smoke on the pinned Go toolchain. It is not a throughput or concurrency-capacity claim. The lab Access Server remains limited to two concurrent sessions; the 64-1,000 session target requires a separate Community peer and load host.
+
 ## Measurement defect found and tracked
 
 The native-load JSON field `recent_rekeys` previously counted the full retained `RekeyReports()` history on every sample window, so it was cumulative rather than per-window. This would distort long-soak analysis.
@@ -103,7 +130,7 @@ A per-tunnel timestamp cursor and deterministic regression test were added in th
 
 ## Long-duration and capacity status
 
-No 24-hour or 72-hour external load test was active at the end of this evidence capture. The Linux-only `TestExternalNativeLoad` harness has been added in the candidate branch and compiled on ARM64; it is opt-in and skips by default. It supports a private external profile, a lab-owned UDP echo endpoint inside the tunnel, mixed 64/256/1400-byte packets, multiple sessions, per-window metrics, and periodic rekey.
+The pinned Go 1.26.11 external smoke now passes with two live data-plane sessions. The Linux-only TestExternalNativeLoad harness is opt-in and skips by default; it supports a private external profile, a lab-owned UDP echo endpoint inside the tunnel, mixed 64/256/1400-byte packets, multiple sessions, per-window metrics, and periodic rekey. The 24-hour run is being launched with 1,440 one-minute windows and a 60-second rekey interval; peer-side CPU, memory, interface, UDP/TCP, process RSS/FD, and file-handle telemetry is sampled every 60 seconds.
 
 The next Access Server run is limited to two sessions by the server's license. It can provide useful two-host sustained-load and resource-growth evidence, but it cannot qualify the 64–1,000 session capacity target. That requires an independent Community peer and a separate load host.
 
