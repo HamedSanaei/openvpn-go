@@ -45,10 +45,13 @@ type loadSample struct {
 	PauseUS             int           `json:"pause_us"`
 	RestartEvery        int           `json:"restart_every"`
 	RekeySeconds        int           `json:"rekey_seconds"`
+	LateResponseGraceMS int           `json:"late_response_grace_ms"`
 	Managed             bool          `json:"managed,omitempty"`
 	Seconds             float64       `json:"seconds"`
 	Sent                uint64        `json:"sent"`
 	Received            uint64        `json:"received"`
+	LateResponses       uint64        `json:"late_responses"`
+	UnmatchedAfterDrain uint64        `json:"unmatched_after_drain"`
 	PayloadBytes        uint64        `json:"payload_bytes"`
 	ReceivedBySize      [3]uint64     `json:"received_by_size"`
 	P50                 time.Duration `json:"p50_ns"`
@@ -177,6 +180,8 @@ type loadTraffic struct {
 	latency                 loadHistogram
 	failed                  bool
 	firstResponse           time.Time
+	lateResponses           uint64
+	pendingAfterDrain       uint64
 }
 
 // TestNativeLoad uses only loopback and an isolated peer. It writes one
@@ -354,7 +359,7 @@ func loadConfig(t *testing.T) loadSettings {
 		return fallback
 	}
 	settings := loadSettings{
-		sessions: integer("SESSIONS", 1, 1, 1000), windows: integer("WINDOWS", 3, 1, 720),
+		sessions: integer("SESSIONS", 1, 1, 1000), windows: integer("WINDOWS", 3, 1, 2000),
 		batch: integer("BATCH", 4, 1, 8), restartEvery: integer("RESTART_EVERY", 0, 0, 720),
 		duration: time.Duration(integer("SECONDS", 3, 1, 3600)) * time.Second,
 		warmup:   time.Duration(integer("WARMUP", 1, 0, 600)) * time.Second,
@@ -391,12 +396,13 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 		workers.Go(func() { loadLoop(ctx, settings, tunnel, echo, window, &traffic[i]) })
 	}
 	workers.Wait()
+	<-ctx.Done()
 	sample := loadSample{Window: window, Network: settings.network, Workload: settings.workload, Sessions: len(tunnels),
 		Managed: settings.managed, MinTunnelEchoes: ^uint64(0),
 		Batch: settings.batch, ConfiguredSeconds: int(duration / time.Second), RestartEvery: settings.restartEvery,
 		WarmupSeconds: int(settings.warmup / time.Second), ExpectedWindows: settings.windows,
 		PauseUS:      int(settings.pause / time.Microsecond),
-		RekeySeconds: int(settings.rekey / time.Second), Seconds: time.Since(start).Seconds(), CPUSeconds: processLoadCPU(t) - cpu}
+		RekeySeconds: int(settings.rekey / time.Second), LateResponseGraceMS: int(loadLateResponseGrace / time.Millisecond), Seconds: time.Since(start).Seconds(), CPUSeconds: processLoadCPU(t) - cpu}
 	runtime.ReadMemStats(&after)
 	sample.Allocations, sample.AllocatedBytes = after.Mallocs-before.Mallocs, after.TotalAlloc-before.TotalAlloc
 	var histogram, recovery loadHistogram
@@ -404,6 +410,8 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 	for i, result := range traffic {
 		sample.Sent += result.sent
 		sample.Received += result.received
+		sample.LateResponses += result.lateResponses
+		sample.UnmatchedAfterDrain += result.pendingAfterDrain
 		sample.PayloadBytes += result.payload
 		for j, count := range result.receivedBySize {
 			sample.ReceivedBySize[j] += count
@@ -504,11 +512,110 @@ func processLoadCPU(t *testing.T) float64 {
 	return float64(usage.Utime.Nano()+usage.Stime.Nano()) / float64(time.Second)
 }
 
+const (
+	loadBatchTimeout      = 250 * time.Millisecond
+	loadLateResponseGrace = time.Second
+)
+
+type pendingLoadPacket struct {
+	sentAt   time.Time
+	size     int
+	deadline time.Time
+	source   [4]byte
+}
+
+func recordLoadReply(reply []byte, n, window int, peer [4]byte, echo netip.AddrPort,
+	pending map[uint64]pendingLoadPacket, traffic *loadTraffic, arrived time.Time) (uint64, bool) {
+	if n < 40 || reply[0] != 0x45 || reply[9] != 17 ||
+		string(reply[12:16]) != string(peer[:]) ||
+		binary.BigEndian.Uint16(reply[20:22]) != echo.Port() || binary.BigEndian.Uint16(reply[22:24]) != 26618 ||
+		binary.BigEndian.Uint32(reply[28:32]) != uint32(window) {
+		return 0, false
+	}
+	id := binary.BigEndian.Uint64(reply[32:40])
+	packet, ok := pending[id]
+	if !ok || n != packet.size || string(reply[16:20]) != string(packet.source[:]) {
+		return 0, false
+	}
+	delete(pending, id)
+	if arrived.After(packet.deadline) {
+		traffic.lateResponses++
+	}
+	if traffic.firstResponse.IsZero() {
+		traffic.firstResponse = arrived
+	}
+	traffic.received++
+	traffic.payload += uint64(n - 28)
+	switch n {
+	case 64:
+		traffic.receivedBySize[0]++
+	case 256:
+		traffic.receivedBySize[1]++
+	case 1400:
+		traffic.receivedBySize[2]++
+	}
+	traffic.latency.observe(arrived.Sub(packet.sentAt))
+	return id, true
+}
+
+func TestLoadReplyAccountingTracksLateResponsesOnce(t *testing.T) {
+	echo := netip.MustParseAddrPort("10.77.0.1:26619")
+	peer := echo.Addr().As4()
+	source := [4]byte{10, 77, 0, 2}
+	sentAt := time.Unix(1, 0)
+	deadline := sentAt.Add(loadBatchTimeout)
+	pending := map[uint64]pendingLoadPacket{
+		7: {sentAt: sentAt, size: 64, deadline: deadline, source: source},
+	}
+	var traffic loadTraffic
+	reply := make([]byte, 64)
+	reply[0], reply[9] = 0x45, 17
+	copy(reply[12:16], peer[:])
+	copy(reply[16:20], source[:])
+	binary.BigEndian.PutUint16(reply[20:22], echo.Port())
+	binary.BigEndian.PutUint16(reply[22:24], 26618)
+	binary.BigEndian.PutUint32(reply[28:32], 3)
+	binary.BigEndian.PutUint64(reply[32:40], 7)
+
+	id, ok := recordLoadReply(reply, len(reply), 3, peer, echo, pending, &traffic, deadline.Add(time.Millisecond))
+	if !ok || id != 7 || traffic.received != 1 || traffic.lateResponses != 1 || len(pending) != 0 {
+		t.Fatalf("late response accounting = (id=%d, ok=%t, received=%d, late=%d, pending=%d)",
+			id, ok, traffic.received, traffic.lateResponses, len(pending))
+	}
+	if _, ok := recordLoadReply(reply, len(reply), 3, peer, echo, pending, &traffic, deadline.Add(2*time.Millisecond)); ok ||
+		traffic.received != 1 || traffic.lateResponses != 1 {
+		t.Fatal("duplicate response was counted more than once")
+	}
+}
+
+func TestLoadReplyAccountingKeepsPendingOnWrongSize(t *testing.T) {
+	echo := netip.MustParseAddrPort("10.77.0.1:26619")
+	peer := echo.Addr().As4()
+	source := [4]byte{10, 77, 0, 2}
+	pending := map[uint64]pendingLoadPacket{
+		9: {sentAt: time.Unix(1, 0), size: 64, deadline: time.Unix(2, 0), source: source},
+	}
+	var traffic loadTraffic
+	reply := make([]byte, 65)
+	reply[0], reply[9] = 0x45, 17
+	copy(reply[12:16], peer[:])
+	copy(reply[16:20], source[:])
+	binary.BigEndian.PutUint16(reply[20:22], echo.Port())
+	binary.BigEndian.PutUint16(reply[22:24], 26618)
+	binary.BigEndian.PutUint32(reply[28:32], 4)
+	binary.BigEndian.PutUint64(reply[32:40], 9)
+
+	if _, ok := recordLoadReply(reply, len(reply), 4, peer, echo, pending, &traffic, time.Unix(3, 0)); ok ||
+		traffic.received != 0 || len(pending) != 1 {
+		t.Fatal("wrong-sized response consumed a pending request")
+	}
+}
+
 func loadLoop(ctx context.Context, settings loadSettings, tunnel loadTunnel, echo netip.AddrPort, window int, traffic *loadTraffic) {
 	var request, reply [1400]byte
-	var sent [8]time.Time
-	var sizes [8]int
 	var sequence uint64
+	var source [4]byte
+	pending := make(map[uint64]pendingLoadPacket, settings.batch*2)
 	peer := echo.Addr().As4()
 	payloads := [...]int{64, 256, 1400, 1400}
 	fixed, _ := strconv.Atoi(settings.workload)
@@ -523,19 +630,27 @@ func loadLoop(ctx context.Context, settings loadSettings, tunnel loadTunnel, ech
 		pacer.Stop()
 		defer pacer.Stop()
 	}
+
+load:
 	for ctx.Err() == nil {
+		// Leave a full batch timeout for the last outstanding replies.
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= loadBatchTimeout {
+			break load
+		}
 		address := tunnel.address()
 		if !address.Is4() {
 			select {
 			case <-ctx.Done():
-				return
+				break load
 			case <-time.After(10 * time.Millisecond):
 			}
 			continue
 		}
-		source := address.As4()
+		source = address.As4()
 		copy(request[12:16], source[:])
-		batchCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		batchStart := sequence
+		batchCtx, cancel := context.WithTimeout(ctx, loadBatchTimeout)
+		deadline, _ := batchCtx.Deadline()
 		var queued int
 		for i := range settings.batch {
 			length := fixed
@@ -546,19 +661,21 @@ func loadLoop(ctx context.Context, settings loadSettings, tunnel loadTunnel, ech
 			binary.BigEndian.PutUint16(request[10:12], 0)
 			binary.BigEndian.PutUint16(request[10:12], checksum(request[:20], 0))
 			binary.BigEndian.PutUint16(request[24:26], uint16(length-20))
-			binary.BigEndian.PutUint64(request[32:40], sequence+uint64(i))
-			sent[i], sizes[i] = time.Now(), length
+			id := sequence + uint64(i)
+			binary.BigEndian.PutUint64(request[32:40], id)
+			sentAt := time.Now()
 			if err := tunnel.app.WritePacket(batchCtx, request[:length]); err != nil {
 				if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 					traffic.failed = true
 				}
 				break
 			}
+			pending[id] = pendingLoadPacket{sentAt: sentAt, size: length, deadline: deadline, source: source}
 			queued++
 		}
 		traffic.sent += uint64(queued)
-		var seen uint8
-		for matched := 0; matched < queued; {
+		batchEnd := batchStart + uint64(queued)
+		for matchedCurrent := 0; matchedCurrent < queued; {
 			n, err := tunnel.app.ReadPacket(batchCtx, reply[:])
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 				break
@@ -566,39 +683,12 @@ func loadLoop(ctx context.Context, settings loadSettings, tunnel loadTunnel, ech
 			if err != nil {
 				traffic.failed = true
 				cancel()
-				return
+				break load
 			}
-			if n < 40 || reply[0] != 0x45 || reply[9] != 17 ||
-				string(reply[12:16]) != string(peer[:]) || string(reply[16:20]) != string(source[:]) ||
-				binary.BigEndian.Uint16(reply[20:22]) != echo.Port() || binary.BigEndian.Uint16(reply[22:24]) != 26618 ||
-				binary.BigEndian.Uint32(reply[28:32]) != uint32(window) {
-				continue
+			id, matched := recordLoadReply(reply[:], n, window, peer, echo, pending, traffic, time.Now())
+			if matched && id >= batchStart && id < batchEnd {
+				matchedCurrent++
 			}
-			id := binary.BigEndian.Uint64(reply[32:40])
-			if id < sequence || id >= sequence+uint64(queued) {
-				continue
-			}
-			index := id - sequence
-			if n != sizes[index] || seen&(1<<index) != 0 {
-				continue
-			}
-			seen |= 1 << index
-			matched++
-			arrived := time.Now()
-			if traffic.firstResponse.IsZero() {
-				traffic.firstResponse = arrived
-			}
-			traffic.received++
-			traffic.payload += uint64(n - 28)
-			switch n {
-			case 64:
-				traffic.receivedBySize[0]++
-			case 256:
-				traffic.receivedBySize[1]++
-			case 1400:
-				traffic.receivedBySize[2]++
-			}
-			traffic.latency.observe(arrived.Sub(sent[index]))
 		}
 		sequence += uint64(settings.batch)
 		cancel()
@@ -606,9 +696,26 @@ func loadLoop(ctx context.Context, settings loadSettings, tunnel loadTunnel, ech
 			pacer.Reset(settings.pause)
 			select {
 			case <-ctx.Done():
-				return
+				break load
 			case <-pacer.C:
 			}
 		}
 	}
+
+	if len(pending) != 0 {
+		drainCtx, cancel := context.WithTimeout(context.Background(), loadLateResponseGrace)
+		for len(pending) != 0 {
+			n, err := tunnel.app.ReadPacket(drainCtx, reply[:])
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				break
+			}
+			if err != nil {
+				traffic.failed = true
+				break
+			}
+			recordLoadReply(reply[:], n, window, peer, echo, pending, traffic, time.Now())
+		}
+		cancel()
+	}
+	traffic.pendingAfterDrain = uint64(len(pending))
 }

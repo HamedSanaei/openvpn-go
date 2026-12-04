@@ -167,6 +167,7 @@ func TestExternalNativeLoad(t *testing.T) {
 		if !ok || !info.TunnelIP.Is4() {
 			t.Fatalf("external session %d did not receive an authenticated IPv4 address", i)
 		}
+		t.Logf("external session %d authenticated tunnel address: %s", i+1, info.TunnelIP)
 	}
 	t.Logf("external workload ready: transport=%s tunnels=%d windows=%d", settings.network, settings.sessions, settings.windows)
 
