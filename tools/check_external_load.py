@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import datetime as dt
+import ipaddress
 import json
 import math
 import os
@@ -139,6 +140,20 @@ def source(value: object) -> dict:
     return value
 
 
+def endpoint(value: object) -> str:
+    if not isinstance(value, str):
+        raise InvalidEvidence("missing lab echo endpoint")
+    try:
+        address, port = value.rsplit(":", 1)
+        parsed = ipaddress.ip_address(address)
+        port_number = int(port)
+    except (ValueError, TypeError) as error:
+        raise InvalidEvidence("invalid lab echo endpoint") from error
+    if parsed.version != 4 or not 0 < port_number <= 65535:
+        raise InvalidEvidence("lab echo endpoint must be IPv4 with a valid port")
+    return f"{parsed}:{port_number}"
+
+
 def validate_environment(environment: dict) -> dict:
     if environment.get("schema") != SCHEMA:
         raise InvalidEvidence("external environment schema is not 1")
@@ -165,6 +180,7 @@ def validate_environment(environment: dict) -> dict:
     return {
         "run_id": run_id,
         "network": network,
+        "echo_addr": endpoint(environment.get("echo_addr")),
         "workload": workload,
         "sessions": sessions,
         "window_seconds": seconds,
@@ -228,6 +244,8 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         "kernel_udp_receive_buffer_errors": 0, "kernel_udp_send_buffer_errors": 0,
     }
     previous_finish = None
+    previous_client = {}
+    client_resets = set()
     for index, row in enumerate(rows, 1):
         if count(row, "window", 2000) != index:
             raise InvalidEvidence("non-consecutive window set")
@@ -314,9 +332,14 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         aggregate["payload_bytes"] += payload
         aggregate["queue_drops"] = max(aggregate["queue_drops"], count(row, "queue_drops"))
         aggregate["queue_high_water"] = max(aggregate["queue_high_water"], count(row, "queue_high_water"))
+        for key in ("kernel_udp_input_errors", "kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors"):
+            value = count(row, key)
+            if key in previous_client and value < previous_client[key]:
+                client_resets.add(key)
+            previous_client[key] = value
     for key in ("kernel_udp_input_errors", "kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors"):
         first, last = count(rows[0], key), count(rows[-1], key)
-        aggregate[key] = last - first if last >= first else None
+        aggregate[key] = last - first if key not in client_resets else None
     aggregate["client_counter_scope"] = "first-to-last observed; no pre-run baseline"
     return rows, aggregate
 
@@ -379,49 +402,57 @@ def optional_int(row: object, key: str) -> int | None:
 
 def optional_softnet_delta(samples: list[dict], baseline: int, end: int, notes: list[str]) -> dict | None:
     first = previous = None
+    keys = ("dropped", "time_squeeze")
     for sample in samples[baseline:end + 1]:
         rows = sample.get("softnet")
         if not isinstance(rows, list) or not rows:
             note_optional(notes, "softnet evidence is incomplete")
             return None
-        if any(optional_int(item, key) is None for item in rows for key in ("dropped", "time_squeeze")):
-            note_optional(notes, "softnet evidence is incomplete")
-            return None
-        current = {
-            "cpu_ids": tuple(item.get("cpu") for item in rows),
-            "dropped": sum(item["dropped"] for item in rows),
-            "time_squeeze": sum(item["time_squeeze"] for item in rows),
-        }
-        if previous is not None:
-            if current["cpu_ids"] != previous["cpu_ids"] or any(
-                    current[key] < previous[key] for key in ("dropped", "time_squeeze")):
-                note_optional(notes, "softnet identities or counters reset; softnet deltas are unavailable")
+        current = {}
+        for item in rows:
+            cpu_id = item.get("cpu") if isinstance(item, dict) else None
+            values = {key: optional_int(item, key) for key in keys}
+            if type(cpu_id) is not int or any(value is None for value in values.values()):
+                note_optional(notes, "softnet evidence is incomplete")
                 return None
+            current[cpu_id] = values
+        if not current or (previous is not None and set(current) != set(previous)):
+            note_optional(notes, "softnet CPU identities changed; softnet deltas are unavailable")
+            return None
+        if previous is not None and any(
+                current[cpu_id][key] < previous[cpu_id][key] for cpu_id in current for key in keys):
+            note_optional(notes, "softnet counters reset; softnet deltas are unavailable")
+            return None
         if first is None:
             first = current
         previous = current
-    return {key: previous[key] - first[key] for key in ("dropped", "time_squeeze")}
+    return {key: sum(previous[cpu_id][key] - first[cpu_id][key] for cpu_id in previous) for key in keys}
 
 
 def optional_cpu_steal_delta(samples: list[dict], baseline: int, end: int, notes: list[str]) -> int | None:
     first = previous = None
     for sample in samples[baseline:end + 1]:
         cpus = sample.get("cpu")
-        if not isinstance(cpus, dict) or not cpus or any(optional_int(values, "steal") is None for values in cpus.values()):
+        if not isinstance(cpus, dict) or not cpus:
             note_optional(notes, "CPU/steal evidence is incomplete")
             return None
-        current = {
-            "cpu_ids": tuple(sorted(cpus)),
-            "steal": sum(values["steal"] for values in cpus.values()),
-        }
-        if previous is not None:
-            if current["cpu_ids"] != previous["cpu_ids"] or current["steal"] < previous["steal"]:
-                note_optional(notes, "CPU identities or counters reset; CPU/steal deltas are unavailable")
+        current = {}
+        for cpu_id, values in cpus.items():
+            steal = optional_int(values, "steal")
+            if steal is None:
+                note_optional(notes, "CPU/steal evidence is incomplete")
                 return None
+            current[cpu_id] = steal
+        if previous is not None and set(current) != set(previous):
+            note_optional(notes, "CPU identities changed; CPU/steal deltas are unavailable")
+            return None
+        if previous is not None and any(current[cpu_id] < previous[cpu_id] for cpu_id in current):
+            note_optional(notes, "CPU counters reset; CPU/steal deltas are unavailable")
+            return None
         if first is None:
             first = current
         previous = current
-    return previous["steal"] - first["steal"]
+    return sum(previous[cpu_id] - first[cpu_id] for cpu_id in previous)
 
 
 def optional_interface_delta(samples: list[dict], baseline: int, end: int, name: str,
@@ -459,6 +490,28 @@ def window_bounds(times: list[dt.datetime], finishes: list[dt.datetime],
     return baseline, end
 
 
+def echo_status_bounds(samples: list[dict], times: list[dt.datetime], finishes: list[dt.datetime],
+                       first_start: dt.datetime, last_finish: dt.datetime) -> tuple[int, int]:
+    margin = dt.timedelta(seconds=CLOCK_TOLERANCE_SECONDS)
+    baseline = -1
+    for index in range(bisect.bisect_right(finishes, first_start - margin) - 1, -1, -1):
+        updated = timestamp(samples[index].get("echo_stats"), "updated_at")
+        if updated <= first_start - margin:
+            baseline = index
+            break
+    if baseline < 0:
+        raise InvalidEvidence("peer echo has no completed pre-measurement status")
+    post = -1
+    for index in range(bisect.bisect_left(times, last_finish + margin), len(samples)):
+        updated = timestamp(samples[index].get("echo_stats"), "updated_at")
+        if updated >= last_finish + margin:
+            post = index
+            break
+    if post < 0 or post <= baseline:
+        raise InvalidEvidence("peer echo has no fresh post-measurement status")
+    return baseline, post
+
+
 def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
     samples = read_jsonl(path, "peer monitor evidence")
     run_id = environment["run_id"]
@@ -470,6 +523,9 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
     for index, sample in enumerate(samples, 1):
         if sample.get("schema") != SCHEMA or sample.get("run_id") != run_id:
             raise InvalidEvidence("peer monitor schema or run_id is invalid")
+        monitor_namespace = sample.get("namespace")
+        if not isinstance(monitor_namespace, str) or not monitor_namespace.startswith("net:["):
+            raise InvalidEvidence("peer monitor is missing its network namespace")
         if count(sample, "sample") != index:
             raise InvalidEvidence("peer monitor samples are not consecutive")
         sampled_at = timestamp(sample, "utc")
@@ -513,6 +569,8 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
                 raise InvalidEvidence(f"peer monitor {name} socket has no local address")
             if not isinstance(socket.get("namespace"), str) or not socket["namespace"].startswith("net:["):
                 raise InvalidEvidence(f"peer monitor {name} socket has no network namespace")
+            if socket["namespace"] != monitor_namespace:
+                raise InvalidEvidence(f"peer monitor {name} socket is outside the monitor namespace")
             for key in SOCKET_KEYS:
                 count(socket, key)
             if count(socket, "pid") < 1 or count(socket, "pid_start_ticks") < 1 or count(socket, "inode") < 1:
@@ -582,6 +640,8 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
                 count(values, key)
             if count(values, "pid") < 1 or count(values, "start_ticks") < 1:
                 raise InvalidEvidence(f"peer monitor {name} process identity is incomplete")
+            if values.get("namespace") != monitor_namespace:
+                raise InvalidEvidence(f"peer monitor {name} process is outside the monitor namespace")
             socket = sockets[name]
             if (values["pid"], values["start_ticks"]) != (socket["pid"], socket["pid_start_ticks"]):
                 raise InvalidEvidence(f"peer monitor {name} process and socket identity differ")
@@ -591,14 +651,13 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
         echo_socket = sockets["echo"]
         if echo["bind"] != echo_socket["local"]:
             raise InvalidEvidence("echo status bind does not match the selected socket")
+        if endpoint(environment.get("echo_addr")) != endpoint(echo_socket["local"]):
+            raise InvalidEvidence("peer echo socket does not match the client workload endpoint")
         if echo["pid"] != echo_socket["pid"] or echo["rcvbuf"] != echo_socket["rb"]:
             raise InvalidEvidence("echo status and selected socket identity or buffer differ")
         updated = timestamp(echo, "updated_at")
-        tolerance = max(5.0, interval * 3)
         if updated > sampled_finished + dt.timedelta(seconds=1):
             raise InvalidEvidence("echo status timestamp is in the future")
-        if sampled_finished - updated > dt.timedelta(seconds=tolerance):
-            raise InvalidEvidence("echo status is stale")
         last_finish = timestamp(rows[-1], "finished_at")
         if echo.get("exited") is True and sampled_finished <= last_finish:
             raise InvalidEvidence("echo exited during the measurement")
@@ -670,16 +729,10 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
         if (after - before).total_seconds() > max_gap:
             raise InvalidEvidence("peer monitor has a missing sample gap")
 
-    corroboration_baseline = bisect.bisect_right(finishes, first_start) - 1
-    corroboration_post = bisect.bisect_left(times, last_finish)
-    if corroboration_baseline < 0 or corroboration_post >= len(samples) or corroboration_post <= corroboration_baseline:
-        raise InvalidEvidence("peer echo has no complete pre/post measurement boundary")
+    corroboration_baseline, corroboration_post = echo_status_bounds(
+        samples, times, finishes, first_start, last_finish)
     baseline_echo = samples[corroboration_baseline]["echo_stats"]
     post_echo = samples[corroboration_post]["echo_stats"]
-    if timestamp(baseline_echo, "updated_at") > first_start + dt.timedelta(seconds=CLOCK_TOLERANCE_SECONDS):
-        raise InvalidEvidence("peer echo baseline was updated after the measurement started")
-    if timestamp(post_echo, "updated_at") < last_finish - dt.timedelta(seconds=CLOCK_TOLERANCE_SECONDS):
-        raise InvalidEvidence("peer echo post-measurement status is stale")
     baseline_socket = samples[corroboration_baseline]["sockets"]["echo"]
     post_socket = samples[corroboration_post]["sockets"]["echo"]
     if (baseline_echo["pid"], baseline_socket["inode"], baseline_socket["namespace"]) != (

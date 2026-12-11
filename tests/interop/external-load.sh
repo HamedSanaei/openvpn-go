@@ -53,6 +53,10 @@ rekey=$(read_int OPENVPN_LOAD_REKEY 0 0 3600)
 batch=$(read_int OPENVPN_LOAD_BATCH 4 1 8)
 pause=$(read_int OPENVPN_LOAD_PAUSE_US 0 0 1000000)
 measurement=$((windows * seconds))
+if (( measurement > 72 * 3600 )); then
+    echo 'Measurement must not exceed 72 hours' >&2
+    exit 2
+fi
 if (( measurement > 3600 )) && [ "${OPENVPN_LOAD_ALLOW_LONG:-0}" != 1 ]; then
     echo 'Measurement exceeds one hour; set OPENVPN_LOAD_ALLOW_LONG=1 only for an authorized run' >&2
     exit 2
@@ -61,6 +65,11 @@ default_wall=$((measurement + warmup + 120))
 if (( default_wall < 180 )); then default_wall=180; fi
 if (( default_wall > 270000 )); then default_wall=270000; fi
 wall=$(read_int OPENVPN_LOAD_WALL_SECONDS "$default_wall" 60 270000)
+minimum_wall=$((measurement + warmup))
+if (( wall < minimum_wall )); then
+    echo 'OPENVPN_LOAD_WALL_SECONDS must cover measurement plus warmup' >&2
+    exit 2
+fi
 
 mkdir -m 700 -- "$out"
 export CGO_ENABLED=0 GOTOOLCHAIN=local LC_ALL=C

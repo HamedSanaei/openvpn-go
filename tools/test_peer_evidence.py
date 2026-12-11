@@ -110,11 +110,11 @@ UNCONN 0 0 [::]:1194 [::]:* users:(("openvpn",pid=1,fd=3)) skmem:(r0,rb212992,t0
     def test_echo_bind_and_allowlist_validation(self):
         self.assertEqual(str(peer_evidence.validate_echo_bind("10.77.0.1")), "10.77.0.1")
         self.assertEqual(str(peer_evidence.validate_echo_bind("127.0.0.1")), "127.0.0.1")
-        for value in ("0.0.0.0", "224.0.0.1", "8.8.8.8"):
+        for value in ("0.0.0.0", "224.0.0.1", "8.8.8.8", "192.0.2.1"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 peer_evidence.validate_echo_bind(value)
         self.assertEqual(len(peer_evidence.echo_networks(["10.77.0.0/24"])), 1)
-        for value in ("0.0.0.0/0", "8.8.8.0/24", "10.0.0.0/7"):
+        for value in ("0.0.0.0/0", "8.8.8.0/24", "10.0.0.0/7", "192.0.2.0/24"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 peer_evidence.echo_networks([value])
 

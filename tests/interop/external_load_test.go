@@ -151,6 +151,7 @@ func TestExternalNativeLoad(t *testing.T) {
 		"goarch":         runtime.GOARCH,
 		"cpu_count":      runtime.NumCPU(),
 		"network":        settings.network,
+		"echo_addr":      echo.String(),
 		"workload":       settings.workload,
 		"sessions":       settings.sessions,
 		"window_seconds": int(settings.duration / time.Second),

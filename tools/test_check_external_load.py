@@ -46,6 +46,7 @@ class ExternalLoadGateTest(unittest.TestCase):
             "goarch": "amd64",
             "cpu_count": 2,
             "network": "udp",
+            "echo_addr": "10.77.0.1:26619",
             "workload": "mixed",
             "sessions": 1,
             "window_seconds": 3,
@@ -135,6 +136,7 @@ class ExternalLoadGateTest(unittest.TestCase):
                 "schema": 1,
                 "run_id": RUN_ID,
                 "sample": index,
+                "namespace": "net:[1]",
                 "utc": iso(sampled),
                 "finished_at": iso(sampled + dt.timedelta(milliseconds=50)),
                 "elapsed_ns": value * 1_000_000_000,
@@ -186,8 +188,10 @@ class ExternalLoadGateTest(unittest.TestCase):
                 "tun_ifindex": 5,
                 "nic": "eth0",
                 "process": {
-                    "openvpn": {"pid": 101, "start_ticks": 1001, "cpu_ticks": value * 7, "rss_bytes": 1 << 20},
-                    "echo": {"pid": 202, "start_ticks": 2002, "cpu_ticks": value * 3, "rss_bytes": 1 << 20},
+                    "openvpn": {"pid": 101, "start_ticks": 1001, "cpu_ticks": value * 7,
+                                "rss_bytes": 1 << 20, "namespace": "net:[1]"},
+                    "echo": {"pid": 202, "start_ticks": 2002, "cpu_ticks": value * 3,
+                             "rss_bytes": 1 << 20, "namespace": "net:[1]"},
                 },
                 "echo_stats": {
                     "schema": 1, "run_id": RUN_ID, "pid": 202, "started_at": iso(BASE),
@@ -470,7 +474,6 @@ class ExternalLoadGateTest(unittest.TestCase):
         for update in (
             lambda row: row["echo_stats"].update(fatal="ENETUNREACH") if row["sample"] == 5 else None,
             lambda row: row["echo_stats"].update(sent=0) if row["sample"] == 5 else None,
-            lambda row: row["echo_stats"].update(updated_at=iso(BASE)) if row["sample"] == 20 else None,
             lambda row: row["echo_stats"].update(updated_at=iso(BASE + dt.timedelta(seconds=100))) if row["sample"] == 5 else None,
             lambda row: row["echo_stats"].update(exited=True) if row["sample"] == 5 else None,
         ):
@@ -479,6 +482,73 @@ class ExternalLoadGateTest(unittest.TestCase):
                 self.rewrite_monitor(update)
                 result = self.run_gate()
                 self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_echo_endpoint_and_namespace_are_bound_to_the_workload(self):
+        self.rewrite_json("metrics.jsonl.environment.json", echo_addr="10.88.0.1:26619")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("workload endpoint", result.stdout)
+
+        self.write_case()
+        def move_endpoint(row):
+            row["sockets"]["echo"]["local"] = "10.88.0.1:26619"
+            row["echo_stats"]["bind"] = "10.88.0.1:26619"
+        self.rewrite_monitor(move_endpoint)
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+
+        self.write_case()
+        def move_namespace(row):
+            row["sockets"]["echo"]["namespace"] = "net:[999]"
+            row["process"]["echo"]["namespace"] = "net:[999]"
+        self.rewrite_monitor(move_namespace)
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("namespace", result.stdout)
+
+    def test_post_status_search_uses_later_fresh_sample(self):
+        path = self.root / "peer-monitor.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        metric_rows = [json.loads(line) for line in (self.root / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        last_finish = dt.datetime.fromisoformat(metric_rows[-1]["finished_at"].replace("Z", "+00:00"))
+        eligible = [index for index, row in enumerate(rows)
+                    if dt.datetime.fromisoformat(row["utc"].replace("Z", "+00:00")) >= last_finish + dt.timedelta(seconds=1)]
+        self.assertTrue(eligible)
+        rows[eligible[0]]["echo_stats"]["updated_at"] = iso(BASE)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        for index in eligible:
+            rows[index]["echo_stats"]["updated_at"] = iso(BASE)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("post-measurement", result.stdout)
+
+    def test_client_udp_sequence_reset_reports_null(self):
+        values = iter((100, 0, 150))
+        self.rewrite_rows(lambda row: row.update(kernel_udp_input_errors=next(values)))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIsNone(json.loads(result.stdout)["aggregate"]["kernel_udp_input_errors"])
+
+    def test_optional_per_core_resets_are_not_masked(self):
+        softnet = [
+            {"softnet": [{"cpu": 0, "dropped": 10, "time_squeeze": 1},
+                         {"cpu": 1, "dropped": 10, "time_squeeze": 1}]},
+            {"softnet": [{"cpu": 0, "dropped": 0, "time_squeeze": 0},
+                         {"cpu": 1, "dropped": 20, "time_squeeze": 2}]},
+            {"softnet": [{"cpu": 0, "dropped": 5, "time_squeeze": 1},
+                         {"cpu": 1, "dropped": 30, "time_squeeze": 3}]},
+        ]
+        self.assertIsNone(check_external_load.optional_softnet_delta(softnet, 0, 2, []))
+        cpus = [
+            {"cpu": {"cpu0": {"steal": 10}, "cpu1": {"steal": 10}}},
+            {"cpu": {"cpu0": {"steal": 0}, "cpu1": {"steal": 20}}},
+            {"cpu": {"cpu0": {"steal": 5}, "cpu1": {"steal": 30}}},
+        ]
+        self.assertIsNone(check_external_load.optional_cpu_steal_delta(cpus, 0, 2, []))
 
     def test_source_mismatch_and_dirty_tree_are_invalid(self):
         self.rewrite_json("metrics.jsonl.environment.json", source=dict(SOURCE, dirty=True))
@@ -572,6 +642,7 @@ source = {
 }
 environment = {
     "schema": 1, "run_id": run_id, "started_at": iso(now), "network": "udp",
+    "echo_addr": os.environ["OPENVPN_LOAD_ECHO_ADDR"],
     "workload": "mixed", "sessions": 1, "window_seconds": 3, "windows": 1,
     "warmup_seconds": 0, "rekey_seconds": 0, "batch": 4, "pause_us": 0,
     "source": source,
@@ -630,6 +701,7 @@ time.sleep(3.1)
                 value = index - 1
                 samples.append({
                     "schema": 1, "run_id": "contract-run", "sample": index,
+                    "namespace": "net:[1]",
                     "utc": iso(sampled), "finished_at": iso(sampled + dt.timedelta(milliseconds=10)),
                     "elapsed_ns": value * 1_000_000_000, "interval_seconds": 1.0,
                     "sockets": {
@@ -648,8 +720,10 @@ time.sleep(3.1)
                                              "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0}},
                     "tun": "tun0", "tun_ifindex": 5, "nic": None,
                     "process": {
-                        "openvpn": {"pid": 101, "start_ticks": 1001, "cpu_ticks": value, "rss_bytes": 1 << 20},
-                        "echo": {"pid": 202, "start_ticks": 2002, "cpu_ticks": value, "rss_bytes": 1 << 20},
+                        "openvpn": {"pid": 101, "start_ticks": 1001, "cpu_ticks": value,
+                                    "rss_bytes": 1 << 20, "namespace": "net:[1]"},
+                        "echo": {"pid": 202, "start_ticks": 2002, "cpu_ticks": value,
+                                 "rss_bytes": 1 << 20, "namespace": "net:[1]"},
                     },
                     "echo_stats": {"schema": 1, "run_id": "contract-run", "pid": 202,
                                    "started_at": iso(start - dt.timedelta(seconds=5)),

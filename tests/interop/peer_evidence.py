@@ -55,6 +55,9 @@ SKMEM_RE = re.compile(r"skmem:\(([^)]*)\)")
 USERS_RE = re.compile(r'users:\(\("([^"]+)",pid=(\d+),fd=(\d+)\)\)')
 INODE_RE = re.compile(r"\bino:(\d+)")
 SKMEM_FIELD_RE = re.compile(r"([a-z]+)(\d+)")
+LAB_SOURCE_RANGES = tuple(ipaddress.ip_network(value) for value in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "169.254.0.0/16",
+))
 
 
 def utc_now() -> str:
@@ -182,6 +185,13 @@ def read_process(pid: int) -> dict[str, int] | None:
         stat.pop("state", None)
         return stat
     except (OSError, ValueError):
+        return None
+
+
+def self_namespace() -> str | None:
+    try:
+        return os.readlink("/proc/self/ns/net")
+    except OSError:
         return None
 
 
@@ -445,8 +455,8 @@ def echo_networks(values: list[str]) -> list[ipaddress.IPv4Network]:
         network = ipaddress.ip_network(value, strict=False)
         if network.version != 4:
             raise ValueError("echo source allowlist must be IPv4")
-        if network.prefixlen < 8 or not (network.is_private or network.is_loopback or network.is_link_local):
-            raise ValueError("echo source allowlist must be a restricted RFC1918, loopback or link-local IPv4 range")
+        if not any(network.subnet_of(allowed) for allowed in LAB_SOURCE_RANGES):
+            raise ValueError("echo source allowlist must be inside RFC1918, loopback or link-local IPv4")
         networks.append(network)
     if not networks:
         raise ValueError("an echo source allowlist is required")
@@ -456,8 +466,8 @@ def echo_networks(values: list[str]) -> list[ipaddress.IPv4Network]:
 def validate_echo_bind(value: str) -> ipaddress.IPv4Address:
     address = ipaddress.ip_address(value)
     if address.version != 4 or address.is_unspecified or address.is_multicast or \
-            address.is_reserved or not (address.is_private or address.is_loopback or address.is_link_local):
-        raise ValueError("echo bind address must be a private or loopback IPv4 tunnel address")
+            address.is_reserved or not any(address in allowed for allowed in LAB_SOURCE_RANGES):
+        raise ValueError("echo bind address must be an RFC1918, loopback or link-local IPv4 address")
     return address
 
 
@@ -537,6 +547,9 @@ def sample_monitor(args: argparse.Namespace, index: int, started: float,
     errors: list[str] = []
     optional_missing: list[str] = []
     discontinuities: list[str] = []
+    monitor_namespace = self_namespace()
+    if not monitor_namespace:
+        errors.append("monitor_namespace_missing")
     ss_rows: list[dict[str, object]] = []
     try:
         result = subprocess.run(
@@ -585,6 +598,8 @@ def sample_monitor(args: argparse.Namespace, index: int, started: float,
             discontinuities.append(f"{name}_socket_changed")
         if snapshot is None or process is None:
             errors.append(f"{name}_socket_identity_missing")
+        elif monitor_namespace and process.get("namespace") != monitor_namespace:
+            errors.append(f"{name}_namespace_mismatch")
         elif args.namespace and process.get("namespace") != args.namespace:
             errors.append(f"{name}_namespace_mismatch")
         else:
@@ -609,6 +624,7 @@ def sample_monitor(args: argparse.Namespace, index: int, started: float,
         "schema": SCHEMA,
         "run_id": args.run_id,
         "sample": index,
+        "namespace": monitor_namespace,
         "utc": sampled_at,
         "finished_at": utc_now(),
         "elapsed_ns": elapsed_ns,
