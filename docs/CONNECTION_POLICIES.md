@@ -94,16 +94,21 @@ terminal certificate error reported at the dial stage. A retry budget,
 including unlimited retry, does not authorize trying another VPN
 endpoint through an untrusted proxy.
 
-The default socket dialer delegates DNS to Go. A custom
-`client.Resolver` supplies ordered addresses per attempt. The client
-filters by `tcp4`/`udp4`, `tcp6`/`udp6` or source address family
-and excludes unspecified, multicast and IPv4 limited broadcast destinations. Literal remotes
-use this same destination policy. Delegated DNS and proxy resolution
-keep their transport-specific policy. The client
-deduplicates and considers up to 16 addresses. Socket errors try later
-addresses within the same dial deadline. A retryable OpenVPN handshake
-failure advances past the selected TCP or UDP candidate on the next
-visit to that endpoint.
+The default direct socket dialer delegates the initial hostname lookup to
+Go's native dialer, preserving Happy Eyeballs and its shared dial
+deadline. After a successful native TCP socket, the client records the
+actual connected peer IP. If a later retry is eligible after a post-dial
+network or timeout failure, it resolves a fresh bounded candidate list
+and starts after that peer. The remaining dial deadline is shared across
+those numeric candidates so one unreachable address cannot consume it
+all. UDP first-dial behavior and custom/proxy delegated resolution are
+unchanged. A custom `client.Resolver` supplies ordered addresses per
+attempt as before. The client filters by `tcp4`/`udp4`, `tcp6`/`udp6` or
+source address family and excludes unspecified, multicast and IPv4
+limited broadcast destinations. Literal remotes use this same destination
+policy. The client deduplicates and considers up to 16 addresses. TLS
+server identity and SNI remain the configured values while numeric
+candidates are dialed.
 A resolver lookup never changes the configured TLS server name or the
 reported endpoint. `ResolveRetry` bounds retries within the dial deadline
 and `ResolveUntilDialDeadline` uses the whole deadline. Local address and
@@ -134,25 +139,35 @@ runtime policy or substitutes a different on-wire nonce format.
 
 ## Inner packet size and MSS
 
-The unfragmented inner ceiling is the minimum of configured `TunnelMTU`,
-accepted authenticated `tun-mtu` and the effective outer frame budget
-minus the 24-byte DATA_V2 AEAD overhead. Native UDP sockets cap that
-outer budget at 65,507 bytes for IPv4 or 65,527 for ordinary IPv6;
-TCP retains the 65,535-byte frame limit. These are absolute ceilings,
-not path MTU guarantees. Custom packet transports retain their configured
-limit unless they expose a smaller positive `PacketSizeLimit() int`.
-The legacy UDP fragment path budgets each encrypted fragment separately,
-including its four-byte fragment header and the uncompressed LZO marker,
-and bounds the reassembled packet by the configured packet limit and
-32-fragment capacity. A configured IPv6 tunnel requires a
-ceiling of at least 1280. `ControlInfo.Tunnel.MTU` reports the effective
-value when a local or peer tunnel MTU was specified.
-`ControlInfo.MaxTunnelPacketSize` also reports the ceiling when only the
-wire limit applies. Packets above the configured inner MTU are dropped
-by forwarding. Oversized inbound ciphertext is still
-subject to the hard transport limit. The data channel authenticates
-received packets before treating any packet as IP traffic or considering
-it for liveness. Inbound packets over the inner limit are discarded.
+The effective inner ceiling is the smallest of the outer frame budget
+minus the 24-byte DATA_V2 AEAD overhead (or the fragment reassembly
+bound), an explicit local `TunnelMTU` when set, and an accepted
+authenticated pushed `tun-mtu` when present. The standard 1500-byte value
+applies only when neither a local nor a pushed MTU is present. A pushed
+value can therefore raise the effective ceiling above 1500 when the frame
+budget permits it, but it cannot override an explicit local cap or a
+smaller frame. An explicit local value is never silently clamped to 1500.
+Native UDP sockets cap the outer budget at 65,507 bytes for IPv4 or 65,527
+for ordinary IPv6; TCP retains the 65,535-byte frame limit. These are
+absolute ceilings, not path MTU guarantees. Custom packet transports
+retain their configured limit unless they expose a smaller positive
+`PacketSizeLimit() int`. The legacy UDP fragment path budgets each
+encrypted fragment separately, including its four-byte fragment header and
+the uncompressed LZO marker, and bounds the reassembled packet by the
+configured packet limit and 32-fragment capacity. A configured IPv6 tunnel
+requires a ceiling of at least 1280. `ControlInfo.Tunnel.MTU` and
+`ControlInfo.MaxTunnelPacketSize` both report the same effective inner
+ceiling. Packets above that ceiling are dropped by forwarding. Oversized
+inbound ciphertext is still subject to the hard transport limit. The data
+channel authenticates received packets before treating any packet as IP
+traffic or considering it for liveness. Inbound packets over the inner
+limit are discarded.
+
+The initial key method advertises the explicit local cap, or 1500 when no
+local MTU is configured, bounded by the frame budget. A soft-reset rekey
+reuses that initial proposal and the previously accepted push; it does not
+renegotiate a live MTU. The active effective ceiling therefore remains
+stable across data generations.
 
 The adapter host provisions its TUN MTU and handles path MTU
 discovery, ICMP and fragmentation. For UDP over a path without outer

@@ -96,7 +96,10 @@ type Config struct {
 	Authentication Authentication
 	// ExplicitExitNotify opts into bounded, authenticated shutdown on UDP.
 	ExplicitExitNotify bool
-	// TunnelMTU caps the inner IP packet size. Zero accepts the peer or frame limit.
+	// TunnelMTU sets the explicit inner IP packet ceiling. Zero uses the
+	// standard 1500-byte default only when the authenticated peer does not
+	// push an MTU. An explicit value is preserved unless the frame budget or
+	// a smaller pushed MTU requires a lower ceiling.
 	TunnelMTU int
 	// Control selects outer control-channel protection.
 	Control ControlProtection

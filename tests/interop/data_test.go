@@ -97,8 +97,9 @@ func TestDataRekeyOpenVPN26(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			port, echo := startDataPeer(t, f, test.network, test.mode, true, "1.3", "AES-256-GCM",
-				"--reneg-sec", test.reneg, "--auth-gen-token", "120", "120")
+				"--reneg-sec", test.reneg, "--auth-gen-token", "120", "120", "--push", "tun-mtu 1320")
 			cfg := f.config(pki, test.network, test.mode, port, true)
+			cfg.TunnelMTU = 1400
 			if test.first == 2 {
 				cfg.RekeyInterval = time.Second
 			}
@@ -112,15 +113,23 @@ func TestDataRekeyOpenVPN26(t *testing.T) {
 				return &observer, nil
 			})
 			c, app := connectData(t, cfg)
+			const effectiveMTU = 1320
 			info, ok := c.ControlInfo()
-			if !ok || info.KeyID != 0 || !info.TunnelIP.Is4() {
+			if !ok || info.KeyID != 0 || !info.TunnelIP.Is4() ||
+				int(info.Tunnel.MTU) != effectiveMTU || info.MaxTunnelPacketSize != effectiveMTU {
 				t.Fatalf("initial negotiation = %+v", info)
 			}
 			for i := 0; i <= test.rounds; i++ {
 				if i != 0 {
 					want := uint8((i-1)%7 + 1)
 					waitForKeyID(t, c, want)
+					info, ok = c.ControlInfo()
+					if !ok || info.KeyID != want || int(info.Tunnel.MTU) != effectiveMTU ||
+						info.MaxTunnelPacketSize != effectiveMTU {
+						t.Fatalf("generation %d negotiation = %+v", i, info)
+					}
 				}
+				checkMTUBoundary(t, c, app, echo, info.TunnelIP.AsSlice(), effectiveMTU)
 				roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("packet through generation "+strconv.Itoa(i)))
 			}
 			rekeys := c.RekeyReports()
@@ -378,7 +387,7 @@ func TestNativeUDPFrameLimitInAuthenticatedMTU(t *testing.T) {
 		push  string
 		want  int
 	}{
-		{"implicit", 0, "", 65507 - 24},
+		{"implicit", 0, "", 1500},
 		{"local", 1800, "", 1800},
 		{"pushed", 0, "tun-mtu 1600", 1600},
 		{"combined", 1500, "tun-mtu 1600", 1500},
@@ -403,10 +412,62 @@ func TestNativeUDPFrameLimitInAuthenticatedMTU(t *testing.T) {
 			if !ok || info.MaxTunnelPacketSize != tc.want {
 				t.Fatalf("published packet ceiling = %d, want %d", info.MaxTunnelPacketSize, tc.want)
 			}
-			if (tc.local != 0 || tc.push != "") && int(info.Tunnel.MTU) != tc.want {
+			if int(info.Tunnel.MTU) != tc.want {
 				t.Fatalf("published tunnel MTU = %d, want %d", info.Tunnel.MTU, tc.want)
 			}
 			roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("native UDP frame budget"))
 		})
+	}
+}
+
+func checkMTUBoundary(t *testing.T, c *client.Client, app transport.PacketConn, echo *net.UDPConn, source []byte, mtu int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
+	defer cancel()
+	if err := echo.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	const sourcePort = 26617
+	dest := echo.LocalAddr().(*net.UDPAddr)
+	payload := bytes.Repeat([]byte{'m'}, mtu-28)
+	if err := app.WritePacket(ctx, ipv4UDP(source, dest.IP.To4(), sourcePort, uint16(dest.Port), payload)); err != nil {
+		t.Fatalf("packet at MTU was rejected: %v", err)
+	}
+	buffer := make([]byte, mtu+64)
+	n, remote, err := echo.ReadFromUDP(buffer)
+	if err != nil || n != len(payload) {
+		t.Fatalf("server received %d bytes at MTU: %v", n, err)
+	}
+	response := bytes.Repeat([]byte{'r'}, mtu-28)
+	if _, err := echo.WriteToUDP(response, remote); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		n, err := app.ReadPacket(ctx, buffer)
+		if err != nil {
+			t.Fatalf("client did not accept packet at MTU: %v", err)
+		}
+		if n < 28 || buffer[9] != 17 || binary.BigEndian.Uint16(buffer[20:22]) != uint16(dest.Port) ||
+			binary.BigEndian.Uint16(buffer[22:24]) != sourcePort ||
+			!bytes.Equal(buffer[12:16], dest.IP.To4()) || !bytes.Equal(buffer[16:20], source) {
+			continue
+		}
+		if n != mtu || !bytes.Equal(buffer[28:n], response) {
+			t.Fatalf("client inbound ceiling = %d bytes", n)
+		}
+		break
+	}
+
+	drops := c.Stats().PacketDrops
+	oversized := ipv4UDP(source, dest.IP.To4(), sourcePort, uint16(dest.Port), bytes.Repeat([]byte{'x'}, mtu-28+1))
+	if err := app.WritePacket(ctx, oversized); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for c.Stats().PacketDrops == drops {
+		if time.Now().After(deadline) {
+			t.Fatal("packet above MTU was not dropped")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
