@@ -193,7 +193,7 @@ class ExternalLoadGateTest(unittest.TestCase):
                     "schema": 1, "run_id": RUN_ID, "pid": 202, "started_at": iso(BASE),
                     "updated_at": iso(sampled), "bind": "10.77.0.1:26619",
                     "rcvbuf": 8 << 20, "sndbuf": 8 << 20,
-                    "received": value * 10, "rejected": 0, "sent": value * 10,
+                    "received": value * 10_000, "rejected": 0, "sent": value * 10_000,
                     "send_errors_total": 0, "send_errors": {}, "recv_errors_total": 0,
                     "recv_errors": {}, "last_error": None, "last_error_at": None,
                     "fatal": None, "exited": False,
@@ -334,6 +334,76 @@ class ExternalLoadGateTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(json.loads(result.stdout)["status"], "INVALID")
+
+    def test_peer_echo_must_corroborate_matched_replies(self):
+        def low_peer_counts(row):
+            value = row["echo_stats"]["sent"] // 1_000
+            row["echo_stats"].update(received=value, sent=value)
+
+        for update in (
+            lambda row: row["echo_stats"].update(received=0, sent=0),
+            low_peer_counts,
+        ):
+            with self.subTest(update=update):
+                self.write_case()
+                self.rewrite_monitor(update)
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("cannot corroborate", result.stdout)
+
+    def test_straddling_or_incomplete_monitor_bounds_are_invalid(self):
+        self.write_case(windows=1)
+        rows = [json.loads(line) for line in (self.root / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        rows[0]["started_at"] = iso(BASE)
+        rows[0]["finished_at"] = iso(BASE + dt.timedelta(seconds=3))
+        (self.root / "metrics.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+
+        self.write_case()
+        path = self.root / "peer-monitor.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        first_start = dt.datetime.fromisoformat(json.loads(
+            (self.root / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[0]
+        )["started_at"].replace("Z", "+00:00"))
+        rows = [row for row in rows if dt.datetime.fromisoformat(row["finished_at"].replace("Z", "+00:00")) >
+                first_start + dt.timedelta(seconds=1)]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+
+    def test_monitor_duration_and_clock_consistency_are_checked(self):
+        for update in (
+            lambda row: row.update(elapsed_ns=(row["sample"] - 2) * 1_000_000_000) if row["sample"] == 5 else None,
+            lambda row: row.update(utc=iso(BASE + dt.timedelta(seconds=100))) if row["sample"] == 5 else None,
+            lambda row: row.update(interval_seconds=6.0) if row["sample"] == 5 else None,
+            lambda row: row.pop("elapsed_ns") if row["sample"] == 5 else None,
+        ):
+            with self.subTest(update=update):
+                self.write_case()
+                self.rewrite_monitor(update)
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stderr)
+
+        self.write_case(windows=1)
+        rows = [json.loads(line) for line in (self.root / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        rows[0]["seconds"] = 5.0
+        (self.root / "metrics.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("reported window duration", result.stdout)
+
+        self.write_case(windows=1)
+        rows = [json.loads(line) for line in (self.root / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        started = dt.datetime.fromisoformat(rows[0]["started_at"].replace("Z", "+00:00"))
+        rows[0]["finished_at"] = iso(started + dt.timedelta(seconds=2))
+        (self.root / "metrics.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("shorter than configured", result.stdout)
 
     def test_peer_socket_or_tun_discontinuity_is_invalid(self):
         for update in (
@@ -492,7 +562,7 @@ run_id = os.environ["OPENVPN_LOAD_RUN_ID"]
 now = dt.datetime.now(dt.timezone.utc)
 def iso(value):
     return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-start, finish = now, now + dt.timedelta(seconds=2)
+start, finish = now, now + dt.timedelta(seconds=3)
 source = {
     "commit": os.environ["OPENVPN_LOAD_SOURCE_COMMIT"],
     "dirty": os.environ["OPENVPN_LOAD_SOURCE_DIRTY"] == "true",
@@ -530,7 +600,7 @@ out.write_text(json.dumps(row) + "\\n", encoding="utf-8")
     "initial": {"heap_bytes": 1, "stack_bytes": 1, "rss_bytes": 1, "fds": 5, "goroutines": 2},
     "after_cleanup": {"heap_bytes": 1, "stack_bytes": 1, "rss_bytes": 1, "fds": 5, "goroutines": 2},
 }), encoding="utf-8")
-time.sleep(2.1)
+time.sleep(3.1)
 ''', encoding="utf-8")
             fake_go.chmod(0o755)
             out = root / "evidence"
@@ -541,7 +611,7 @@ time.sleep(2.1)
                 "OVPN_EXTERNAL_PROFILE": str(profile),
                 "OPENVPN_LOAD_ECHO_ADDR": "10.77.0.1:26619",
                 "OPENVPN_LOAD_RUN_ID": "contract-run",
-                "OPENVPN_LOAD_WINDOWS": "1",
+                "OPENVPN_LOAD_WINDOWS": "01",
                 "OPENVPN_LOAD_SECONDS": "3",
                 "OPENVPN_LOAD_WARMUP": "0",
                 "OPENVPN_LOAD_WALL_SECONDS": "60",
@@ -584,8 +654,8 @@ time.sleep(2.1)
                     "echo_stats": {"schema": 1, "run_id": "contract-run", "pid": 202,
                                    "started_at": iso(start - dt.timedelta(seconds=5)),
                                    "updated_at": iso(sampled), "bind": "10.77.0.1:26619",
-                                   "rcvbuf": 8 << 20, "sndbuf": 8 << 20, "received": value * 10,
-                                   "rejected": 0, "sent": value * 10, "send_errors_total": 0,
+                                   "rcvbuf": 8 << 20, "sndbuf": 8 << 20, "received": value * 10_000,
+                                   "rejected": 0, "sent": value * 10_000, "send_errors_total": 0,
                                    "send_errors": {}, "recv_errors_total": 0, "recv_errors": {},
                                    "last_error": None, "last_error_at": None, "fatal": None,
                                    "exited": False},

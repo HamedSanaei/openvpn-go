@@ -19,6 +19,7 @@ import datetime as dt
 import errno
 import ipaddress
 import json
+import math
 import os
 import re
 import signal
@@ -444,8 +445,8 @@ def echo_networks(values: list[str]) -> list[ipaddress.IPv4Network]:
         network = ipaddress.ip_network(value, strict=False)
         if network.version != 4:
             raise ValueError("echo source allowlist must be IPv4")
-        if network.prefixlen < 8 or network.is_global:
-            raise ValueError("echo source allowlist must be a restricted, non-public IPv4 range")
+        if network.prefixlen < 8 or not (network.is_private or network.is_loopback or network.is_link_local):
+            raise ValueError("echo source allowlist must be a restricted RFC1918, loopback or link-local IPv4 range")
         networks.append(network)
     if not networks:
         raise ValueError("an echo source allowlist is required")
@@ -455,7 +456,7 @@ def echo_networks(values: list[str]) -> list[ipaddress.IPv4Network]:
 def validate_echo_bind(value: str) -> ipaddress.IPv4Address:
     address = ipaddress.ip_address(value)
     if address.version != 4 or address.is_unspecified or address.is_multicast or \
-            address.is_reserved or address.is_global:
+            address.is_reserved or not (address.is_private or address.is_loopback or address.is_link_local):
         raise ValueError("echo bind address must be a private or loopback IPv4 tunnel address")
     return address
 
@@ -707,8 +708,14 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    if getattr(args, "interval", 1) <= 0 or getattr(args, "status_interval", 1) <= 0:
-        parser.error("intervals must be positive")
+    if args.command == "echo":
+        interval = args.status_interval
+        limit = 60.0
+    else:
+        interval = args.interval
+        limit = 5.0
+    if not math.isfinite(interval) or not 0 < interval <= limit:
+        parser.error(f"interval must be finite and between 0 and {limit:g} seconds")
     if getattr(args, "openvpn_port", 1) <= 0 or getattr(args, "echo_port", 1) <= 0:
         parser.error("ports must be positive")
     if args.command == "echo":

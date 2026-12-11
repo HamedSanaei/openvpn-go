@@ -28,6 +28,11 @@ read_int() {
     case "$value" in
         ''|*[!0-9]*) echo "Invalid $name" >&2; exit 2 ;;
     esac
+    if [ "${#value}" -gt 10 ]; then
+        echo "$name is too large" >&2
+        exit 2
+    fi
+    value=$((10#$value))
     if (( value < minimum || value > maximum )); then
         echo "$name must be between $minimum and $maximum" >&2
         exit 2
