@@ -12,18 +12,22 @@ reports them; `NOASSERTION` is not treated as a usable license grant.
 
 ## Candidates
 
-| Repository | Pinned revision | Reported license | Treatment |
+| Repository | Pinned source and license | Reported license | Treatment |
 |---|---|---|---|
-| `xen0bit/veepin` | `9a7c1624b3e0e753f0247827c7f60f9bac311be9` | MIT | Permissive candidate; review architecture/tests before any narrow reuse |
-| `galang-rs/ovpn` | `081949c4e564be876d792a08a4a8a92736dc309d` | GitHub `NOASSERTION` (README says MIT) | Behavior/documentation only until license is independently verified |
-| `n0madic/go-openvpn` | `3c1e5a762a40418ccdd4b9ed0afa49cb42bab850` | MPL-2.0 | Legacy behavioral reference only; no source or fixture reuse |
-| `rm4n0s/gopenvpn-conn` | `13bc860d3c525d2b7a922b558a9887aaf7f5c30d` | GPL-2.0 | Behavioral comparison only; no code reuse |
-| `ooni/minivpn` | `5254d6892315db9d6c9b325d2575f1d7700828ee` | GPL-3.0 | Public research/negative-test behavior only |
-| `openlawsvpn/go-openlawsvpn` | `d19cc8b99e0150a20a777cff1b32aeb92be837c6` | LGPL-2.1 | Lower-priority AWS/SAML comparison only |
-| `buengese/go-openvpn` | `dbe4687d19d1671ac969728a82c5cd26f02d45ba` | LGPL-2.1 | Lower-priority AWS/SAML comparison only |
+| [`xen0bit/veepin`](https://github.com/xen0bit/veepin/tree/9a7c1624b3e0e753f0247827c7f60f9bac311be9) | [`9a7c162`](https://github.com/xen0bit/veepin/commit/9a7c1624b3e0e753f0247827c7f60f9bac311be9) · [README](https://github.com/xen0bit/veepin/blob/9a7c1624b3e0e753f0247827c7f60f9bac311be9/README.md) · [LICENSE](https://github.com/xen0bit/veepin/blob/9a7c1624b3e0e753f0247827c7f60f9bac311be9/LICENSE) | MIT (GitHub-reported) | Permissive candidate; review architecture/tests before any narrow reuse |
+| [`galang-rs/ovpn`](https://github.com/galang-rs/ovpn/tree/081949c4e564be876d792a08a4a8a92736dc309d) | [`081949c`](https://github.com/galang-rs/ovpn/commit/081949c4e564be876d792a08a4a8a92736dc309d) · [README](https://github.com/galang-rs/ovpn/blob/081949c4e564be876d792a08a4a8a92736dc309d/README.md) · [LICENSE](https://github.com/galang-rs/ovpn/blob/081949c4e564be876d792a08a4a8a92736dc309d/LICENSE) | GitHub `NOASSERTION`; README claims MIT | Behavior/documentation only until license is independently verified |
+| [`n0madic/go-openvpn`](https://github.com/n0madic/go-openvpn/tree/3c1e5a762a40418ccdd4b9ed0afa49cb42bab850) | [`3c1e5a7`](https://github.com/n0madic/go-openvpn/commit/3c1e5a762a40418ccdd4b9ed0afa49cb42bab850) · [README](https://github.com/n0madic/go-openvpn/blob/3c1e5a762a40418ccdd4b9ed0afa49cb42bab850/README.md) · [LICENSE](https://github.com/n0madic/go-openvpn/blob/3c1e5a762a40418ccdd4b9ed0afa49cb42bab850/LICENSE) | MPL-2.0 | Legacy behavioral reference only; no source or fixture reuse |
+| [`rm4n0s/gopenvpn-conn`](https://github.com/rm4n0s/gopenvpn-conn/tree/13bc860d3c525d2b7a922b558a9887aaf7f5c30d) | [`13bc860`](https://github.com/rm4n0s/gopenvpn-conn/commit/13bc860d3c525d2b7a922b558a9887aaf7f5c30d) · [README](https://github.com/rm4n0s/gopenvpn-conn/blob/13bc860d3c525d2b7a922b558a9887aaf7f5c30d/README.md) · [LICENSE](https://github.com/rm4n0s/gopenvpn-conn/blob/13bc860d3c525d2b7a922b558a9887aaf7f5c30d/LICENSE) | GPL-2.0 | Behavioral comparison only; no code reuse |
+| [`ooni/minivpn`](https://github.com/ooni/minivpn/tree/5254d6892315db9d6c9b325d2575f1d7700828ee) | [`5254d68`](https://github.com/ooni/minivpn/commit/5254d6892315db9d6c9b325d2575f1d7700828ee) · [README](https://github.com/ooni/minivpn/blob/5254d6892315db9d6c9b325d2575f1d7700828ee/README.md) · [LICENSE](https://github.com/ooni/minivpn/blob/5254d6892315db9d6c9b325d2575f1d7700828ee/LICENSE) | GPL-3.0 | Public research/negative-test behavior only |
+| [`openlawsvpn/go-openlawsvpn`](https://github.com/openlawsvpn/go-openlawsvpn/tree/d19cc8b99e0150a20a777cff1b32aeb92be837c6) | [`d19cc8b`](https://github.com/openlawsvpn/go-openlawsvpn/commit/d19cc8b99e0150a20a777cff1b32aeb92be837c6) · [README](https://github.com/openlawsvpn/go-openlawsvpn/blob/d19cc8b99e0150a20a777cff1b32aeb92be837c6/README.md) · [LICENSE](https://github.com/openlawsvpn/go-openlawsvpn/blob/d19cc8b99e0150a20a777cff1b32aeb92be837c6/LICENSE) | LGPL-2.1 | Lower-priority AWS/SAML comparison only |
+| [`buengese/go-openvpn`](https://github.com/buengese/go-openvpn/tree/dbe4687d19d1671ac969728a82c5cd26f02d45ba) | [`dbe4687`](https://github.com/buengese/go-openvpn/commit/dbe4687d19d1671ac969728a82c5cd26f02d45ba) · [README](https://github.com/buengese/go-openvpn/blob/dbe4687d19d1671ac969728a82c5cd26f02d45ba/README.md) · [LICENSE](https://github.com/buengese/go-openvpn/blob/dbe4687d19d1671ac969728a82c5cd26f02d45ba/LICENSE) | LGPL-2.1 | Lower-priority AWS/SAML comparison only |
 
-Authoritative behavioral references remain pinned OpenVPN Community and OpenVPN
-3 Core revisions recorded in [PROVENANCE.md](PROVENANCE.md).
+Revision values and license identifiers were resolved through GitHub's API on
+the research date. The links above pin the source, README and license file so
+reviewers can reproduce them; this report does not independently audit every
+repository's history or grant. GitHub `NOASSERTION` is not treated as a usable
+license. Authoritative behavioral references remain the pinned OpenVPN
+Community and OpenVPN 3 Core revisions recorded in [PROVENANCE.md](PROVENANCE.md).
 
 ## Capability and architecture matrix
 
@@ -55,10 +59,10 @@ The following are project evidence, not candidate-implementation benchmarks:
   decision:
   [RESOURCE_EVIDENCE.md](RESOURCE_EVIDENCE.md),
   [ADR 0008](adr/0008-linux-data-offload.md).
-- Current reliability findings: default DNS candidate failover (#199), MTU
-  advertisement/effective-ceiling consistency (#200), external UDP loss
-  attribution (#209), bounded pending state (#212), drop-reason accounting
-  (#213/#214) and capacity gates (#120).
+- Reliability work status: DNS failover and MTU policy implementation are in
+  #218 and remain under review; external UDP loss attribution (#209) is closed
+  `NOT_PLANNED`; bounded pending state (#212) and drop-reason accounting
+  (#213/#214) retain open items; capacity gates (#120) remain unverified.
 
 No claim is made that any candidate implementation is faster, slower, safer or
 more compatible than openvpn-go without a reproducible paired benchmark and
@@ -66,24 +70,30 @@ independent security review.
 
 ## Gap analysis and priorities
 
-1. **Default direct DNS failover (#199).** A first TCP address that accepts the
-   socket but fails the OpenVPN handshake can pin retries to that address.
-   Fix with the existing bounded candidate cursor while preserving delegated
-   resolution for custom/proxy dialers. Priority: availability, small change.
-2. **MTU policy consistency (#200).** The advertised `tun-mtu` and effective
-   local packet ceiling must describe the same policy, including default 1500,
-   explicit MTU, pushed MTU, TCP/UDP frame limits, DATA_V1/V2 and fragmentation.
-   Priority: interoperability/correctness, deterministic tests first.
-3. **External loss attribution (#209).** Distinguish true loss from late,
-   unmatched, peer-buffer and generator effects. Keep peer evidence and the
-   strict 99% gate. Priority: measurement quality, already partly addressed by
-   #215/#216/#217.
-4. **Bounded pending/stage accounting (#212).** The load harness now has a
-   fail-closed 1024 pending ceiling; explicit expiry/overflow stage counters and
-   an independent reader remain separate work. Priority: harness robustness.
-5. **Drop-path observability (#213/#214).** Receive-side reasons and
-   control/transport discards are now exposed and gated; no speculative queue
-   growth should be used to hide them.
+1. **Default direct DNS failover (#199).** Implemented in #218: the first
+   native TCP dial still delegates hostname resolution, records the actual
+   connected peer, and rotates after that peer on an eligible post-dial retry
+   with bounded per-candidate deadline sharing. Deterministic loopback/fake
+   tests cover delegation, rotation, canceled contexts and custom dialers.
+   Status: implemented, pending final review; no live-DNS benchmark is claimed.
+2. **MTU policy consistency (#200).** Implemented in #218: the default 1500
+   applies only when neither a local nor a pushed MTU is present; explicit
+   caps, pushed values and frame/fragment bounds keep their precedence; the
+   two public reports use the same effective value; soft-reset rekeys retain
+   the initial proposal and accepted ceiling. Status: deterministic policy and
+   packet-boundary tests added, but #200 remains open until the authorized
+   pinned Community 2.6/2.7 lab runs are available.
+3. **External loss attribution (#209).** Closed as `NOT_PLANNED` with a
+   caveat; this report does not reopen it. True-loss attribution remains a
+   measurement limitation, and #215/#216/#217 keep the peer evidence and
+   strict 99% gate rather than relaxing it.
+4. **Bounded pending/stage accounting (#212).** The load harness has a
+   fail-closed 1024 pending ceiling. Explicit expiry/overflow stage counters
+   and an independent reader remain open work; #212 is not claimed complete.
+5. **Drop-path observability (#213/#214).** #217 exposes receive-side reasons
+   and control/transport discards with schema/legacy checks. #213 remains open
+   where the review identifies separate work; no speculative queue growth
+   should hide drops.
 6. **Capacity evidence (#120).** Paired 128/256/500/1000-session runs on
    representative independent hosts remain unverified; no production capacity
    claim follows from desk research.
