@@ -315,3 +315,10 @@ This produces a JSONL sample for each six-minute window plus `.environment.json`
 For 64–1,000 session capacity work, use a separately provisioned Community peer with a suitable license and an independent load host; Access Server's two-session lab limit cannot qualify that target. The server-side peer must also be monitored for CPU, RSS, interface RX/TX, and kernel UDP errors. The client-side JSONL includes process/runtime resource metrics and packet latency/loss.
 
 The native-load `recent_rekeys` field is now defined as the number of successful rekeys observed since the preceding sample window (not the cumulative retained history). The client currently retains a bounded history of rekey reports, so keep the number of rekeys per sample window below that history limit; the 6-minute/60-second example stays within it. See issue #207 for the accounting fix and regression test.
+
+
+## 24-hour external sampling
+
+The external soak permits up to 2,000 measurement windows; the native comparison gate and local `TestNativeLoad` remain limited to 720. Use 1,440 windows of 60 seconds for a 24-hour external run with one-minute client-side samples. A 60-second warmup is additional to the 24-hour measurement period; allow at least 26 hours for the Go test timeout and runner service. For a rekey soak, OPENVPN_LOAD_REKEY=60 exercises periodic key rotation during the run. The profile and JSONL output must remain outside Git and be stored with restrictive permissions.
+
+The harness also has a fixed lab-safety ceiling of 1,024 retained pending requests per tunnel. Reaching it stops that tunnel's offered workload, marks the window failed and preserves `sent == received + unmatched_after_drain`; it is not a packet-loss threshold or a capacity tuning value. A cap-hit warmup or measured window invalidates the run. Full bounded-pending/stage accounting remains issue #212.
