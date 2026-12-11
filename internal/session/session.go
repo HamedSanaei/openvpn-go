@@ -24,14 +24,32 @@ const (
 	defaultTunnelMTU = 1500
 )
 
-func effectiveTunnelMTU(mtu int, configured bool, pushed int) int {
+// effectiveTunnelMTU applies the frame/reassembly bound already present in
+// mtu, an optional explicit local cap, and an authenticated pushed MTU. The
+// 1500 default applies only when neither a local nor a pushed value exists.
+func effectiveTunnelMTU(mtu, configured, pushed int) int {
+	if configured != 0 {
+		mtu = min(mtu, configured)
+	}
 	if pushed != 0 {
 		return min(mtu, pushed)
 	}
-	if !configured {
+	if configured == 0 {
 		return min(mtu, defaultTunnelMTU)
 	}
 	return mtu
+}
+
+// applyTunnelMTU keeps the accepted negotiation and the public packet ceiling
+// on the same effective value.
+func applyTunnelMTU(info *tlscontrol.Negotiation, frameMTU, configuredMTU int) error {
+	mtu := effectiveTunnelMTU(frameMTU, configuredMTU, int(info.Tunnel.MTU))
+	info.Tunnel.MTU = uint16(mtu)
+	if info.Tunnel.IPv6.IsValid() && mtu < 1280 {
+		return tlscontrol.ErrNegotiation
+	}
+	info.PacketMTU = mtu
+	return nil
 }
 
 var ErrRekey = errors.New("OpenVPN data rekey failed")
@@ -124,6 +142,9 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 	} else {
 		opts.TLS.TunnelMTU = defaultTunnelMTU
 	}
+	// Soft-reset rekeys reuse this initial key-method proposal and the
+	// previously accepted push. They do not renegotiate a live MTU, so the
+	// effective ceiling stays stable across data generations.
 	mux, err := control.NewMuxForDataFormat(raw, opts.Protection, frameLimit, udp, opts.ReceiveQueueSize, opts.TLS.FixedDataV1)
 	if err != nil {
 		return nil, err
@@ -149,12 +170,10 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 		return nil, err
 	}
 	observability.Enter(ctx, observability.PhaseDataSetup)
-	mtu = effectiveTunnelMTU(mtu, configuredMTU, int(link.Info.Tunnel.MTU))
-	link.Info.Tunnel.MTU = uint16(mtu)
-	if link.Info.Tunnel.IPv6.IsValid() && mtu < 1280 {
-		return nil, tlscontrol.ErrNegotiation
+	if err := applyTunnelMTU(&link.Info, mtu, opts.TunnelMTU); err != nil {
+		return nil, err
 	}
-	link.Info.PacketMTU = mtu
+	mtu = link.Info.PacketMTU
 	opts.TunnelMTU = int(link.Info.Tunnel.MTU)
 	observability.Enter(ctx, observability.PhaseKeyDerivation)
 	keys, err := link.DataKeys()

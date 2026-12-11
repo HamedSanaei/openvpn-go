@@ -139,15 +139,18 @@ runtime policy or substitutes a different on-wire nonce format.
 
 ## Inner packet size and MSS
 
-The unfragmented inner ceiling is the minimum of the configured
-`TunnelMTU` (or the standard 1500-byte default when unset), an accepted
-authenticated pushed `tun-mtu`, and the effective outer frame budget minus
-the 24-byte DATA_V2 AEAD overhead. A pushed MTU may raise the effective
-value above 1500 when it is supported by the frame budget. Native UDP
-sockets cap that outer budget at 65,507 bytes for IPv4 or 65,527 for
-ordinary IPv6; TCP retains the 65,535-byte frame limit. These are absolute
-ceilings, not path MTU guarantees. Custom packet transports retain their
-configured limit unless they expose a smaller positive
+The effective inner ceiling is the smallest of the outer frame budget
+minus the 24-byte DATA_V2 AEAD overhead (or the fragment reassembly
+bound), an explicit local `TunnelMTU` when set, and an accepted
+authenticated pushed `tun-mtu` when present. The standard 1500-byte value
+applies only when neither a local nor a pushed MTU is present. A pushed
+value can therefore raise the effective ceiling above 1500 when the frame
+budget permits it, but it cannot override an explicit local cap or a
+smaller frame. An explicit local value is never silently clamped to 1500.
+Native UDP sockets cap the outer budget at 65,507 bytes for IPv4 or 65,527
+for ordinary IPv6; TCP retains the 65,535-byte frame limit. These are
+absolute ceilings, not path MTU guarantees. Custom packet transports
+retain their configured limit unless they expose a smaller positive
 `PacketSizeLimit() int`. The legacy UDP fragment path budgets each
 encrypted fragment separately, including its four-byte fragment header and
 the uncompressed LZO marker, and bounds the reassembled packet by the
@@ -159,6 +162,12 @@ inbound ciphertext is still subject to the hard transport limit. The data
 channel authenticates received packets before treating any packet as IP
 traffic or considering it for liveness. Inbound packets over the inner
 limit are discarded.
+
+The initial key method advertises the explicit local cap, or 1500 when no
+local MTU is configured, bounded by the frame budget. A soft-reset rekey
+reuses that initial proposal and the previously accepted push; it does not
+renegotiate a live MTU. The active effective ceiling therefore remains
+stable across data generations.
 
 The adapter host provisions its TUN MTU and handles path MTU
 discovery, ICMP and fragmentation. For UDP over a path without outer
