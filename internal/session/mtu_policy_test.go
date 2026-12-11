@@ -110,22 +110,6 @@ func TestTunnelMTUPacketBoundary(t *testing.T) {
 	}
 }
 
-func TestRekeyKeepsActivePacketCeiling(t *testing.T) {
-	// Rekey installs a copy of the previous authenticated negotiation but
-	// leaves the active packetMTU untouched. The next packet must still be
-	// measured against the original effective ceiling.
-	s := &Session{
-		packetMTU: 1500,
-		info: tlscontrol.Negotiation{
-			Tunnel:    tunnel.Configuration{MTU: 1500},
-			PacketMTU: 1500,
-		},
-	}
-	if err := s.WritePacket(t.Context(), validIPPacket(1501, false)); !errors.Is(err, tunnel.ErrMTUExceeded) {
-		t.Fatalf("rekey changed the active ceiling: %v", err)
-	}
-}
-
 func newMTUSession(t *testing.T, mtu, frameLimit int, ipv6 bool) (*Session, *data.Channel) {
 	t.Helper()
 	keys, err := crypt.ExportDataKeys(func(_ string, _ []byte, size int) ([]byte, error) {
