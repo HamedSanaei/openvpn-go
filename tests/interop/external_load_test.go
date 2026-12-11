@@ -26,6 +26,9 @@ func TestExternalNativeLoad(t *testing.T) {
 		t.Skip("explicit opt-in for authorized external load testing")
 	}
 	settings := loadConfig(t)
+	if err := validateLoadWindows(settings, true); err != nil {
+		t.Fatal(err)
+	}
 	if settings.restartEvery != 0 || settings.managed {
 		t.Fatal("external load requires restart-every=0 and unmanaged clients")
 	}
@@ -172,7 +175,10 @@ func TestExternalNativeLoad(t *testing.T) {
 	t.Logf("external workload ready: transport=%s tunnels=%d windows=%d", settings.network, settings.sessions, settings.windows)
 
 	if settings.warmup > 0 {
-		runLoadWindow(t, settings, tunnels, echo, settings.warmup, 0, time.Time{})
+		warmup := runLoadWindow(t, settings, tunnels, echo, settings.warmup, 0, time.Time{})
+		if warmup.CapHits != 0 {
+			t.Fatalf("warmup reached the load harness safety ceiling for %d tunnel(s)", warmup.CapHits)
+		}
 	}
 	for window := 1; window <= settings.windows; window++ {
 		sample := runLoadWindow(t, settings, tunnels, echo, settings.duration, window, time.Time{})
@@ -183,8 +189,8 @@ func TestExternalNativeLoad(t *testing.T) {
 			t.Fatal("could not flush external load sample")
 		}
 		if sample.Received == 0 || sample.Received > sample.Sent || sample.P99 == 0 ||
-			sample.FailedTunnels != 0 || sample.SilentTunnels != 0 {
-			t.Fatalf("external load window %d had an invalid or silent tunnel sample", window)
+			sample.FailedTunnels != 0 || sample.SilentTunnels != 0 || sample.CapHits != 0 {
+			t.Fatalf("external load window %d had an invalid, resource-limited or silent tunnel sample", window)
 		}
 	}
 }

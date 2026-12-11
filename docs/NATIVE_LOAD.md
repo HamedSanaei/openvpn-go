@@ -319,4 +319,6 @@ The native-load `recent_rekeys` field is now defined as the number of successful
 
 ## 24-hour external sampling
 
-The opt-in load harness permits up to 2,000 measurement windows. Use 1,440 windows of 60 seconds for a 24-hour run with one-minute client-side samples. A 60-second warmup is additional to the 24-hour measurement period; allow at least 26 hours for the Go test timeout and runner service. For a rekey soak, OPENVPN_LOAD_REKEY=60 exercises periodic key rotation during the run. The profile and JSONL output must remain outside Git and be stored with restrictive permissions.
+The external soak permits up to 2,000 measurement windows; the native comparison gate and local `TestNativeLoad` remain limited to 720. Use 1,440 windows of 60 seconds for a 24-hour external run with one-minute client-side samples. A 60-second warmup is additional to the 24-hour measurement period; allow at least 26 hours for the Go test timeout and runner service. For a rekey soak, OPENVPN_LOAD_REKEY=60 exercises periodic key rotation during the run. The profile and JSONL output must remain outside Git and be stored with restrictive permissions.
+
+The harness also has a fixed lab-safety ceiling of 1,024 retained pending requests per tunnel. Reaching it stops that tunnel's offered workload, marks the window failed and preserves `sent == received + unmatched_after_drain`; it is not a packet-loss threshold or a capacity tuning value. A cap-hit warmup or measured window invalidates the run. Full bounded-pending/stage accounting remains issue #212.
