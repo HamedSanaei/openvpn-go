@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -268,48 +267,39 @@ func TestNativeHostnameSocketReportsActualIPv6(t *testing.T) {
 	}
 }
 
-func TestDefaultDialerRotatesDNSAfterHandshakeFailure(t *testing.T) {
-	first, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer first.Close()
-	port := first.Addr().(*net.TCPAddr).Port
-	second, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.2:%d", port))
-	if err != nil {
-		t.Skipf("second loopback listener unavailable: %v", err)
-	}
-	defer second.Close()
+type peerPacketConn struct {
+	transport.PacketConn
+	peer netip.Addr
+}
 
-	acceptedSecond := make(chan struct{}, 1)
-	go func() {
-		conn, err := first.Accept()
-		if err == nil {
-			conn.Close()
-		}
-	}()
-	go func() {
-		conn, err := second.Accept()
-		if err == nil {
-			acceptedSecond <- struct{}{}
-			conn.Close()
-		}
-	}()
+func (c peerPacketConn) PeerIP() netip.Addr { return c.peer }
 
-	previous := systemResolver
-	systemResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
-		return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}, nil
-	})
-	t.Cleanup(func() { systemResolver = previous })
-
+func TestNativeTCPHandshakeFailureRotatesAfterActualPeer(t *testing.T) {
 	c, err := New(Config{
-		Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test", Port: uint16(port)}},
+		Endpoints: []Endpoint{{Network: "tcp", Host: "vpn.example.test", Port: 1194}},
 		Retry:     RetryPolicy{MaxAttempts: 2, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	var dialed []string
+	c.config.Dialer = testkit.DialerFunc(func(_ context.Context, network, address string) (transport.PacketConn, error) {
+		dialed = append(dialed, network+" "+address)
+		local, peer := testkit.PacketPipe(1, 64)
+		t.Cleanup(func() { peer.Close() })
+		ip := netip.MustParseAddr("192.0.2.1")
+		if len(dialed) > 1 {
+			ip = netip.MustParseAddr("192.0.2.2")
+		}
+		return peerPacketConn{PacketConn: local, peer: ip}, nil
+	})
+	c.nativeResolver = lookupFunc(func(_ context.Context, family, host string) ([]netip.Addr, error) {
+		if family != "ip" || host != "vpn.example.test" {
+			t.Fatalf("unexpected native retry lookup %s %s", family, host)
+		}
+		return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}, nil
+	})
 	attempts := 0
 	c.handshakes[0] = func(ctx context.Context, endpoint Endpoint, conn transport.PacketConn) (tunnel.PacketConn, error) {
 		attempts++
@@ -324,37 +314,242 @@ func TestDefaultDialerRotatesDNSAfterHandshakeFailure(t *testing.T) {
 	if err := c.Connect(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	select {
-	case <-acceptedSecond:
-	case <-time.After(2 * time.Second):
-		t.Fatal("second DNS candidate was not reached")
+	want := []string{"tcp vpn.example.test:1194", "tcp 192.0.2.2:1194"}
+	if !slices.Equal(dialed, want) || attempts != 2 {
+		t.Fatalf("dialed %v with %d attempts, want %v", dialed, attempts, want)
 	}
-	if attempts != 2 {
-		t.Fatalf("handshake attempts = %d, want 2", attempts)
+}
+
+func TestNativeTCPFirstDialDelegatesAndReportsFamily(t *testing.T) {
+	c, err := New(Config{Endpoints: []Endpoint{{Network: "tcp", Host: "vpn.example.test", Port: 1194}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var dialed string
+	c.config.Dialer = testkit.DialerFunc(func(_ context.Context, network, address string) (transport.PacketConn, error) {
+		dialed = network + " " + address
+		local, peer := testkit.PacketPipe(1, 64)
+		t.Cleanup(func() { peer.Close() })
+		return peerPacketConn{PacketConn: local, peer: netip.IPv6Loopback()}, nil
+	})
+	c.nativeResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Fatal("first dial must delegate hostname resolution")
+		return nil, nil
+	})
+	conn, network, err := c.connectSocket(t.Context(), c.config.Endpoints[0], &candidateCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if dialed != "tcp vpn.example.test:1194" || network != "tcp6" {
+		t.Fatalf("first dial = %q, network %q", dialed, network)
+	}
+}
+
+func TestNativeTCPRetrySharesDialDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(Config{Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test", Port: 1194}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.nativeResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2"),
+				netip.MustParseAddr("192.0.2.3")}, nil
+		})
+		var dialed []string
+		c.config.Dialer = testkit.DialerFunc(func(ctx context.Context, _, address string) (transport.PacketConn, error) {
+			dialed = append(dialed, address)
+			if address == "192.0.2.1:1194" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			local, peer := testkit.PacketPipe(1, 64)
+			t.Cleanup(func() { peer.Close() })
+			return peerPacketConn{PacketConn: local, peer: netip.MustParseAddr("192.0.2.2")}, nil
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		conn, _, err := c.connectSocket(ctx, c.config.Endpoints[0],
+			&candidateCursor{peer: netip.MustParseAddr("192.0.2.3")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		if !slices.Equal(dialed, []string{"192.0.2.1:1194", "192.0.2.2:1194"}) {
+			t.Fatalf("unexpected deadline-sharing order: %v", dialed)
+		}
+	})
+}
+
+func TestNativeTCPRetryExhaustedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(Config{Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test", Port: 1194}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.nativeResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}, nil
+		})
+		var dialed []string
+		c.config.Dialer = testkit.DialerFunc(func(ctx context.Context, _, address string) (transport.PacketConn, error) {
+			dialed = append(dialed, address)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		_, _, err = c.connectSocket(ctx, c.config.Endpoints[0],
+			&candidateCursor{peer: netip.MustParseAddr("192.0.2.2")})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("exhausted retry = %v", err)
+		}
+		if !slices.Equal(dialed, []string{"192.0.2.1:1194", "192.0.2.2:1194"}) {
+			t.Fatalf("exhausted candidate order: %v", dialed)
+		}
+	})
+}
+func TestNativeTCPRetryHonorsCanceledContext(t *testing.T) {
+	c, err := New(Config{Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test", Port: 1194}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.nativeResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("192.0.2.2")}, nil
+	})
+	c.config.Dialer = testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+		t.Fatal("canceled retry dialed")
+		return nil, nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, _, err = c.connectSocket(ctx, c.config.Endpoints[0],
+		&candidateCursor{peer: netip.MustParseAddr("192.0.2.1")})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled retry = %v", err)
 	}
 }
 
 func TestCustomDialerKeepsDelegatedHostnameResolution(t *testing.T) {
-	previous := systemResolver
-	systemResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
-		t.Fatal("system resolver was used for a custom dialer")
-		return nil, net.ErrClosed
-	})
-	t.Cleanup(func() { systemResolver = previous })
+	var dialed []string
 	c, err := New(Config{
 		Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test"}},
-		Dialer:    testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) { return nil, net.ErrClosed }),
+		Dialer: testkit.DialerFunc(func(_ context.Context, network, address string) (transport.PacketConn, error) {
+			dialed = append(dialed, network+" "+address)
+			local, peer := testkit.PacketPipe(1, 64)
+			t.Cleanup(func() { peer.Close() })
+			return peerPacketConn{PacketConn: local, peer: netip.MustParseAddr("192.0.2.1")}, nil
+		}),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	c.nativeResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Fatal("system resolver was used for a custom dialer")
+		return nil, nil
+	})
 	hosts, err := c.resolve(t.Context(), c.config.Endpoints[0])
 	if err != nil || !slices.Equal(hosts, []string{"vpn.example.test"}) {
 		t.Fatalf("custom dialer resolution = (%v, %v)", hosts, err)
 	}
+	conn, _, err := c.connectSocket(t.Context(), c.config.Endpoints[0], &candidateCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if !slices.Equal(dialed, []string{"tcp4 vpn.example.test:1194"}) {
+		t.Fatalf("custom dialer received %v", dialed)
+	}
 }
 
+func TestNativeUDPFirstDialDelegatesHostname(t *testing.T) {
+	c, err := New(Config{Endpoints: []Endpoint{{Network: "udp4", Host: "vpn.example.test", Port: 1194}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	var dialed string
+	c.config.Dialer = testkit.DialerFunc(func(_ context.Context, network, address string) (transport.PacketConn, error) {
+		dialed = network + " " + address
+		local, peer := testkit.PacketPipe(1, 64)
+		t.Cleanup(func() { peer.Close() })
+		return local, nil
+	})
+	c.nativeResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Fatal("UDP first dial eagerly resolved the hostname")
+		return nil, nil
+	})
+	conn, _, err := c.connectSocket(t.Context(), c.config.Endpoints[0], &candidateCursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if dialed != "udp4 vpn.example.test:1194" {
+		t.Fatalf("UDP first dial = %q", dialed)
+	}
+}
+
+func TestNativeTCPTerminalHandshakeFailureDoesNotRetry(t *testing.T) {
+	c, err := New(Config{
+		Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test", Port: 1194}},
+		Retry:     RetryPolicy{MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	dials := 0
+	c.config.Dialer = testkit.DialerFunc(func(_ context.Context, _, _ string) (transport.PacketConn, error) {
+		dials++
+		local, peer := testkit.PacketPipe(1, 64)
+		t.Cleanup(func() { peer.Close() })
+		return peerPacketConn{PacketConn: local, peer: netip.MustParseAddr("192.0.2.1")}, nil
+	})
+	c.nativeResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Fatal("terminal handshake failure triggered a retry lookup")
+		return nil, nil
+	})
+	c.handshakes[0] = func(context.Context, Endpoint, transport.PacketConn) (tunnel.PacketConn, error) {
+		return nil, &Error{Op: "handshake", Code: CodeCertificate}
+	}
+	assertCode(t, c.Connect(t.Context()), CodeCertificate)
+	if dials != 1 {
+		t.Fatalf("terminal failure dialed %d times", dials)
+	}
+}
+func TestNativeTCPRetryUsesMixedFamilyCandidate(t *testing.T) {
+	c, err := New(Config{Endpoints: []Endpoint{{Network: "tcp", Host: "vpn.example.test", Port: 1194}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.nativeResolver = lookupFunc(func(_ context.Context, family, _ string) ([]netip.Addr, error) {
+		if family != "ip" {
+			t.Fatalf("family = %s", family)
+		}
+		return []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("2001:db8::2")}, nil
+	})
+	var dialed string
+	c.config.Dialer = testkit.DialerFunc(func(_ context.Context, network, address string) (transport.PacketConn, error) {
+		dialed = network + " " + address
+		local, peer := testkit.PacketPipe(1, 64)
+		t.Cleanup(func() { peer.Close() })
+		return peerPacketConn{PacketConn: local, peer: netip.IPv6Loopback()}, nil
+	})
+	conn, network, err := c.connectSocket(t.Context(), c.config.Endpoints[0],
+		&candidateCursor{peer: netip.MustParseAddr("192.0.2.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if dialed != "tcp [2001:db8::2]:1194" || network != "tcp6" {
+		t.Fatalf("mixed retry = %q, network %q", dialed, network)
+	}
+}
 func TestTCPHandshakeRetryRotatesResolvedCandidate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		endpoint := Endpoint{Network: "tcp4", Host: "vpn.example.test"}

@@ -23,20 +23,16 @@ const ResolveUntilDialDeadline time.Duration = -1
 
 var errResolution = errors.New("OpenVPN endpoint resolution failed")
 
-// systemResolver is the direct-dial resolver. Tests replace this small seam
-// instead of changing process-wide DNS behavior.
-var systemResolver Resolver = net.DefaultResolver
-
 func (c *Client) resolve(ctx context.Context, endpoint Endpoint) ([]string, error) {
 	resolver, retry := c.config.Resolver, c.config.ResolveRetry
-	if resolver == nil && retry == 0 && !c.defaultDialer {
+	if resolver == nil && retry == 0 && !endpoint.LocalAddress.IsValid() {
 		return []string{endpoint.Host}, nil
 	}
 	if ip, err := netip.ParseAddr(endpoint.Host); err == nil {
 		return []string{ip.Unmap().String()}, nil
 	}
 	if resolver == nil {
-		resolver = systemResolver
+		resolver = net.DefaultResolver
 	}
 	family := endpoint.addressFamily()
 	lookupCtx := ctx
@@ -75,6 +71,27 @@ func (c *Client) resolve(ctx context.Context, endpoint Endpoint) ([]string, erro
 		case <-timer.C:
 		}
 	}
+}
+
+// lookupNative resolves a direct hostname for a retry after the previous
+// native socket succeeded. The client-local resolver is a test seam; the
+// production path looks up with net.DefaultResolver at call time.
+func (c *Client) lookupNative(ctx context.Context, endpoint Endpoint) ([]string, error) {
+	resolver := c.nativeResolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	addresses, err := resolver.LookupNetIP(ctx, endpoint.addressFamily(), endpoint.Host)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, errors.Join(errResolution, err)
+	}
+	if candidates := resolvedHosts(addresses, endpoint.addressFamily()); len(candidates) != 0 {
+		return candidates, nil
+	}
+	return nil, errResolution
 }
 
 func resolvedHosts(addresses []netip.Addr, family string) []string {
@@ -129,6 +146,21 @@ func (e Endpoint) hasLocalBind() bool { return e.LocalAddress.IsValid() || e.Loc
 type candidateCursor struct {
 	host     string
 	position int
+	// peer is the actual address of the last successful native hostname
+	// socket. It is used only for a direct TCP retry after a post-dial
+	// failure; explicit resolver candidates keep host/position.
+	peer netip.Addr
+}
+
+// nativeTCPDelegated reports whether this endpoint uses the default direct
+// TCP dialer with delegated hostname resolution.
+func (c *Client) nativeTCPDelegated(endpoint Endpoint) bool {
+	if !c.defaultDialer || c.config.Resolver != nil || c.config.ResolveRetry != 0 ||
+		endpoint.hasLocalBind() || !strings.HasPrefix(endpoint.Network, "tcp") {
+		return false
+	}
+	_, err := netip.ParseAddr(endpoint.Host)
+	return err != nil
 }
 
 // attemptCleanupFailure preserves the dial cause for internal classification.
@@ -142,14 +174,26 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 	if endpoint.hasLocalBind() {
 		dialer = endpoint.socketDialer(c.config.MaxPacketSize)
 	}
-	hosts, err := c.resolve(ctx, endpoint)
+	native := c.nativeTCPDelegated(endpoint)
+	nativeRetry := native && cursor.peer.IsValid()
+	var hosts []string
+	var err error
+	if nativeRetry {
+		hosts, err = c.lookupNative(ctx, endpoint)
+	} else {
+		hosts, err = c.resolve(ctx, endpoint)
+	}
 	if err != nil {
 		return nil, "", errors.Join(errResolution, err)
 	}
 	// A socket can connect before OpenVPN has replied. Start after the
 	// selected address when retrying with freshly resolved candidates.
 	start := 0
-	if cursor.host != "" {
+	if nativeRetry {
+		if previous := slices.Index(hosts, cursor.peer.String()); previous >= 0 {
+			start = (previous + 1) % len(hosts)
+		}
+	} else if cursor.host != "" {
 		if previous := slices.Index(hosts, cursor.host); previous >= 0 {
 			start = (previous + 1) % len(hosts)
 		} else {
@@ -162,7 +206,19 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 		host := hosts[position]
 		candidate := endpoint
 		candidate.Host = host
-		conn, err := dialer.DialPacket(ctx, candidate.Network, candidate.address())
+		dialCtx := ctx
+		cancel := func() {}
+		if nativeRetry && i < len(hosts)-1 {
+			// Give each numeric candidate a bounded share of the remaining
+			// deadline so one black-holed address cannot consume it all.
+			if deadline, ok := ctx.Deadline(); ok {
+				if remaining := time.Until(deadline); remaining > 0 {
+					dialCtx, cancel = context.WithTimeout(ctx, remaining/time.Duration(len(hosts)-i))
+				}
+			}
+		}
+		conn, err := dialer.DialPacket(dialCtx, candidate.Network, candidate.address())
+		cancel()
 		if ctx.Err() != nil {
 			err = ctx.Err()
 		}
@@ -177,7 +233,11 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 			if addr.Unmap().Is6() && (tlsNetwork == "tcp" || tlsNetwork == "udp") {
 				tlsNetwork += "6"
 			}
-			*cursor = candidateCursor{host: host, position: position}
+			if native {
+				cursor.peer, cursor.host, cursor.position = addr, "", 0
+			} else {
+				*cursor = candidateCursor{host: host, position: position}
+			}
 			return conn, tlsNetwork, nil
 		}
 		if conn != nil && failedCleanup(conn.Close()) {
@@ -196,6 +256,9 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 			return nil, "", ctx.Err()
 		}
 		lastErr = err
+	}
+	if ctx.Err() != nil {
+		return nil, "", ctx.Err()
 	}
 	return nil, "", lastErr
 }

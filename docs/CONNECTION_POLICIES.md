@@ -94,18 +94,21 @@ terminal certificate error reported at the dial stage. A retry budget,
 including unlimited retry, does not authorize trying another VPN
 endpoint through an untrusted proxy.
 
-The default socket dialer resolves the hostname into an ordered, bounded
-numeric candidate list so a retryable OpenVPN handshake failure can
-advance to the next address on the next visit to that endpoint. A custom
-`client.Resolver` supplies ordered addresses per attempt. The client
-filters by `tcp4`/`udp4`, `tcp6`/`udp6` or source address family
-and excludes unspecified, multicast and IPv4 limited broadcast
-destinations. Literal remotes use this same destination policy. Custom
-transport and proxy dialers keep delegated hostname resolution unless
-the caller explicitly supplies a resolver. The client deduplicates and
-considers up to 16 addresses. Socket errors try later addresses within
-the same dial deadline. TLS server identity and SNI remain the configured
-values while numeric candidates are dialed.
+The default direct socket dialer delegates the initial hostname lookup to
+Go's native dialer, preserving Happy Eyeballs and its shared dial
+deadline. After a successful native TCP socket, the client records the
+actual connected peer IP. If a later retry is eligible after a post-dial
+network or timeout failure, it resolves a fresh bounded candidate list
+and starts after that peer. The remaining dial deadline is shared across
+those numeric candidates so one unreachable address cannot consume it
+all. UDP first-dial behavior and custom/proxy delegated resolution are
+unchanged. A custom `client.Resolver` supplies ordered addresses per
+attempt as before. The client filters by `tcp4`/`udp4`, `tcp6`/`udp6` or
+source address family and excludes unspecified, multicast and IPv4
+limited broadcast destinations. Literal remotes use this same destination
+policy. The client deduplicates and considers up to 16 addresses. TLS
+server identity and SNI remain the configured values while numeric
+candidates are dialed.
 A resolver lookup never changes the configured TLS server name or the
 reported endpoint. `ResolveRetry` bounds retries within the dial deadline
 and `ResolveUntilDialDeadline` uses the whole deadline. Local address and

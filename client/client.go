@@ -71,10 +71,11 @@ type handshakeFunc func(context.Context, Endpoint, transport.PacketConn) (tunnel
 // Client owns the authenticated session and coordinates its lifecycle.
 // Construct a Client with New and use it through a pointer.
 type Client struct {
-	config        Config
-	defaultDialer bool
-	handshakes    []handshakeFunc
-	order         []int
+	config         Config
+	defaultDialer  bool
+	nativeResolver Resolver // Private test seam; production uses net.DefaultResolver.
+	handshakes     []handshakeFunc
+	order          []int
 
 	mu            sync.Mutex
 	state         ClientState
