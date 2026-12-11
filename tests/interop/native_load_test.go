@@ -29,6 +29,7 @@ import (
 
 type loadSettings struct {
 	network, workload                      string
+	runID                                  string
 	sessions, windows, batch, restartEvery int
 	duration, warmup, rekey, pause         time.Duration
 	managed                                bool
@@ -47,6 +48,9 @@ type loadSample struct {
 	RestartEvery        int           `json:"restart_every"`
 	RekeySeconds        int           `json:"rekey_seconds"`
 	LateResponseGraceMS int           `json:"late_response_grace_ms"`
+	RunID               string        `json:"run_id,omitempty"`
+	StartedAt           string        `json:"started_at,omitempty"`
+	FinishedAt          string        `json:"finished_at,omitempty"`
 	Managed             bool          `json:"managed,omitempty"`
 	Seconds             float64       `json:"seconds"`
 	Sent                uint64        `json:"sent"`
@@ -422,12 +426,16 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 	}
 	workers.Wait()
 	<-ctx.Done()
+	finished := time.Now()
 	sample := loadSample{Window: window, Network: settings.network, Workload: settings.workload, Sessions: len(tunnels),
 		Managed: settings.managed, MinTunnelEchoes: ^uint64(0),
 		Batch: settings.batch, ConfiguredSeconds: int(duration / time.Second), RestartEvery: settings.restartEvery,
 		WarmupSeconds: int(settings.warmup / time.Second), ExpectedWindows: settings.windows,
 		PauseUS:      int(settings.pause / time.Microsecond),
-		RekeySeconds: int(settings.rekey / time.Second), LateResponseGraceMS: int(loadLateResponseGrace / time.Millisecond), Seconds: time.Since(start).Seconds(), CPUSeconds: processLoadCPU(t) - cpu}
+		RekeySeconds: int(settings.rekey / time.Second), LateResponseGraceMS: int(loadLateResponseGrace / time.Millisecond),
+		RunID: settings.runID, StartedAt: start.UTC().Format(time.RFC3339Nano),
+		FinishedAt: finished.UTC().Format(time.RFC3339Nano), Seconds: finished.Sub(start).Seconds(),
+		CPUSeconds: processLoadCPU(t) - cpu}
 	runtime.ReadMemStats(&after)
 	sample.Allocations, sample.AllocatedBytes = after.Mallocs-before.Mallocs, after.TotalAlloc-before.TotalAlloc
 	var histogram, recovery loadHistogram

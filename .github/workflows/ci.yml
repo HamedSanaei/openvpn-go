@@ -67,6 +67,10 @@ jobs:
         run: python3 -m unittest discover -s tools -p test_release_approvals.py
       - name: Test native load evidence validation
         run: python3 -m unittest discover -s tools -p test_check_native_load.py
+      - name: Test external load evidence validation
+        run: |
+          python3 -m unittest discover -s tools -p test_check_external_load.py
+          python3 -m unittest discover -s tools -p test_peer_evidence.py
       - name: Decoder fuzz smoke tests
         run: make fuzz-smoke
 

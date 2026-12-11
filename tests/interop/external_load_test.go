@@ -140,13 +140,21 @@ func TestExternalNativeLoad(t *testing.T) {
 			t.Error("could not write external load cleanup metrics")
 		}
 	})
+	runID := os.Getenv("OPENVPN_LOAD_RUN_ID")
+	if runID == "" {
+		runID = time.Now().UTC().Format("20060102T150405.000000000Z")
+	}
+	settings.runID = runID
 	metadata, err := json.MarshalIndent(map[string]any{
+		"schema":         1,
+		"run_id":         runID,
 		"started_at":     time.Now().UTC().Format(time.RFC3339),
 		"go_version":     runtime.Version(),
 		"goos":           runtime.GOOS,
 		"goarch":         runtime.GOARCH,
 		"cpu_count":      runtime.NumCPU(),
 		"network":        settings.network,
+		"echo_addr":      echo.String(),
 		"workload":       settings.workload,
 		"sessions":       settings.sessions,
 		"window_seconds": int(settings.duration / time.Second),
@@ -154,6 +162,14 @@ func TestExternalNativeLoad(t *testing.T) {
 		"warmup_seconds": int(settings.warmup / time.Second),
 		"rekey_seconds":  int(settings.rekey / time.Second),
 		"batch":          settings.batch,
+		"pause_us":       int(settings.pause / time.Microsecond),
+		"source": map[string]any{
+			"commit":                    os.Getenv("OPENVPN_LOAD_SOURCE_COMMIT"),
+			"dirty":                     os.Getenv("OPENVPN_LOAD_SOURCE_DIRTY") == "true",
+			"native_load_test_sha256":   os.Getenv("OPENVPN_LOAD_NATIVE_HASH"),
+			"external_load_test_sha256": os.Getenv("OPENVPN_LOAD_EXTERNAL_HASH"),
+			"profile_sha256":            os.Getenv("OPENVPN_LOAD_PROFILE_HASH"),
+		},
 	}, "", "  ")
 	if err != nil {
 		t.Fatal("could not encode external load environment metadata")
