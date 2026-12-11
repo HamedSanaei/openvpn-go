@@ -312,7 +312,63 @@ go test -timeout=0 -run '^TestExternalNativeLoad$' -v ./tests/interop
 
 This produces a JSONL sample for each six-minute window plus `.environment.json` and `.cleanup.json` sidecars. Files are created with restrictive permissions. For a 72-hour run, use 720 windows of 360 seconds. Do not start overlapping runs against a two-session Access Server license.
 
-For 64–1,000 session capacity work, use a separately provisioned Community peer with a suitable license and an independent load host; Access Server's two-session lab limit cannot qualify that target. The server-side peer must also be monitored for CPU, RSS, interface RX/TX, and kernel UDP errors. The client-side JSONL includes process/runtime resource metrics and packet latency/loss.
+For 64–1,000 session capacity work, use a separately provisioned Community peer with a suitable license and an independent load host; Access Server's two-session lab limit cannot qualify that target. The server-side peer must also be monitored for CPU, RSS, interface RX/TX, softnet, socket drops and kernel UDP errors. The client-side JSONL includes process/runtime resource metrics and packet latency/loss.
+
+### Peer evidence
+
+`tests/interop/peer_evidence.py` is a small lab-only helper. It does not ship in the client and is never started by CI. Run `echo` on the peer host against the private tunnel address:
+
+```sh
+export RUN_ID=20261211T000000Z-lab
+python3 tests/interop/peer_evidence.py echo \
+  --bind 10.77.0.1 --port 26619 \
+  --allow-source 10.77.0.0/24 \
+  --status /var/tmp/ovpn-echo-status.json \
+  --run-id "$RUN_ID" --rcvbuf 8388608
+```
+
+The echo helper keeps the existing single-threaded recvfrom/sendto shape. It counts successful receives, successful sends, failed sends by errno, source-rejected datagrams and receive errors, and publishes atomic status updates. Transient errors such as `ENETUNREACH`, `ENOBUFS` and `EINTR` fail only that echo and are counted, never retried or spun on. Other errors are fatal and make the status and process fail visibly. The source allowlist is mandatory and the bind address must be a usable IPv4 tunnel address. Do not expose the echo port publicly.
+
+Sample the peer host at a short bounded interval, for example two seconds:
+
+```sh
+python3 tests/interop/peer_evidence.py monitor \
+  --output /var/tmp/peer-monitor.jsonl \
+  --run-id "$RUN_ID" --interval 2 \
+  --openvpn-port 1194 --echo-port 26619 \
+  --tun tun0 --echo-stats /var/tmp/ovpn-echo-status.json
+```
+
+The monitor combines `ss -ulnpme` with procfs. It records per-socket identity and effective `skmem` receive-buffer/drop values for OpenVPN and echo, UDP counters, per-core CPU and steal, CPU pressure, softnet drops/time-squeeze, TUN/NIC counters, and process CPU/RSS. The gate treats a socket replacement, TUN recreation, missing sample or counter decrease as a discontinuity instead of subtracting across epochs. Missing mandatory evidence is reported as unknown, never substituted with zero. Clocks must be synchronized between hosts.
+
+### Run and gate
+
+Start the peer helpers first, then run the client wrapper from a clean checkout:
+
+```sh
+export OPENVPN_EXTERNAL_LOAD=1
+export OVPN_EXTERNAL_PROFILE=/root/private-lab-profile.ovpn
+export OPENVPN_LOAD_ECHO_ADDR=10.77.0.1:26619
+export OPENVPN_LOAD_RUN_ID="$RUN_ID"
+export OPENVPN_LOAD_NETWORK=udp
+export OPENVPN_LOAD_PACKETS=mixed
+export OPENVPN_LOAD_SESSIONS=1
+export OPENVPN_LOAD_WINDOWS=3
+export OPENVPN_LOAD_SECONDS=60
+export OPENVPN_LOAD_WARMUP=10
+bash tests/interop/external-load.sh /var/tmp/ovpn-external-run
+```
+
+The wrapper hashes the tested harness files and profile, records the commit/dirty state, bounds startup, warmup, measurement and cleanup with `OPENVPN_LOAD_STARTUP_SECONDS`/`OPENVPN_LOAD_CLEANUP_SECONDS`, runs the existing opt-in test and writes `run.json` with the actual test exit status. It does not start a high-load CI job. After stopping the peer helpers, copy `peer-monitor.jsonl` into the evidence directory and gate the complete evidence:
+
+```sh
+python3 tools/check_external_load.py /var/tmp/ovpn-external-run \
+  --max-loss-ppm 10000 --write-result /var/tmp/ovpn-external-run/qualification.json
+```
+
+The gate returns `PASS_SHORT`, `FAIL` or `INVALID` (exit 0, 1 or 2). It requires the manifest and test exit to be zero, a clean recorded source, the complete ordered window set, a cleanup record, peer-monitor coverage, stable socket/TUN/process identity, monotonic counters, no failed or silent tunnels, and aggregate unique matches at least 99% of accepted writes. It reports the peer per-window deltas instead of attributing global counters to individual packets. `PASS_SHORT` is not a capacity, 4h/6h/24h or release qualification; historical failed or incomplete evidence stays non-pass and is never relabeled.
+
+Change one experimental factor at a time. Use `getsockopt`/`ss` to record effective buffers rather than requested values; the historical 8 MiB effective receive buffer is a comparison point, not a production default. Restore host settings on exit or failure. The existing `loadLoop` is closed-loop, so `OPENVPN_LOAD_PAUSE_US` is not a fixed offered PPS. Bounded pending state and true fixed-rate diagnostic accounting belong to issue #212; do not duplicate them here or add catch-up bursts. Keep the native comparison gate unchanged.
 
 The native-load `recent_rekeys` field is now defined as the number of successful rekeys observed since the preceding sample window (not the cumulative retained history). The client currently retains a bounded history of rekey reports, so keep the number of rekeys per sample window below that history limit; the 6-minute/60-second example stays within it. See issue #207 for the accounting fix and regression test.
 
