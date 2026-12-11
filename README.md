@@ -1,5 +1,10 @@
 # OpenVPN Go
 
+[![CI](https://github.com/HamedSanaei/openvpn-go/actions/workflows/ci.yml/badge.svg)](https://github.com/HamedSanaei/openvpn-go/actions/workflows/ci.yml)
+[![Go version](https://img.shields.io/badge/go-1.26.11-00ADD8.svg)](https://go.dev/dl/)
+[![Docs](https://img.shields.io/badge/docs-repository%20docs-2f81f7.svg)](docs/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 An independent, modular Go implementation of the OpenVPN client protocol.
 A pure-Go OpenVPN client implementation with no CGO, OpenSSL, or external OpenVPN runtime dependency.
 
@@ -174,6 +179,16 @@ interface connects to the local packet source and sink.
 - integrations/: [TCP proxies, session leases, host network policy and platform bridge](docs/INTEGRATIONS.md).
 - tests/interop/: real OpenVPN interoperability scenarios.
 - docs/: requirements, architecture, security, clean-room process and roadmap.
+
+## Contributing, security and support
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the pinned Go toolchain, local
+checks, pull-request expectations and clean-room/provenance rules. Report
+vulnerabilities through the private path in [SECURITY.md](SECURITY.md), never
+through a public issue containing exploit details or secrets. Participation is
+governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Use the issue forms under
+[`.github/ISSUE_TEMPLATE`](.github/ISSUE_TEMPLATE) for reproducible bugs and
+focused feature proposals.
 
 ## License
 

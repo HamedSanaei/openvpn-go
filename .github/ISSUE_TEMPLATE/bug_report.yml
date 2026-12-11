@@ -1,0 +1,78 @@
+name: Reproducible bug report
+description: Report a defect with enough detail to reproduce it safely.
+title: "[bug] "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include VPN credentials, private keys, unredacted profiles or real customer traffic.
+        Security vulnerabilities must use the private reporting path in SECURITY.md, not a public issue.
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What happened, and why is it wrong?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Reproduction steps
+      description: Minimal commands, configuration shape and deterministic inputs.
+      placeholder: |
+        1. Check out commit ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior and sanitized logs
+      description: Remove secrets, private addresses and customer identifiers.
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Tested revision
+      description: Commit SHA or release version.
+    validations:
+      required: true
+  - type: input
+    id: go
+    attributes:
+      label: Go version and platform
+      placeholder: go1.26.11 linux/amd64
+    validations:
+      required: true
+  - type: dropdown
+    id: transport
+    attributes:
+      label: Transport
+      options: [udp, tcp, both, not applicable]
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Compatibility or security impact
+      description: Note whether the issue affects TLS, authentication, replay, rekey, reconnect, queues or public API compatibility.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: I removed credentials, private keys, unredacted profiles and customer traffic.
+          required: true
+        - label: I searched existing issues for a duplicate.
+          required: true

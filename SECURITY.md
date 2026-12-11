@@ -8,9 +8,34 @@ security review of the release revision. [Hardening evidence](docs/HARDENING.md)
 
 ## Reporting a vulnerability
 
-When private vulnerability reporting is enabled for the GitHub repository, use GitHub Security Advisories. Do not publish exploitable details in a public issue before maintainers have had a reasonable opportunity to investigate and coordinate a fix.
+Use the repository's private GitHub Security Advisory path when it is
+available: <https://github.com/HamedSanaei/openvpn-go/security/advisories/new>.
+Include the affected revision, platform, impact, reproduction outline and the
+smallest sanitized evidence needed to investigate. Do not publish exploitable
+details in a public issue before maintainers have had a reasonable opportunity
+to investigate and coordinate a fix.
 
-Until a private reporting channel is configured, do not send secrets or private VPN profiles in public issues. Open a minimal public issue asking for a secure contact channel.
+Never send credentials, private keys, unredacted VPN profiles or real customer
+traffic. If private reporting is unavailable, open a minimal public issue asking
+for a private contact channel without disclosing the vulnerability details.
+
+## Supported versions
+
+Security fixes are developed against the current `main` branch and the latest
+reviewed beta candidate. Older commits, unreleased branches, optional adapters
+and historical lab evidence may not receive backports. A release is supported
+only when its own review record says so; a green unit-test or CI run does not
+create a security certification.
+
+## Scope
+
+Useful reports include authentication or certificate-verification bypasses,
+replay or rekey state confusion, packet injection, unsafe profile material
+handling, credential disclosure, unbounded resource use reachable from
+untrusted input, and transport or cancellation bugs with security impact.
+Configuration mistakes in an embedding application, operating-system routing
+and firewall policy, third-party VPN providers, and optional adapters are in
+scope only where this repository's code contributes to the issue.
 
 ## Security priorities
 
