@@ -182,7 +182,7 @@ The latest measured window (31) queued 10,304 packets and consumed 9,348 matchin
 
 ### Independent peer observations
 
-- Access Server 3.2.4 reports two active sessions from 178.105.85.25, assigned 172.27.232.21 and 172.27.232.22; both negotiate AES-256-GCM and have remained connected since 12:02:37Z.
+- Access Server 3.2.4 reports two active sessions from the client lab VPS, assigned 172.27.232.21 and 172.27.232.22; both negotiate AES-256-GCM and have remained connected since 12:02:37Z.
 - The peer-side echo service and 60-second monitor are both active with zero service restarts.
 - The peer monitor recorded 37 samples. CPU busy was 0.23%-1.97% (median 0.685%); the latest available memory was approximately 2.81 GB.
 - The three OpenVPN process RSS values at the latest sample were approximately 11.8 MB, 3.3 MB and 11.0 MB, with 8, 5 and 7 file descriptors respectively.

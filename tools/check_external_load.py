@@ -290,6 +290,8 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
             raise InvalidEvidence("invalid sent, received or payload accounting")
         if not 0 < p50 <= p95 <= p99:
             raise InvalidEvidence("invalid latency percentiles")
+        if "cap_hits" in row and count(row, "cap_hits", settings["sessions"]) != 0:
+            raise InvalidEvidence("load harness pending safety ceiling reached")
         if count(row, "failed_tunnels", 1000) != 0 or count(row, "silent_tunnels", 1000) != 0:
             raise InvalidEvidence("failed or silent tunnels invalidate the run")
         minimum = count(row, "min_tunnel_echoes")

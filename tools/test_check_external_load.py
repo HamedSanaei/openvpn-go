@@ -278,6 +278,16 @@ class ExternalLoadGateTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("outer wall-clock limit", result.stdout)
 
+    def test_pending_safety_ceiling_invalidates_evidence(self):
+        self.rewrite_rows(lambda row: row.update(cap_hits=0))
+        self.assertEqual(self.run_gate().returncode, 0)
+        for value in (1, -1, True, 2):
+            with self.subTest(cap_hits=value):
+                self.rewrite_rows(lambda row: row.update(cap_hits=value))
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"], "INVALID")
+
     def test_relaxed_loss_budget_is_rejected(self):
         self.set_counts(1000, 800)
         result = self.run_gate("--max-loss-ppm", "200000")
