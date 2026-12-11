@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"slices"
@@ -264,6 +265,93 @@ func TestNativeHostnameSocketReportsActualIPv6(t *testing.T) {
 	defer conn.Close()
 	if network != "tcp6" {
 		t.Fatalf("wrong OpenVPN network for connected IPv6 socket: %s", network)
+	}
+}
+
+func TestDefaultDialerRotatesDNSAfterHandshakeFailure(t *testing.T) {
+	first, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	port := first.Addr().(*net.TCPAddr).Port
+	second, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.2:%d", port))
+	if err != nil {
+		t.Skipf("second loopback listener unavailable: %v", err)
+	}
+	defer second.Close()
+
+	acceptedSecond := make(chan struct{}, 1)
+	go func() {
+		conn, err := first.Accept()
+		if err == nil {
+			conn.Close()
+		}
+	}()
+	go func() {
+		conn, err := second.Accept()
+		if err == nil {
+			acceptedSecond <- struct{}{}
+			conn.Close()
+		}
+	}()
+
+	previous := systemResolver
+	systemResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}, nil
+	})
+	t.Cleanup(func() { systemResolver = previous })
+
+	c, err := New(Config{
+		Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test", Port: uint16(port)}},
+		Retry:     RetryPolicy{MaxAttempts: 2, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	attempts := 0
+	c.handshakes[0] = func(ctx context.Context, endpoint Endpoint, conn transport.PacketConn) (tunnel.PacketConn, error) {
+		attempts++
+		if endpoint.Host != "vpn.example.test" || endpoint.ServerName != "vpn.example.test" {
+			t.Fatalf("handshake changed TLS identity: %+v", endpoint)
+		}
+		if attempts == 1 {
+			return nil, context.DeadlineExceeded
+		}
+		return acceptTestSession(ctx, endpoint, conn)
+	}
+	if err := c.Connect(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-acceptedSecond:
+	case <-time.After(2 * time.Second):
+		t.Fatal("second DNS candidate was not reached")
+	}
+	if attempts != 2 {
+		t.Fatalf("handshake attempts = %d, want 2", attempts)
+	}
+}
+
+func TestCustomDialerKeepsDelegatedHostnameResolution(t *testing.T) {
+	previous := systemResolver
+	systemResolver = lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+		t.Fatal("system resolver was used for a custom dialer")
+		return nil, net.ErrClosed
+	})
+	t.Cleanup(func() { systemResolver = previous })
+	c, err := New(Config{
+		Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test"}},
+		Dialer:    testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) { return nil, net.ErrClosed }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	hosts, err := c.resolve(t.Context(), c.config.Endpoints[0])
+	if err != nil || !slices.Equal(hosts, []string{"vpn.example.test"}) {
+		t.Fatalf("custom dialer resolution = (%v, %v)", hosts, err)
 	}
 }
 

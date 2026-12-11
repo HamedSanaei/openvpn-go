@@ -23,16 +23,20 @@ const ResolveUntilDialDeadline time.Duration = -1
 
 var errResolution = errors.New("OpenVPN endpoint resolution failed")
 
+// systemResolver is the direct-dial resolver. Tests replace this small seam
+// instead of changing process-wide DNS behavior.
+var systemResolver Resolver = net.DefaultResolver
+
 func (c *Client) resolve(ctx context.Context, endpoint Endpoint) ([]string, error) {
 	resolver, retry := c.config.Resolver, c.config.ResolveRetry
-	if resolver == nil && retry == 0 && !endpoint.LocalAddress.IsValid() {
+	if resolver == nil && retry == 0 && !c.defaultDialer {
 		return []string{endpoint.Host}, nil
 	}
 	if ip, err := netip.ParseAddr(endpoint.Host); err == nil {
 		return []string{ip.Unmap().String()}, nil
 	}
 	if resolver == nil {
-		resolver = net.DefaultResolver
+		resolver = systemResolver
 	}
 	family := endpoint.addressFamily()
 	lookupCtx := ctx

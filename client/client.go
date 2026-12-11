@@ -71,9 +71,10 @@ type handshakeFunc func(context.Context, Endpoint, transport.PacketConn) (tunnel
 // Client owns the authenticated session and coordinates its lifecycle.
 // Construct a Client with New and use it through a pointer.
 type Client struct {
-	config     Config
-	handshakes []handshakeFunc
-	order      []int
+	config        Config
+	defaultDialer bool
+	handshakes    []handshakeFunc
+	order         []int
 
 	mu            sync.Mutex
 	state         ClientState
@@ -99,6 +100,7 @@ type Client struct {
 
 // New validates the configuration without performing network I/O.
 func New(config Config) (*Client, error) {
+	defaultDialer := config.Dialer == nil
 	cfg, err := config.validated()
 	if err != nil {
 		return nil, err
@@ -115,7 +117,7 @@ func New(config Config) (*Client, error) {
 	cfg.TLS, cfg.Credentials, cfg.Control.Key, cfg.DataCiphers = nil, nil, nil, nil
 	cfg.Authentication = Authentication{}
 	cfg.EndpointControls = nil
-	return &Client{config: cfg, handshakes: handshakes, order: order}, nil
+	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order}, nil
 }
 
 // State returns a concurrent-safe lifecycle snapshot.
