@@ -60,7 +60,9 @@ go run ./examples/quickstart -profile ./client.ovpn -credentials ./auth.txt
 
 The example loads a profile with `profile.Parse`, uses verified TLS identity,
 connects, reads `ControlInfo`, prints lifecycle statistics, and demonstrates a
-caller-owned demo tunnel. See the [Quick Start](../README.md#quick-start),
+caller-owned demo tunnel. Its `discardTunnel` is intentionally a lifecycle
+demonstration that discards packets; it is not a real traffic-forwarding
+implementation. See the [Quick Start](../README.md#quick-start),
 [profile example](../examples/profile), [profile documentation](PROFILE.md) and
 [`ovpn-inspect`](../cmd/ovpn-inspect).
 
@@ -185,6 +187,11 @@ OpenVPN client: profile parsing, verified TLS, the `Client` lifecycle and a
 caller-owned packet interface. It explains what the core does and does not
 manage, with runnable examples and scoped interoperability evidence. The beta is
 under review and does not claim production capacity. [repository] [quick start]
+
+[repository]: https://github.com/HamedSanaei/openvpn-go
+[quick start]: https://github.com/HamedSanaei/openvpn-go#quick-start
+[compatibility matrix]: https://github.com/HamedSanaei/openvpn-go/blob/main/docs/COMPATIBILITY_MATRIX.md
+[examples]: https://github.com/HamedSanaei/openvpn-go/tree/main/examples
 
 ## Publication checklist
 
