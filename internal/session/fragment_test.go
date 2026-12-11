@@ -32,32 +32,76 @@ func TestLegacyUDPFragmentReassembly(t *testing.T) {
 	// or a different first packet ID must not complete the datagram.
 	const last = 2 | 7<<2 | 1<<10 | 1<<15
 	const first = 1 | 7<<2
-	if got := f.open(wrap(1, 11), frame(last, 4, 5, 6, 7), 1, mtu, now); got != nil {
+	if got, _ := f.open(wrap(1, 11), frame(last, 4, 5, 6, 7), 1, mtu, now); got != nil {
 		t.Fatal("early last fragment completed a packet")
 	}
 	for _, other := range []struct {
 		packet []byte
 		epoch  uint64
 	}{{wrap(1, 10), 8}, {wrap(1, 20), 1}} {
-		if got := f.open(other.packet, frame(first, uncompressedLZO, 1, 2, 3), other.epoch, mtu, now); got != nil {
+		if got, _ := f.open(other.packet, frame(first, uncompressedLZO, 1, 2, 3), other.epoch, mtu, now); got != nil {
 			t.Fatal("fragments from unrelated datagrams were combined")
 		}
 	}
-	if got := f.open(wrap(1, 10), frame(first, uncompressedLZO, 1, 2, 3), 1, mtu, now); !bytes.Equal(got, []byte{1, 2, 3, 4, 5, 6, 7}) {
+	if got, _ := f.open(wrap(1, 10), frame(first, uncompressedLZO, 1, 2, 3), 1, mtu, now); !bytes.Equal(got, []byte{1, 2, 3, 4, 5, 6, 7}) {
 		t.Fatal("out-of-order fragments did not reassemble")
 	}
-	if got := f.open(wrap(1, 12), frame(0, 0x66, 1, 2), 1, mtu, now); got != nil {
+	if got, _ := f.open(wrap(1, 12), frame(0, 0x66, 1, 2), 1, mtu, now); got != nil {
 		t.Fatal("a compressed frame was accepted")
 	}
-	if got := f.open(wrap(1, 13), frame(last, 4, 5, 6, 7, 8), 1, mtu, now); got != nil {
+	if got, _ := f.open(wrap(1, 13), frame(last, 4, 5, 6, 7, 8), 1, mtu, now); got != nil {
 		t.Fatal("a malformed last fragment was accepted")
 	}
-	if got := f.open(wrap(1, 14), frame(0, uncompressedLZO, 1, 2), 1, mtu, now); !bytes.Equal(got, []byte{1, 2}) {
+	if got, _ := f.open(wrap(1, 14), frame(0, uncompressedLZO, 1, 2), 1, mtu, now); !bytes.Equal(got, []byte{1, 2}) {
 		t.Fatal("whole datagram was not decoded")
 	}
 	f.expire(now.Add(fragmentTTL))
 	if len(f.pending) != 0 {
 		t.Fatal("incomplete datagrams did not expire")
+	}
+}
+
+func TestFragmentOutcomesDistinguishIncompleteRejectedExpiredAndOverflow(t *testing.T) {
+	f := fragmenter{}
+	now := time.Now()
+	wrap := func(keyID byte, pid uint32) []byte {
+		packet := make([]byte, 8)
+		packet[0] = keyID
+		binary.BigEndian.PutUint32(packet[4:], pid)
+		return packet
+	}
+	frame := func(flag uint32, payload ...byte) []byte {
+		return append(binary.BigEndian.AppendUint32(nil, flag), payload...)
+	}
+	const mtu = 7
+	const last = 2 | 7<<2 | 1<<10 | 1<<15
+	const first = 1 | 7<<2
+
+	if _, outcome := f.open(wrap(1, 11), frame(last, 4, 5, 6, 7), 1, mtu, now); outcome != fragmentIncomplete {
+		t.Fatalf("missing first fragment outcome = %v", outcome)
+	}
+	if _, outcome := f.open(wrap(1, 12), frame(3, 1, 2), 1, mtu, now); outcome != fragmentRejected {
+		t.Fatalf("malformed fragment outcome = %v", outcome)
+	}
+
+	expired := fragmentKey{firstPacket: 21, epoch: 1, sequence: 7}
+	if f.pending == nil {
+		f.pending = make(map[fragmentKey]*fragmentSet)
+	}
+	f.pending[expired] = &fragmentSet{bytes: make([]byte, mtu+1), expires: now.Add(-time.Second), stride: 4}
+	_, _ = f.open(wrap(1, 21), frame(first, uncompressedLZO, 1, 2, 3), 1, mtu, now)
+	if f.expired == 0 {
+		t.Fatal("expired fragment state was not counted")
+	}
+
+	f = fragmenter{pending: make(map[fragmentKey]*fragmentSet)}
+	for i := 0; i < maxPendingPackets; i++ {
+		f.pending[fragmentKey{firstPacket: uint32(100 + i), epoch: 1}] = &fragmentSet{
+			bytes: make([]byte, mtu+1), expires: now.Add(time.Minute), stride: 4,
+		}
+	}
+	if _, outcome := f.open(wrap(1, 1000), frame(first, uncompressedLZO, 1, 2, 3), 1, mtu, now); outcome != fragmentOverflow {
+		t.Fatalf("pending-limit outcome = %v", outcome)
 	}
 }
 

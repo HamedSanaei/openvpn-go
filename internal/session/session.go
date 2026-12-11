@@ -25,6 +25,18 @@ const (
 
 var ErrRekey = errors.New("OpenVPN data rekey failed")
 
+// DropStats separates authenticated receive-side rejection reasons from queue
+// and early-rekey drops. Keepalives and incomplete fragment assembly are not
+// packet drops.
+type DropStats struct {
+	InvalidPayloadDrops   uint64
+	OversizedPayloadDrops uint64
+	IPv6PolicyDrops       uint64
+	FragmentRejectedDrops uint64
+	FragmentExpiredDrops  uint64
+	FragmentOverflowDrops uint64
+}
+
 type Options struct {
 	TLS              tlscontrol.Options
 	Protection       control.Protection
@@ -48,16 +60,21 @@ type Session struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	inbound      chan []byte
-	inboundQueue observability.Queue
-	earlyDrops   atomic.Uint64
-	keyExhausted atomic.Bool
-	writeGate    chan struct{}
-	writeBuffer  []byte // Accessed only by the write gate owner.
-	rotate       chan struct{}
-	notify       sync.Once
-	packetMTU    int
-	fragments    *fragmenter
+	inbound               chan []byte
+	inboundQueue          observability.Queue
+	earlyDrops            atomic.Uint64
+	keyExhausted          atomic.Bool
+	invalidPayloadDrops   atomic.Uint64
+	oversizedPayloadDrops atomic.Uint64
+	ipv6PolicyDrops       atomic.Uint64
+	fragmentRejectedDrops atomic.Uint64
+	fragmentOverflowDrops atomic.Uint64
+	writeGate             chan struct{}
+	writeBuffer           []byte // Accessed only by the write gate owner.
+	rotate                chan struct{}
+	notify                sync.Once
+	packetMTU             int
+	fragments             *fragmenter
 
 	mu                       sync.Mutex
 	channel                  *data.Channel
@@ -194,6 +211,22 @@ func (s *Session) QueueStats() (observability.QueueStats, observability.QueueSta
 }
 
 func (s *Session) EarlyRekeyDrops() uint64 { return s.earlyDrops.Load() }
+
+func (s *Session) DropStats() DropStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stats := DropStats{
+		InvalidPayloadDrops:   s.invalidPayloadDrops.Load(),
+		OversizedPayloadDrops: s.oversizedPayloadDrops.Load(),
+		IPv6PolicyDrops:       s.ipv6PolicyDrops.Load(),
+		FragmentRejectedDrops: s.fragmentRejectedDrops.Load(),
+		FragmentOverflowDrops: s.fragmentOverflowDrops.Load(),
+	}
+	if s.fragments != nil {
+		stats.FragmentExpiredDrops = s.fragments.expired
+	}
+	return stats
+}
 
 // CleanupError is stable after Done closes.
 func (s *Session) CleanupError() error {
@@ -371,14 +404,33 @@ func (s *Session) receive(wrapped []byte) error {
 			}
 		}
 		keepalive = data.IsKeepalive(packet)
+		fragmentOutcome := fragmentDelivered
 		// Some legacy peers also send bare encrypted keepalives.
 		if !keepalive && s.fragments != nil {
-			packet = s.fragments.open(wrapped, packet, epoch, s.packetMTU, now)
+			packet, fragmentOutcome = s.fragments.open(wrapped, packet, epoch, s.packetMTU, now)
+			switch fragmentOutcome {
+			case fragmentRejected:
+				s.fragmentRejectedDrops.Add(1)
+			case fragmentOverflow:
+				s.fragmentOverflowDrops.Add(1)
+			}
 			keepalive = data.IsKeepalive(packet)
 		}
-		validIP = len(packet) <= s.packetMTU && data.IsIP(packet) && !(s.info.Tunnel.BlockIPv6 && packet[0]>>4 == 6)
-		if keepalive || validIP {
+		if keepalive {
 			s.lastRecv = now
+		} else if fragmentOutcome != fragmentIncomplete && fragmentOutcome != fragmentRejected &&
+			fragmentOutcome != fragmentOverflow {
+			switch {
+			case len(packet) > s.packetMTU:
+				s.oversizedPayloadDrops.Add(1)
+			case !data.IsIP(packet):
+				s.invalidPayloadDrops.Add(1)
+			case s.info.Tunnel.BlockIPv6 && packet[0]>>4 == 6:
+				s.ipv6PolicyDrops.Add(1)
+			default:
+				validIP = true
+				s.lastRecv = now
+			}
 		}
 	}
 	due := err == nil && s.rekeyDueLocked()

@@ -10,6 +10,10 @@ import sys
 
 IP_SIZES = (64, 256, 1400)
 PAYLOAD_SIZES = tuple(size - 28 for size in IP_SIZES)
+DROP_FIELDS = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+               "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+               "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer",
+               "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
 
 
 def count(row, key, maximum=(1 << 64) - 1):
@@ -52,6 +56,53 @@ def check_payload(row, received, octets):
         raise ValueError("payload_bytes is outside the mixed packet workload bounds")
 
 
+def drop_schema(directory):
+    path = directory / "metrics.jsonl.drop-schema.json"
+    if not path.exists():
+        return None
+    try:
+        value = json.loads(path.read_text()).get("schema")
+    except (OSError, ValueError, AttributeError) as error:
+        raise ValueError("invalid drop-schema marker") from error
+    if type(value) is not int or value not in (0, 1):
+        raise ValueError("invalid drop-schema marker")
+    return value
+
+
+def check_drop_counters(row, schema):
+    has_schema = "drop_schema" in row
+    carries_fields = any(key in row for key in DROP_FIELDS) or "drop_resets" in row
+    if schema is None:
+        if has_schema or carries_fields:
+            raise ValueError("drop evidence requires an explicit run-level schema")
+        return
+    if not has_schema:
+        raise ValueError("missing row drop_schema")
+    row_schema = row["drop_schema"]
+    if type(row_schema) is not int or row_schema not in (0, 1):
+        raise ValueError("invalid row drop_schema")
+    if row_schema != schema:
+        raise ValueError("mixed row drop schema")
+    if schema == 0:
+        if carries_fields:
+            raise ValueError("legacy drop schema carries new drop evidence")
+        return
+    if schema != 1:
+        raise ValueError("unsupported drop schema")
+    for key in DROP_FIELDS:
+        if key not in row:
+            raise ValueError(f"missing {key}")
+        count(row, key)
+    if "drop_resets" not in row:
+        raise ValueError("missing drop_resets")
+    resets = count(row, "drop_resets", 1 << 31)
+    if resets != 0:
+        raise ValueError("load counter reset invalidated drop evidence")
+    nonzero = [key for key in DROP_FIELDS if count(row, key) != 0]
+    if nonzero:
+        raise ValueError("unexpected packet drops: " + ", ".join(nonzero))
+
+
 def report(directory, *, require_fds=False):
     environment = json.loads((directory / "environment.json").read_text())
     if environment.get("schema") != 2:
@@ -64,6 +115,7 @@ def report(directory, *, require_fds=False):
     if len(rows) < 3 or len(rows) != count(rows[0], "expected_windows", 720):
         raise ValueError("at least three windows and the complete sample set are required")
     workload = settings(rows[0])
+    schema = drop_schema(directory)
 
     def numeric(row, key):
         value = row[key]
@@ -84,6 +136,7 @@ def report(directory, *, require_fds=False):
                 0 < latency and 0 < cpu and 0 < rss and failed == silent == 0):
             raise ValueError("incomplete window, failed tunnel or missing measurement")
         check_payload(row, received, octets)
+        check_drop_counters(row, schema)
         values = {"payload_mbit_s": octets * 8 / seconds / 1e6, "cpu_s_per_gbit": cpu / (octets * 8 / 1e9),
                   "p99_ns": latency, "loss_ppm": (sent - received) * 1e6 / sent,
                   "rss_bytes": rss}
@@ -99,6 +152,7 @@ def report(directory, *, require_fds=False):
              for name, values in samples.items()}
     losses = samples["loss_ppm"]
     stats["loss_ppm"]["worst_window"] = losses.index(max(losses)) + 1
+    stats["drop_evidence"] = {"schema": schema, "coverage": "full" if schema == 1 else "legacy-unavailable"}
     return system, workload, stats
 
 

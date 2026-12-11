@@ -18,10 +18,20 @@ const (
 
 // fragmenter handles the legacy UDP fragment records inside authenticated
 // DATA_V2 packets. The only supported compression marker is uncompressed.
+type fragmentOutcome uint8
+
+const (
+	fragmentDelivered fragmentOutcome = iota
+	fragmentIncomplete
+	fragmentRejected
+	fragmentOverflow
+)
+
 type fragmenter struct {
 	chunkSize int
 	sequence  uint8
 	pending   map[fragmentKey]*fragmentSet
+	expired   uint64
 }
 
 type fragmentKey struct {
@@ -74,40 +84,44 @@ func (f *fragmenter) seal(ch *data.Channel, packet []byte) ([][]byte, error) {
 	return packets, nil
 }
 
-func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now time.Time) []byte {
+func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now time.Time) ([]byte, fragmentOutcome) {
 	if len(plaintext) <= fragmentHeaderSize {
 		clear(plaintext)
-		return nil
+		return nil, fragmentRejected
 	}
 	header := binary.BigEndian.Uint32(plaintext)
 	if header == 0 {
-		return stripLZO(plaintext[fragmentHeaderSize:])
+		packet := stripLZO(plaintext[fragmentHeaderSize:])
+		if packet == nil {
+			return nil, fragmentRejected
+		}
+		return packet, fragmentDelivered
 	}
 	defer clear(plaintext)
 	kind := header & 3
 	index := int(header>>10) & 31
 	if kind != 1 && kind != 2 || header>>29 != 0 {
-		return nil
+		return nil, fragmentRejected
 	}
 	payload := plaintext[fragmentHeaderSize:]
 	stride := len(payload)
 	if kind == 1 {
 		if header>>15 != 0 || index == maxFragments-1 {
-			return nil
+			return nil, fragmentRejected
 		}
 	} else {
 		stride = int(header>>15) * 4
 		if index == 0 || len(payload) > stride {
-			return nil
+			return nil, fragmentRejected
 		}
 	}
 	start := stride * index
 	if stride%4 != 0 || start+len(payload) > mtu+1 || kind == 1 && start+len(payload) >= mtu+1 {
-		return nil
+		return nil, fragmentRejected
 	}
 	pid := binary.BigEndian.Uint32(wrapped[4:8])
 	if pid <= uint32(index) {
-		return nil
+		return nil, fragmentRejected
 	}
 	// The receive-key epoch is local and survives wire key-ID recycling.
 	// Consecutive packet IDs distinguish wrapped fragment sequence numbers.
@@ -115,13 +129,14 @@ func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now 
 	set := f.pending[key]
 	if set != nil && !now.Before(set.expires) {
 		f.drop(key)
+		f.expired++
 		set = nil
 	}
 	if set == nil {
 		if len(f.pending) == maxPendingPackets {
 			f.expire(now)
 			if len(f.pending) == maxPendingPackets {
-				return nil
+				return nil, fragmentOverflow
 			}
 		}
 		set = &fragmentSet{bytes: make([]byte, mtu+1), expires: now.Add(fragmentTTL), stride: stride}
@@ -136,7 +151,7 @@ func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now 
 		(set.total != 0 && (end > set.total || kind == 2)) ||
 		(kind == 2 && set.received>>index != 0) {
 		f.drop(key)
-		return nil
+		return nil, fragmentRejected
 	}
 	copy(set.bytes[start:end], payload)
 	set.received |= bit
@@ -144,10 +159,14 @@ func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now 
 		set.total = end
 	}
 	if set.total == 0 || set.received != (uint32(1)<<((set.total-1)/stride+1))-1 {
-		return nil
+		return nil, fragmentIncomplete
 	}
 	delete(f.pending, key)
-	return stripLZO(set.bytes[:set.total])
+	packet := stripLZO(set.bytes[:set.total])
+	if packet == nil {
+		return nil, fragmentRejected
+	}
+	return packet, fragmentDelivered
 }
 
 func stripLZO(packet []byte) []byte {
@@ -162,6 +181,7 @@ func (f *fragmenter) expire(now time.Time) {
 	for key, set := range f.pending {
 		if !now.Before(set.expires) {
 			f.drop(key)
+			f.expired++
 		}
 	}
 }
@@ -174,6 +194,8 @@ func (f *fragmenter) retire(ch *data.Channel) {
 	}
 }
 
+// clear abandons incomplete sets during shutdown. It is lifecycle abandonment,
+// not an observed packet-loss event, so it does not increment expiry counters.
 func (f *fragmenter) clear() {
 	for key := range f.pending {
 		f.drop(key)

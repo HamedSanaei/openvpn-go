@@ -16,6 +16,15 @@ sys.path.insert(0, str(ROOT / "tests" / "interop"))
 import peer_evidence
 
 
+def read_status(path):
+    for _ in range(100):
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            time.sleep(0.01)
+    raise AssertionError("echo status was not readable")
+
+
 class FakeSocket:
     def __init__(self, error=None):
         self.error = error
@@ -135,8 +144,8 @@ UNCONN 0 0 [::]:1194 [::]:* users:(("openvpn",pid=1,fd=3)) skmem:(r0,rb212992,t0
                 while time.monotonic() < deadline:
                     if status_path.exists():
                         try:
-                            status = json.loads(status_path.read_text(encoding="utf-8"))
-                        except ValueError:
+                            status = read_status(status_path)
+                        except AssertionError:
                             status = None
                         if status and peer_evidence.local_port(status["bind"]):
                             break
@@ -150,7 +159,7 @@ UNCONN 0 0 [::]:1194 [::]:* users:(("openvpn",pid=1,fd=3)) skmem:(r0,rb212992,t0
                 self.assertEqual(payload, b"hello")
                 deadline = time.monotonic() + 3
                 while time.monotonic() < deadline:
-                    status = json.loads(status_path.read_text(encoding="utf-8"))
+                    status = read_status(status_path)
                     if status["sent"] >= 1:
                         break
                     time.sleep(0.02)

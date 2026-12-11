@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
@@ -36,57 +37,100 @@ type loadSettings struct {
 }
 
 type loadSample struct {
-	Window              int           `json:"window"`
-	Network             string        `json:"network"`
-	Workload            string        `json:"workload"`
-	Sessions            int           `json:"sessions"`
-	Batch               int           `json:"window_packets"`
-	ConfiguredSeconds   int           `json:"configured_seconds"`
-	WarmupSeconds       int           `json:"warmup_seconds"`
-	ExpectedWindows     int           `json:"expected_windows"`
-	PauseUS             int           `json:"pause_us"`
-	RestartEvery        int           `json:"restart_every"`
-	RekeySeconds        int           `json:"rekey_seconds"`
-	LateResponseGraceMS int           `json:"late_response_grace_ms"`
-	RunID               string        `json:"run_id,omitempty"`
-	StartedAt           string        `json:"started_at,omitempty"`
-	FinishedAt          string        `json:"finished_at,omitempty"`
-	Managed             bool          `json:"managed,omitempty"`
-	Seconds             float64       `json:"seconds"`
-	Sent                uint64        `json:"sent"`
-	Received            uint64        `json:"received"`
-	LateResponses       uint64        `json:"late_responses"`
-	UnmatchedAfterDrain uint64        `json:"unmatched_after_drain"`
-	CapHits             int           `json:"cap_hits,omitempty"`
-	PayloadBytes        uint64        `json:"payload_bytes"`
-	ReceivedBySize      [3]uint64     `json:"received_by_size"`
-	P50                 time.Duration `json:"p50_ns"`
-	P95                 time.Duration `json:"p95_ns"`
-	P99                 time.Duration `json:"p99_ns"`
-	CPUSeconds          float64       `json:"driver_cpu_seconds"`
-	Allocations         uint64        `json:"driver_allocations"`
-	AllocatedBytes      uint64        `json:"driver_allocated_bytes"`
-	Heap                uint64        `json:"heap_bytes"`
-	Stack               uint64        `json:"stack_bytes"`
-	RSS                 uint64        `json:"rss_bytes"`
-	GC                  uint32        `json:"gc_cycles"`
-	GCPause             uint64        `json:"gc_pause_ns"`
-	Goroutines          int           `json:"goroutines"`
-	FDs                 int           `json:"fds"`
-	QueueDrops          uint64        `json:"queue_drops"`
-	QueueHighWater      uint64        `json:"queue_high_water"`
-	Connections         uint64        `json:"connections"`
-	Rekeys              uint64        `json:"recent_rekeys"`
-	SilentTunnels       int           `json:"silent_tunnels"`
-	FailedTunnels       int           `json:"failed_tunnels"`
-	MinTunnelEchoes     uint64        `json:"min_tunnel_echoes"`
-	MaxTunnelEchoes     uint64        `json:"max_tunnel_echoes"`
-	RecoveryP50         time.Duration `json:"recovery_p50_ns,omitempty"`
-	RecoveryP95         time.Duration `json:"recovery_p95_ns,omitempty"`
-	RecoveryP99         time.Duration `json:"recovery_p99_ns,omitempty"`
-	KernelUDPErrors     uint64        `json:"kernel_udp_input_errors"`
-	KernelUDPReadDrops  uint64        `json:"kernel_udp_receive_buffer_errors"`
-	KernelUDPWriteDrops uint64        `json:"kernel_udp_send_buffer_errors"`
+	Window                int           `json:"window"`
+	Network               string        `json:"network"`
+	Workload              string        `json:"workload"`
+	Sessions              int           `json:"sessions"`
+	Batch                 int           `json:"window_packets"`
+	ConfiguredSeconds     int           `json:"configured_seconds"`
+	WarmupSeconds         int           `json:"warmup_seconds"`
+	ExpectedWindows       int           `json:"expected_windows"`
+	PauseUS               int           `json:"pause_us"`
+	RestartEvery          int           `json:"restart_every"`
+	RekeySeconds          int           `json:"rekey_seconds"`
+	LateResponseGraceMS   int           `json:"late_response_grace_ms"`
+	RunID                 string        `json:"run_id,omitempty"`
+	StartedAt             string        `json:"started_at,omitempty"`
+	FinishedAt            string        `json:"finished_at,omitempty"`
+	Managed               bool          `json:"managed,omitempty"`
+	Seconds               float64       `json:"seconds"`
+	Sent                  uint64        `json:"sent"`
+	Received              uint64        `json:"received"`
+	LateResponses         uint64        `json:"late_responses"`
+	UnmatchedAfterDrain   uint64        `json:"unmatched_after_drain"`
+	CapHits               int           `json:"cap_hits,omitempty"`
+	PayloadBytes          uint64        `json:"payload_bytes"`
+	ReceivedBySize        [3]uint64     `json:"received_by_size"`
+	P50                   time.Duration `json:"p50_ns"`
+	P95                   time.Duration `json:"p95_ns"`
+	P99                   time.Duration `json:"p99_ns"`
+	CPUSeconds            float64       `json:"driver_cpu_seconds"`
+	Allocations           uint64        `json:"driver_allocations"`
+	AllocatedBytes        uint64        `json:"driver_allocated_bytes"`
+	Heap                  uint64        `json:"heap_bytes"`
+	Stack                 uint64        `json:"stack_bytes"`
+	RSS                   uint64        `json:"rss_bytes"`
+	GC                    uint32        `json:"gc_cycles"`
+	GCPause               uint64        `json:"gc_pause_ns"`
+	Goroutines            int           `json:"goroutines"`
+	FDs                   int           `json:"fds"`
+	QueueDrops            uint64        `json:"queue_drops"`
+	QueueHighWater        uint64        `json:"queue_high_water"`
+	DropSchema            int           `json:"drop_schema"`
+	EarlyRekeyDrops       uint64        `json:"early_rekey_drops"`
+	PacketDrops           uint64        `json:"packet_drops"`
+	InvalidPayloadDrops   uint64        `json:"invalid_payload_drops"`
+	OversizedPayloadDrops uint64        `json:"oversized_payload_drops"`
+	IPv6PolicyDrops       uint64        `json:"ipv6_policy_drops"`
+	FragmentRejectedDrops uint64        `json:"fragment_rejected_drops"`
+	FragmentExpiredDrops  uint64        `json:"fragment_expired_drops"`
+	FragmentOverflowDrops uint64        `json:"fragment_overflow_drops"`
+	ControlLaneOverflow   uint64        `json:"control_lane_overflow"`
+	TransportShortBuffer  uint64        `json:"transport_short_buffer"`
+	TransportOversize     uint64        `json:"transport_oversize"`
+	TransportEmpty        uint64        `json:"transport_empty"`
+	MalformedHeader       uint64        `json:"malformed_header"`
+	UnexpectedDataFormat  uint64        `json:"unexpected_data_format"`
+	DropResets            int           `json:"drop_resets"`
+	Connections           uint64        `json:"connections"`
+	Rekeys                uint64        `json:"recent_rekeys"`
+	SilentTunnels         int           `json:"silent_tunnels"`
+	FailedTunnels         int           `json:"failed_tunnels"`
+	MinTunnelEchoes       uint64        `json:"min_tunnel_echoes"`
+	MaxTunnelEchoes       uint64        `json:"max_tunnel_echoes"`
+	RecoveryP50           time.Duration `json:"recovery_p50_ns,omitempty"`
+	RecoveryP95           time.Duration `json:"recovery_p95_ns,omitempty"`
+	RecoveryP99           time.Duration `json:"recovery_p99_ns,omitempty"`
+	KernelUDPErrors       uint64        `json:"kernel_udp_input_errors"`
+	KernelUDPReadDrops    uint64        `json:"kernel_udp_receive_buffer_errors"`
+	KernelUDPWriteDrops   uint64        `json:"kernel_udp_send_buffer_errors"`
+}
+
+var loadDropJSONFields = []string{
+	"early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+	"ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+	"fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer",
+	"transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format",
+}
+
+// Legacy baseline checkouts do not have the new client.Stats fields. Keep
+// legacy rows free of new drop fields so the evidence validator can distinguish
+// unavailable counters from observed zeroes.
+func (s loadSample) MarshalJSON() ([]byte, error) {
+	type plain loadSample
+	raw, err := json.Marshal(plain(s))
+	if err != nil || s.DropSchema != 0 {
+		return raw, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	for _, key := range loadDropJSONFields {
+		delete(fields, key)
+	}
+	delete(fields, "drop_resets")
+	return json.Marshal(fields)
 }
 
 const loadLatencyBuckets = 384
@@ -134,6 +178,178 @@ func (t loadTunnel) address() netip.Addr {
 	}
 	info, _ := t.client.ControlInfo()
 	return info.TunnelIP
+}
+
+type loadDropCounters struct {
+	earlyRekey, packet, invalidPayload, oversizedPayload, ipv6Policy uint64
+	fragmentRejected, fragmentExpired, fragmentOverflow              uint64
+	controlOverflow, transportShort, transportOversize               uint64
+	transportEmpty, malformedHeader, unexpectedDataFormat            uint64
+}
+
+var loadDropStatsFields = []string{
+	"InvalidPayloadDrops", "OversizedPayloadDrops", "IPv6PolicyDrops", "FragmentRejectedDrops",
+	"FragmentExpiredDrops", "FragmentOverflowDrops", "ControlLaneOverflow", "TransportShortBuffer",
+	"TransportOversize", "TransportEmpty", "MalformedHeader", "UnexpectedDataFormat",
+}
+
+func loadDropSnapshot(stats client.Stats) (loadDropCounters, int, error) {
+	counters := loadDropCounters{earlyRekey: stats.EarlyRekeyDrops, packet: stats.PacketDrops}
+	targets := []*uint64{
+		&counters.invalidPayload, &counters.oversizedPayload, &counters.ipv6Policy,
+		&counters.fragmentRejected, &counters.fragmentExpired, &counters.fragmentOverflow,
+		&counters.controlOverflow, &counters.transportShort, &counters.transportOversize,
+		&counters.transportEmpty, &counters.malformedHeader, &counters.unexpectedDataFormat,
+	}
+	value := reflect.ValueOf(stats)
+	found := 0
+	for i, name := range loadDropStatsFields {
+		field := value.FieldByName(name)
+		if !field.IsValid() {
+			continue
+		}
+		found++
+		if field.Kind() != reflect.Uint64 {
+			return loadDropCounters{}, 0, fmt.Errorf("client.Stats.%s is not uint64", name)
+		}
+		*targets[i] = field.Uint()
+	}
+	switch found {
+	case 0:
+		return counters, 0, nil
+	case len(loadDropStatsFields):
+		return counters, 1, nil
+	default:
+		return loadDropCounters{}, 0, fmt.Errorf("client.Stats has partial drop fields (%d/%d)", found, len(loadDropStatsFields))
+	}
+}
+
+func loadDropCapability() (int, error) {
+	_, schema, err := loadDropSnapshot(client.Stats{})
+	return schema, err
+}
+
+func (d loadDropCounters) delta(before loadDropCounters) (loadDropCounters, bool) {
+	after := []uint64{d.earlyRekey, d.packet, d.invalidPayload, d.oversizedPayload, d.ipv6Policy,
+		d.fragmentRejected, d.fragmentExpired, d.fragmentOverflow, d.controlOverflow,
+		d.transportShort, d.transportOversize, d.transportEmpty, d.malformedHeader, d.unexpectedDataFormat}
+	prior := []uint64{before.earlyRekey, before.packet, before.invalidPayload, before.oversizedPayload,
+		before.ipv6Policy, before.fragmentRejected, before.fragmentExpired, before.fragmentOverflow,
+		before.controlOverflow, before.transportShort, before.transportOversize, before.transportEmpty,
+		before.malformedHeader, before.unexpectedDataFormat}
+	for i := range after {
+		if after[i] < prior[i] {
+			return loadDropCounters{}, false
+		}
+		after[i] -= prior[i]
+	}
+	return loadDropCounters{
+		earlyRekey: after[0], packet: after[1], invalidPayload: after[2], oversizedPayload: after[3],
+		ipv6Policy: after[4], fragmentRejected: after[5], fragmentExpired: after[6], fragmentOverflow: after[7],
+		controlOverflow: after[8], transportShort: after[9], transportOversize: after[10],
+		transportEmpty: after[11], malformedHeader: after[12], unexpectedDataFormat: after[13],
+	}, true
+}
+
+func (sample *loadSample) addDrops(drops loadDropCounters) {
+	sample.EarlyRekeyDrops += drops.earlyRekey
+	sample.PacketDrops += drops.packet
+	sample.InvalidPayloadDrops += drops.invalidPayload
+	sample.OversizedPayloadDrops += drops.oversizedPayload
+	sample.IPv6PolicyDrops += drops.ipv6Policy
+	sample.FragmentRejectedDrops += drops.fragmentRejected
+	sample.FragmentExpiredDrops += drops.fragmentExpired
+	sample.FragmentOverflowDrops += drops.fragmentOverflow
+	sample.ControlLaneOverflow += drops.controlOverflow
+	sample.TransportShortBuffer += drops.transportShort
+	sample.TransportOversize += drops.transportOversize
+	sample.TransportEmpty += drops.transportEmpty
+	sample.MalformedHeader += drops.malformedHeader
+	sample.UnexpectedDataFormat += drops.unexpectedDataFormat
+}
+
+func TestLoadSampleDropSchemaSerialization(t *testing.T) {
+	keys := func(sample loadSample) map[string]json.RawMessage {
+		t.Helper()
+		raw, err := json.Marshal(sample)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		return fields
+	}
+	legacy := keys(loadSample{Window: 1, DropSchema: 0})
+	if string(legacy["drop_schema"]) != "0" {
+		t.Fatalf("schema-0 row = %s", legacy["drop_schema"])
+	}
+	for _, key := range append(append([]string(nil), loadDropJSONFields...), "drop_resets") {
+		if _, exists := legacy[key]; exists {
+			t.Fatalf("schema-0 row fabricated %s", key)
+		}
+	}
+	full := keys(loadSample{Window: 1, DropSchema: 1})
+	if string(full["drop_schema"]) != "1" || string(full["drop_resets"]) != "0" {
+		t.Fatalf("schema-1 row schema/reset = %s/%s", full["drop_schema"], full["drop_resets"])
+	}
+	for _, key := range loadDropJSONFields {
+		if string(full[key]) != "0" {
+			t.Fatalf("schema-1 row %s = %s", key, full[key])
+		}
+	}
+}
+
+func TestLoadTunnelStatsManagedDoneSemantics(t *testing.T) {
+	stats := client.Stats{Connections: 1}
+	if got, ok := loadTunnelStats(loadTunnel{managedStatus: func() (client.Stats, bool) {
+		return stats, false
+	}}); !ok || got.Connections != 1 {
+		t.Fatalf("active managed tunnel = (%+v, %t)", got, ok)
+	}
+	if _, ok := loadTunnelStats(loadTunnel{managedStatus: func() (client.Stats, bool) {
+		return stats, true
+	}}); ok {
+		t.Fatal("finished managed tunnel passed the active snapshot check")
+	}
+	if _, ok := loadTunnelStats(loadTunnel{}); ok {
+		t.Fatal("nil direct client passed the snapshot check")
+	}
+	if _, ok := loadTunnelStats(loadTunnel{client: new(client.Client)}); !ok {
+		t.Fatal("direct client did not provide a snapshot")
+	}
+}
+
+func TestLoadDropCounterDeltasAndReset(t *testing.T) {
+	before := loadDropCounters{earlyRekey: 1, packet: 2, invalidPayload: 3, oversizedPayload: 4,
+		ipv6Policy: 5, fragmentRejected: 6, fragmentExpired: 7, fragmentOverflow: 8,
+		controlOverflow: 9, transportShort: 10, transportOversize: 11, transportEmpty: 12,
+		malformedHeader: 13, unexpectedDataFormat: 14}
+	after := loadDropCounters{earlyRekey: 2, packet: 4, invalidPayload: 6, oversizedPayload: 8,
+		ipv6Policy: 10, fragmentRejected: 12, fragmentExpired: 14, fragmentOverflow: 16,
+		controlOverflow: 18, transportShort: 20, transportOversize: 22, transportEmpty: 24,
+		malformedHeader: 26, unexpectedDataFormat: 28}
+	delta, ok := after.delta(before)
+	if !ok || delta.earlyRekey != 1 || delta.packet != 2 || delta.controlOverflow != 9 ||
+		delta.unexpectedDataFormat != 14 {
+		t.Fatalf("drop delta = (%+v, %t)", delta, ok)
+	}
+	after.fragmentExpired = before.fragmentExpired - 1
+	if _, ok := after.delta(before); ok {
+		t.Fatal("counter reset was accepted as a delta")
+	}
+}
+
+func loadTunnelStats(tunnel loadTunnel) (client.Stats, bool) {
+	if tunnel.managedStatus != nil {
+		stats, done := tunnel.managedStatus()
+		return stats, !done
+	}
+	if tunnel.client == nil {
+		return client.Stats{}, false
+	}
+	return tunnel.client.Stats(), true
 }
 
 func newRekeysSince(reports []client.RekeyReport, after time.Time) (int, time.Time) {
@@ -214,6 +430,17 @@ func TestNativeLoad(t *testing.T) {
 	}
 	defer output.Close()
 	encoder := json.NewEncoder(output)
+	dropSchema, err := loadDropCapability()
+	if err != nil {
+		t.Fatal(err)
+	}
+	schemaRecord, err := json.Marshal(map[string]int{"schema": dropSchema})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outputPath+".drop-schema.json", schemaRecord, 0600); err != nil {
+		t.Fatal("could not record native-load drop capability")
+	}
 	t.Cleanup(func() {
 		runtime.GC()
 		var final loadSample
@@ -413,12 +640,30 @@ func validateLoadWindows(settings loadSettings, external bool) error {
 
 func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, echo netip.AddrPort, duration time.Duration, window int, restarting time.Time) loadSample {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), duration)
-	defer cancel()
 	traffic := make([]loadTraffic, len(tunnels))
 	var workers sync.WaitGroup
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
+	dropBaselines := make([]loadDropCounters, len(tunnels))
+	dropSchema := -1
+	for i, tunnel := range tunnels {
+		stats, ok := loadTunnelStats(tunnel)
+		if !ok {
+			t.Fatalf("load tunnel %d has no statistics before the window", i)
+		}
+		counters, schema, err := loadDropSnapshot(stats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dropSchema == -1 {
+			dropSchema = schema
+		} else if dropSchema != schema {
+			t.Fatal("load tunnels expose inconsistent drop counter schemas")
+		}
+		dropBaselines[i] = counters
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), duration)
+	defer cancel()
 	cpu := processLoadCPU(t)
 	start := time.Now()
 	for i, tunnel := range tunnels {
@@ -433,7 +678,7 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 		WarmupSeconds: int(settings.warmup / time.Second), ExpectedWindows: settings.windows,
 		PauseUS:      int(settings.pause / time.Microsecond),
 		RekeySeconds: int(settings.rekey / time.Second), LateResponseGraceMS: int(loadLateResponseGrace / time.Millisecond),
-		RunID: settings.runID, StartedAt: start.UTC().Format(time.RFC3339Nano),
+		DropSchema: dropSchema, RunID: settings.runID, StartedAt: start.UTC().Format(time.RFC3339Nano),
 		FinishedAt: finished.UTC().Format(time.RFC3339Nano), Seconds: finished.Sub(start).Seconds(),
 		CPUSeconds: processLoadCPU(t) - cpu}
 	runtime.ReadMemStats(&after)
@@ -468,6 +713,21 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 			count, cursor := newRekeysSince(connection.client.RekeyReports(), connection.lastRekeyStarted)
 			sample.Rekeys += uint64(count)
 			tunnels[i].lastRekeyStarted = cursor
+		}
+		afterDrops, afterSchema, err := loadDropSnapshot(stats)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if afterSchema != dropSchema {
+			sample.DropResets++
+			result.failed = true
+		} else if dropSchema == 1 {
+			if delta, ok := afterDrops.delta(dropBaselines[i]); ok {
+				sample.addDrops(delta)
+			} else {
+				sample.DropResets++
+				result.failed = true
+			}
 		}
 		sample.QueueDrops += stats.CiphertextQueue.Dropped + stats.InboundQueue.Dropped
 		sample.QueueHighWater = max(sample.QueueHighWater, stats.CiphertextQueue.HighWater, stats.InboundQueue.HighWater)

@@ -560,6 +560,47 @@ class ExternalLoadGateTest(unittest.TestCase):
         ]
         self.assertIsNone(check_external_load.optional_cpu_steal_delta(cpus, 0, 2, []))
 
+    def test_new_drop_schema_and_historical_compatibility(self):
+        fields = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+                  "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+                  "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer", "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=1)
+        self.rewrite_rows(lambda row: row.update(drop_schema=1, drop_resets=0, **{field: 0 for field in fields}))
+        self.assertEqual(self.run_gate().returncode, 0)
+        self.rewrite_rows(lambda row: row.update(fragment_expired_drops=1))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("unexpected packet drops", result.stdout)
+        self.rewrite_rows(lambda row: row.update(fragment_expired_drops=0))
+        self.rewrite_rows(lambda row: row.pop("packet_drops"))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("packet_drops", result.stdout)
+
+        self.write_case()
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=0)
+        self.rewrite_rows(lambda row: row.update(drop_schema=0))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["drop_evidence"]["coverage"], "legacy-unavailable")
+
+        self.write_case()
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=None)
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("drop_schema", result.stdout)
+
+        self.write_case()
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=1)
+        self.rewrite_rows(lambda row: row.update(drop_schema=True, drop_resets=0,
+                                                 **{field: 0 for field in fields}))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("drop_schema", result.stdout)
+
+        self.write_case()
+        self.assertEqual(self.run_gate().returncode, 0)
+
     def test_source_mismatch_and_dirty_tree_are_invalid(self):
         self.rewrite_json("metrics.jsonl.environment.json", source=dict(SOURCE, dirty=True))
         self.rewrite_json("run.json", source=dict(SOURCE, dirty=True))
