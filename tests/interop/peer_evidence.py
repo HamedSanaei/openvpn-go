@@ -25,6 +25,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -59,23 +60,22 @@ def utc_now() -> str:
     return dt.datetime.now(dt.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def parse_utc(value: str) -> dt.datetime:
-    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        raise ValueError("timestamp is missing a timezone")
-    return parsed.astimezone(dt.timezone.utc)
-
-
 def write_json(path: Path | str, value: object) -> None:
     path = Path(path)
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, sort_keys=True, separators=(",", ":"))
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def errno_name(error: OSError) -> str:
@@ -92,25 +92,32 @@ def parse_skmem(value: str) -> dict[str, int]:
 
 
 def parse_ss(text: str) -> list[dict[str, object]]:
-    rows: list[dict[str, object]] = []
+    records: list[tuple[dict[str, object], list[str]]] = []
     for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("State "):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("State "):
             continue
-        parts = line.split()
-        if len(parts) < 5:
-            continue
-        try:
-            row: dict[str, object] = {
-                "state": parts[0],
-                "recv_q": int(parts[1]),
-                "send_q": int(parts[2]),
-                "local": parts[3],
-                "peer": parts[4],
-            }
-        except ValueError:
-            continue
-        rest = " ".join(parts[5:])
+        parts = stripped.split()
+        if len(parts) >= 5:
+            try:
+                row: dict[str, object] = {
+                    "state": parts[0],
+                    "recv_q": int(parts[1]),
+                    "send_q": int(parts[2]),
+                    "local": parts[3],
+                    "peer": parts[4],
+                }
+            except ValueError:
+                row = {}
+            if row:
+                records.append((row, parts[5:]))
+                continue
+        if records:
+            records[-1][1].extend(parts)
+
+    rows = []
+    for row, rest_parts in records:
+        rest = " ".join(rest_parts)
         users = USERS_RE.search(rest)
         if users:
             row["process"] = users.group(1)
@@ -135,15 +142,20 @@ def local_port(local: object) -> int | None:
         return None
 
 
-def select_socket(rows: list[dict[str, object]], port: int, pid: int | None = None) -> dict[str, object] | None:
+def socket_matches(rows: list[dict[str, object]], port: int, pid: int | None = None,
+                   local: str | None = None) -> list[dict[str, object]]:
     matches = [row for row in rows if local_port(row.get("local")) == port]
     if pid is not None:
         matches = [row for row in matches if row.get("pid") == pid]
-    if not matches:
-        return None
-    # Prefer an IPv4 wildcard/unicast socket when a dual-stack listener exists.
-    matches.sort(key=lambda row: str(row.get("local", "")).startswith("["))
-    return matches[0]
+    if local is not None:
+        matches = [row for row in matches if row.get("local") == local]
+    return matches
+
+
+def select_socket(rows: list[dict[str, object]], port: int, pid: int | None = None,
+                  local: str | None = None) -> dict[str, object] | None:
+    matches = socket_matches(rows, port, pid, local)
+    return matches[0] if len(matches) == 1 else None
 
 
 def parse_proc_stat(text: str) -> dict[str, int]:
@@ -289,12 +301,13 @@ def read_default_interface() -> str | None:
     return None
 
 
-def read_interfaces() -> dict[str, dict[str, int | None]] | None:
+def read_interfaces(names: set[str] | None = None) -> dict[str, dict[str, int | None]] | None:
     root = Path("/sys/class/net")
     try:
-        names = sorted(path.name for path in root.iterdir())
+        available = {path.name for path in root.iterdir()}
     except OSError:
         return None
+    selected = sorted(available if names is None else available & names)
     interfaces: dict[str, dict[str, int | None]] = {}
     counters = (
         "rx_packets",
@@ -306,7 +319,7 @@ def read_interfaces() -> dict[str, dict[str, int | None]] | None:
         "rx_dropped",
         "tx_dropped",
     )
-    for name in names:
+    for name in selected:
         directory = root / name
         try:
             ifindex = int((directory / "ifindex").read_text(encoding="ascii").strip())
@@ -325,20 +338,20 @@ def read_interfaces() -> dict[str, dict[str, int | None]] | None:
 def socket_identity(snapshot: dict[str, object] | None) -> tuple[object, ...] | None:
     if snapshot is None:
         return None
-    return (snapshot.get("pid"), snapshot.get("pid_start_ticks"), snapshot.get("inode"), snapshot.get("local"))
+    return (snapshot.get("pid"), snapshot.get("pid_start_ticks"), snapshot.get("inode"),
+            snapshot.get("local"), snapshot.get("namespace"))
 
 
-def socket_snapshot(row: dict[str, object] | None, pid: int | None, epoch: int) -> dict[str, object] | None:
+def socket_snapshot(row: dict[str, object] | None, process: dict[str, object] | None,
+                    epoch: int) -> dict[str, object] | None:
     if row is None:
         return None
     skmem = row.get("skmem")
     if not isinstance(skmem, dict):
         skmem = {}
-    row_pid = row.get("pid") if pid is None else pid
-    process = read_socket_process(row_pid) if isinstance(row_pid, int) else None
     return {
         "local": row.get("local"),
-        "pid": row_pid,
+        "pid": process.get("pid") if process else row.get("pid"),
         "pid_start_ticks": process.get("start_ticks") if process else None,
         "inode": row.get("inode"),
         "namespace": process.get("namespace") if process else None,
@@ -365,6 +378,7 @@ class EchoState:
         self.last_error = None
         self.last_error_at = None
         self.fatal = None
+        self.exited = False
         self.rcvbuf = 0
         self.sndbuf = 0
 
@@ -383,13 +397,13 @@ class EchoState:
         try:
             sock.sendto(payload, source)
         except OSError as error:
-            if error.errno not in TRANSIENT_SEND_ERRNOS:
-                raise
             name = errno_name(error)
             self.send_errors_total += 1
             self.send_errors[name] = self.send_errors.get(name, 0) + 1
             self.last_error = f"sendto {name}"
             self.last_error_at = utc_now()
+            if error.errno not in TRANSIENT_SEND_ERRNOS:
+                raise
             return
         self.sent += 1
 
@@ -420,7 +434,7 @@ class EchoState:
             "last_error": self.last_error,
             "last_error_at": self.last_error_at,
             "fatal": self.fatal,
-            "exited": self.fatal is not None,
+            "exited": self.exited or self.fatal is not None,
         }
 
 
@@ -430,6 +444,8 @@ def echo_networks(values: list[str]) -> list[ipaddress.IPv4Network]:
         network = ipaddress.ip_network(value, strict=False)
         if network.version != 4:
             raise ValueError("echo source allowlist must be IPv4")
+        if network.prefixlen < 8 or network.is_global:
+            raise ValueError("echo source allowlist must be a restricted, non-public IPv4 range")
         networks.append(network)
     if not networks:
         raise ValueError("an echo source allowlist is required")
@@ -438,8 +454,9 @@ def echo_networks(values: list[str]) -> list[ipaddress.IPv4Network]:
 
 def validate_echo_bind(value: str) -> ipaddress.IPv4Address:
     address = ipaddress.ip_address(value)
-    if address.version != 4 or address.is_unspecified or address.is_multicast or address.is_reserved:
-        raise ValueError("echo bind address must be a usable IPv4 tunnel address")
+    if address.version != 4 or address.is_unspecified or address.is_multicast or \
+            address.is_reserved or address.is_global:
+        raise ValueError("echo bind address must be a private or loopback IPv4 tunnel address")
     return address
 
 
@@ -466,8 +483,9 @@ def run_echo(args: argparse.Namespace) -> int:
         print(f"peer echo unavailable: {state.fatal}", file=sys.stderr)
         return 1
 
+    write_json(status_path, state.status())
     stop = False
-    last_status = 0.0
+    last_status = time.monotonic()
 
     def request_stop(_signum: int, _frame: object) -> None:
         nonlocal stop
@@ -487,9 +505,9 @@ def run_echo(args: argparse.Namespace) -> int:
                     last_status = time.monotonic()
                 continue
             except OSError as error:
+                state.note_receive_error(error)
                 if error.errno in TRANSIENT_RECV_ERRNOS:
                     continue
-                state.note_receive_error(error)
                 state.fatal = f"recvfrom {errno_name(error)}"
                 write_json(status_path, state.status())
                 print(f"peer echo failed: {state.fatal}", file=sys.stderr)
@@ -505,20 +523,23 @@ def run_echo(args: argparse.Namespace) -> int:
                 write_json(status_path, state.status())
                 last_status = time.monotonic()
     finally:
-        if state.fatal is None:
-            write_json(status_path, state.status())
+        state.exited = True
+        write_json(status_path, state.status())
         sock.close()
     return 0
 
 
-def sample_monitor(args: argparse.Namespace, index: int, started: float, sockets: dict[str, dict[str, int | object]]) -> dict[str, object]:
+def sample_monitor(args: argparse.Namespace, index: int, started: float,
+                   sockets: dict[str, dict[str, int | object]]) -> dict[str, object]:
     sampled_at = utc_now()
+    elapsed_ns = time.monotonic_ns() - int(started * 1_000_000_000)
     errors: list[str] = []
+    optional_missing: list[str] = []
     discontinuities: list[str] = []
     ss_rows: list[dict[str, object]] = []
     try:
         result = subprocess.run(
-            ["ss", "-ulnpme"],
+            ["ss", "-O", "-uanpme"],
             check=True,
             capture_output=True,
             text=True,
@@ -528,25 +549,47 @@ def sample_monitor(args: argparse.Namespace, index: int, started: float, sockets
     except (OSError, subprocess.SubprocessError) as error:
         errors.append(f"ss: {type(error).__name__}")
 
+    nic = args.interface or read_default_interface()
+    interface_names = {args.tun}
+    if nic:
+        interface_names.add(nic)
+    interfaces = read_interfaces(interface_names)
+    if interfaces is None or args.tun not in interfaces:
+        errors.append("tun_interface_missing")
+    if nic and (interfaces is None or nic not in interfaces):
+        optional_missing.append("nic_interface_missing")
+
     snapshots: dict[str, dict[str, object] | None] = {}
-    for name, port, pid in (
-        ("openvpn", args.openvpn_port, args.openvpn_pid),
-        ("echo", args.echo_port, args.echo_pid),
+    processes: dict[str, dict[str, object] | None] = {}
+    for name, port, pid, local in (
+        ("openvpn", args.openvpn_port, args.openvpn_pid, args.openvpn_local),
+        ("echo", args.echo_port, args.echo_pid, args.echo_local),
     ):
+        matches = socket_matches(ss_rows, port, pid, local)
+        if len(matches) != 1:
+            errors.append(f"{name}_socket_ambiguous" if len(matches) > 1 else f"{name}_socket_missing")
+            snapshots[name] = None
+            processes[name] = None
+            continue
+        row = matches[0]
+        selected_pid = pid if pid is not None else row.get("pid")
+        process = read_socket_process(selected_pid) if isinstance(selected_pid, int) else None
         previous = sockets.get(name)
-        row = select_socket(ss_rows, port, pid)
         epoch = previous.get("epoch", 0) if previous else 0
-        snapshot = socket_snapshot(row, pid, epoch)
+        snapshot = socket_snapshot(row, process, epoch)
         identity = socket_identity(snapshot)
         if snapshot is not None and previous is not None and identity != socket_identity(previous):
             epoch = int(previous.get("epoch", 0)) + 1
             snapshot["epoch"] = epoch
             discontinuities.append(f"{name}_socket_changed")
-        if snapshot is None:
-            errors.append(f"{name}_socket_missing")
-        if snapshot is not None:
+        if snapshot is None or process is None:
+            errors.append(f"{name}_socket_identity_missing")
+        elif args.namespace and process.get("namespace") != args.namespace:
+            errors.append(f"{name}_namespace_mismatch")
+        else:
             sockets[name] = snapshot
         snapshots[name] = snapshot
+        processes[name] = process
 
     echo_stats = None
     if args.echo_stats:
@@ -554,22 +597,20 @@ def sample_monitor(args: argparse.Namespace, index: int, started: float, sockets
             echo_stats = json.loads(Path(args.echo_stats).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             errors.append("echo_stats_unreadable")
-
-    interfaces = read_interfaces()
-    nic = args.interface or read_default_interface()
-    if interfaces is None:
-        errors.append("interfaces_unreadable")
-    elif nic not in interfaces:
-        errors.append("nic_missing")
-    openvpn_pid = snapshots["openvpn"].get("pid") if snapshots["openvpn"] else args.openvpn_pid
-    echo_pid = snapshots["echo"].get("pid") if snapshots["echo"] else args.echo_pid
+    if isinstance(echo_stats, dict) and snapshots.get("echo") is not None:
+        echo_socket = snapshots["echo"]
+        if (echo_stats.get("bind") != echo_socket.get("local") or
+                echo_stats.get("pid") != echo_socket.get("pid") or
+                echo_stats.get("rcvbuf") != echo_socket.get("rb")):
+            errors.append("echo_status_socket_mismatch")
 
     sample = {
         "schema": SCHEMA,
         "run_id": args.run_id,
         "sample": index,
         "utc": sampled_at,
-        "elapsed_ns": time.monotonic_ns() - int(started * 1_000_000_000),
+        "finished_at": utc_now(),
+        "elapsed_ns": elapsed_ns,
         "interval_seconds": args.interval,
         "sockets": snapshots,
         "udp": read_udp(),
@@ -579,27 +620,26 @@ def sample_monitor(args: argparse.Namespace, index: int, started: float, sockets
         "interfaces": interfaces,
         "tun": args.tun,
         "tun_ifindex": interfaces.get(args.tun, {}).get("ifindex") if interfaces else None,
-        "nic": nic or None,
-        "process": {
-            "openvpn": read_socket_process(openvpn_pid),
-            "echo": read_socket_process(echo_pid),
-        },
+        "nic": nic if nic and interfaces and nic in interfaces else None,
+        "process": processes,
         "echo_stats": echo_stats,
         "discontinuities": discontinuities,
+        "optional_missing": optional_missing,
         "errors": errors,
     }
     for name, value in (("udp", sample["udp"]), ("cpu", sample["cpu"]), ("pressure_cpu", sample["pressure_cpu"]),
-                        ("softnet", sample["softnet"]), ("interfaces", sample["interfaces"]), ("echo_stats", echo_stats)):
+                        ("softnet", sample["softnet"]), ("echo_stats", echo_stats)):
         if value is None:
-            errors.append(f"{name}_unavailable")
+            optional_missing.append(f"{name}_unavailable")
+    sample["finished_at"] = utc_now()
     return sample
 
 
 def run_monitor(args: argparse.Namespace) -> int:
     output = Path(args.output)
     try:
-        stream = output.open("x", encoding="utf-8")
-        os.chmod(output, 0o600)
+        descriptor = os.open(output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        stream = os.fdopen(descriptor, "w", encoding="utf-8")
     except OSError as error:
         print(f"monitor output unavailable: {error}", file=sys.stderr)
         return 1
@@ -620,7 +660,6 @@ def run_monitor(args: argparse.Namespace) -> int:
             sample = sample_monitor(args, index, started, sockets)
             stream.write(json.dumps(sample, sort_keys=True, separators=(",", ":")) + "\n")
             stream.flush()
-            os.fsync(stream.fileno())
             index += 1
             if args.samples > 0 and index > args.samples:
                 break
@@ -654,8 +693,11 @@ def build_parser() -> argparse.ArgumentParser:
     monitor.add_argument("--samples", type=int, default=0, help="zero runs until SIGINT/SIGTERM")
     monitor.add_argument("--openvpn-port", type=int, default=1194)
     monitor.add_argument("--openvpn-pid", type=int)
+    monitor.add_argument("--openvpn-local", help="exact local address:port for the OpenVPN socket")
     monitor.add_argument("--echo-port", type=int, default=26619)
     monitor.add_argument("--echo-pid", type=int)
+    monitor.add_argument("--echo-local", help="exact local address:port for the echo socket")
+    monitor.add_argument("--namespace", help="required network namespace inode string, for example net:[402653...]")
     monitor.add_argument("--tun", default="tun0")
     monitor.add_argument("--interface", help="default-route NIC; detected from /proc/net/route when omitted")
     monitor.add_argument("--echo-stats", help="echo status JSON produced by this helper")

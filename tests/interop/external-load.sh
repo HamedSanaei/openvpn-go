@@ -23,34 +23,41 @@ if [ -z "${OPENVPN_LOAD_ECHO_ADDR:-}" ]; then
 fi
 
 read_int() {
-    local name=$1 default=$2 value
+    local name=$1 default=$2 minimum=$3 maximum=$4 value
     value=${!name:-$default}
     case "$value" in
         ''|*[!0-9]*) echo "Invalid $name" >&2; exit 2 ;;
     esac
+    if (( value < minimum || value > maximum )); then
+        echo "$name must be between $minimum and $maximum" >&2
+        exit 2
+    fi
     printf '%s\n' "$value"
 }
 
-sessions=$(read_int OPENVPN_LOAD_SESSIONS 1)
-windows=$(read_int OPENVPN_LOAD_WINDOWS 3)
-seconds=$(read_int OPENVPN_LOAD_SECONDS 3)
-warmup=$(read_int OPENVPN_LOAD_WARMUP 1)
-default_startup=$((sessions * 2))
-if (( default_startup > 900 )); then default_startup=900; fi
-startup=$(read_int OPENVPN_LOAD_STARTUP_SECONDS "$default_startup")
-cleanup=$(read_int OPENVPN_LOAD_CLEANUP_SECONDS 60)
-if (( startup < 60 )); then startup=60; fi
-if (( startup > 900 )); then
-    echo 'OPENVPN_LOAD_STARTUP_SECONDS must not exceed 900' >&2
+network=${OPENVPN_LOAD_NETWORK:-udp}
+if [ "$network" != udp ]; then
+    echo 'This evidence gate currently qualifies UDP only' >&2
     exit 2
 fi
-if (( windows < 1 || seconds < 1 || warmup > 600 || cleanup > 600 )); then
-    echo 'Invalid external load time budget' >&2
+sessions=$(read_int OPENVPN_LOAD_SESSIONS 1 1 1000)
+windows=$(read_int OPENVPN_LOAD_WINDOWS 3 1 2000)
+seconds=$(read_int OPENVPN_LOAD_SECONDS 3 1 3600)
+warmup=$(read_int OPENVPN_LOAD_WARMUP 1 0 600)
+rekey=$(read_int OPENVPN_LOAD_REKEY 0 0 3600)
+batch=$(read_int OPENVPN_LOAD_BATCH 4 1 8)
+pause=$(read_int OPENVPN_LOAD_PAUSE_US 0 0 1000000)
+measurement=$((windows * seconds))
+if (( measurement > 3600 )) && [ "${OPENVPN_LOAD_ALLOW_LONG:-0}" != 1 ]; then
+    echo 'Measurement exceeds one hour; set OPENVPN_LOAD_ALLOW_LONG=1 only for an authorized run' >&2
     exit 2
 fi
-timeout=$((startup + warmup + windows * seconds + cleanup))
+default_wall=$((measurement + warmup + 120))
+if (( default_wall < 180 )); then default_wall=180; fi
+if (( default_wall > 270000 )); then default_wall=270000; fi
+wall=$(read_int OPENVPN_LOAD_WALL_SECONDS "$default_wall" 60 270000)
 
-mkdir -- "$out"
+mkdir -m 700 -- "$out"
 export CGO_ENABLED=0 GOTOOLCHAIN=local LC_ALL=C
 export OPENVPN_EXTERNAL_LOAD=1
 export OPENVPN_LOAD_JSON=$out/metrics.jsonl
@@ -68,24 +75,21 @@ OPENVPN_LOAD_EXTERNAL_HASH=$(sha256sum -- tests/interop/external_load_test.go | 
 export OPENVPN_LOAD_PROFILE_HASH
 OPENVPN_LOAD_PROFILE_HASH=$(sha256sum -- "$OVPN_EXTERNAL_PROFILE" | cut -d' ' -f1)
 
-started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-set +e
-go test -timeout="${timeout}s" -run '^TestExternalNativeLoad$' -v ./tests/interop > "$out/test.log" 2>&1
-test_status=$?
-set -e
-finished=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-python3 - "$out/run.json" "$OPENVPN_LOAD_RUN_ID" "$test_status" "$started" "$finished" \
-    "$OPENVPN_LOAD_SOURCE_COMMIT" "$OPENVPN_LOAD_SOURCE_DIRTY" "$OPENVPN_LOAD_NATIVE_HASH" \
-    "$OPENVPN_LOAD_EXTERNAL_HASH" "$OPENVPN_LOAD_PROFILE_HASH" <<'PY'
+write_manifest() {
+    python3 - "$out/run.json" "$OPENVPN_LOAD_RUN_ID" "$1" "$started" "$finished" \
+        "$OPENVPN_LOAD_SOURCE_COMMIT" "$OPENVPN_LOAD_SOURCE_DIRTY" "$OPENVPN_LOAD_NATIVE_HASH" \
+        "$OPENVPN_LOAD_EXTERNAL_HASH" "$OPENVPN_LOAD_PROFILE_HASH" <<'PY'
+import datetime as dt
 import json
+import os
 import sys
+import tempfile
 
-path, run_id, status, started, finished, commit, dirty, native, external, profile = sys.argv[1:]
+path, run_id, state, started, finished, commit, dirty, native, external, profile = sys.argv[1:]
 manifest = {
     "schema": 1,
     "run_id": run_id,
-    "test_exit": int(status),
+    "state": state,
     "started_at": started,
     "finished_at": finished,
     "source": {
@@ -96,14 +100,41 @@ manifest = {
         "profile_sha256": profile,
     },
 }
-with open(path, "x", encoding="utf-8") as stream:
-    json.dump(manifest, stream, indent=2, sort_keys=True)
-    stream.write("\n")
+if state != "running":
+    manifest["test_exit"] = int(state)
+    start = dt.datetime.fromisoformat(started.replace("Z", "+00:00"))
+    end = dt.datetime.fromisoformat(finished.replace("Z", "+00:00"))
+    manifest["wall_seconds"] = (end - start).total_seconds()
+descriptor, temporary = tempfile.mkstemp(prefix="run.json.", dir=os.path.dirname(path))
+try:
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        json.dump(manifest, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+except BaseException:
+    try:
+        os.unlink(temporary)
+    except OSError:
+        pass
+    raise
 PY
-chmod -- 600 "$out/run.json"
+}
+
+started=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+finished=$started
+write_manifest running
+set +e
+timeout --signal=TERM --kill-after=10 "${wall}s" \
+    go test -timeout="${wall}s" -run '^TestExternalNativeLoad$' -v ./tests/interop > "$out/test.log" 2>&1
+test_status=$?
+set -e
+finished=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+write_manifest "$test_status"
 
 cat >&2 <<EOF
-External load test exit status: $test_status
+External load test exit status: $test_status (outer wall limit ${wall}s)
 Evidence directory: $out
 Copy the peer monitor JSONL to $out/peer-monitor.jsonl, then run:
   python3 tools/check_external_load.py "$out" --max-loss-ppm ${OPENVPN_LOAD_MAX_LOSS_PPM:-10000}

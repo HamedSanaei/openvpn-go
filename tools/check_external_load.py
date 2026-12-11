@@ -15,23 +15,22 @@ import json
 import math
 import os
 import re
+import tempfile
 from pathlib import Path
 import sys
 
-try:
-    from check_native_load import check_payload
-except ImportError:  # pragma: no cover - direct script execution adds tools/ to sys.path
-    def check_payload(_row, _received, _octets):
-        raise ValueError("native payload validator is unavailable")
+from check_native_load import check_payload
 
 
 SCHEMA = 1
 DEFAULT_MAX_LOSS_PPM = 10_000
+MAX_LOSS_PPM = 10_000
 HASH_KEYS = ("native_load_test_sha256", "external_load_test_sha256", "profile_sha256")
 UDP_KEYS = ("InDatagrams", "InErrors", "RcvbufErrors", "SndbufErrors", "NoPorts")
 INTERFACE_KEYS = ("rx_packets", "tx_packets", "rx_bytes", "tx_bytes", "rx_errors", "tx_errors",
                   "rx_dropped", "tx_dropped")
 SOCKET_KEYS = ("pid", "pid_start_ticks", "inode", "rb", "r", "d", "epoch")
+CPU_MONOTONIC_KEYS = ("user", "nice", "system", "irq", "softirq", "steal")
 ECHO_COUNTERS = ("received", "rejected", "sent", "send_errors_total", "recv_errors_total")
 PROCESS_KEYS = ("pid", "start_ticks", "cpu_ticks", "rss_bytes")
 COMMIT_RE = re.compile(r"[0-9a-f]{40}")
@@ -43,14 +42,20 @@ class InvalidEvidence(Exception):
 
 
 def write_json(path: Path, value: object) -> None:
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.chmod(temporary, 0o600)
-    os.replace(temporary, path)
+    descriptor, temporary = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(value, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def read_object(path: Path, label: str) -> dict:
@@ -140,8 +145,8 @@ def validate_environment(environment: dict) -> dict:
     timestamp(environment, "started_at")
     network = environment.get("network")
     workload = environment.get("workload")
-    if network not in ("udp", "tcp"):
-        raise InvalidEvidence("invalid network")
+    if network != "udp":
+        raise InvalidEvidence("external peer evidence currently qualifies UDP only")
     if workload not in ("64", "256", "1400", "mixed"):
         raise InvalidEvidence("invalid workload")
     sessions = count(environment, "sessions", 1000)
@@ -178,8 +183,12 @@ def validate_manifest(path: Path, environment: dict, first_start: dt.datetime, l
     exit_status = manifest.get("test_exit")
     if type(exit_status) is not int or exit_status < 0:
         raise InvalidEvidence("invalid test exit status")
+    if exit_status == 124:
+        raise InvalidEvidence("test exceeded the finite outer wall-clock limit")
     if exit_status != 0:
         raise InvalidEvidence(f"test exited with status {exit_status}")
+    if manifest.get("wall_seconds") is not None:
+        number(manifest, "wall_seconds")
     started = timestamp(manifest, "started_at")
     finished = timestamp(manifest, "finished_at")
     if finished < started or started > first_start or finished < last_finish:
@@ -210,7 +219,11 @@ def validate_cleanup(path: Path) -> dict:
 def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
     if len(rows) != settings["windows"]:
         raise InvalidEvidence("complete ordered window set is required")
-    aggregate = {"sent": 0, "received": 0, "payload_bytes": 0}
+    aggregate = {
+        "sent": 0, "received": 0, "payload_bytes": 0, "queue_drops": 0,
+        "queue_high_water": 0, "kernel_udp_input_errors": 0,
+        "kernel_udp_receive_buffer_errors": 0, "kernel_udp_send_buffer_errors": 0,
+    }
     previous_finish = None
     for index, row in enumerate(rows, 1):
         if count(row, "window", 2000) != index:
@@ -258,8 +271,12 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         maximum = count(row, "max_tunnel_echoes")
         if minimum < 1 or maximum < minimum:
             raise InvalidEvidence("invalid per-tunnel echo accounting")
+        if not minimum * settings["sessions"] <= received <= maximum * settings["sessions"]:
+            raise InvalidEvidence("per-tunnel echo bounds do not contain received replies")
+        if minimum > received or maximum > received:
+            raise InvalidEvidence("per-tunnel echo bound exceeds received replies")
         for key in ("heap_bytes", "stack_bytes", "rss_bytes", "driver_allocations", "driver_allocated_bytes",
-                    "gc_cycles", "gc_pause_ns", "kernel_udp_input_errors",
+                    "gc_cycles", "gc_pause_ns", "queue_drops", "queue_high_water", "kernel_udp_input_errors",
                     "kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors"):
             count(row, key)
         if count(row, "rss_bytes") < 1 or count(row, "fds") < 1 or count(row, "goroutines") < 1:
@@ -267,9 +284,13 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         number(row, "driver_cpu_seconds")
         if number(row, "driver_cpu_seconds") <= 0:
             raise InvalidEvidence("missing driver CPU measurement")
-        if "late_responses" in row and count(row, "late_responses") > received:
+        late = count(row, "late_responses")
+        drained = count(row, "unmatched_after_drain")
+        if late > received:
             raise InvalidEvidence("late response count exceeds received replies")
-        if "unmatched_after_drain" in row and count(row, "unmatched_after_drain") > sent:
+        if sent != received + drained:
+            raise InvalidEvidence("sent does not equal received plus unmatched-after-drain")
+        if drained > sent:
             raise InvalidEvidence("drain loss count exceeds sent packets")
         sizes = row.get("received_by_size")
         if not isinstance(sizes, list) or len(sizes) != 3 or any(type(value) is not int or value < 0 for value in sizes):
@@ -284,6 +305,10 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         aggregate["sent"] += sent
         aggregate["received"] += received
         aggregate["payload_bytes"] += payload
+        aggregate["queue_drops"] = max(aggregate["queue_drops"], count(row, "queue_drops"))
+        aggregate["queue_high_water"] = max(aggregate["queue_high_water"], count(row, "queue_high_water"))
+    for key in ("kernel_udp_input_errors", "kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors"):
+        aggregate[key] = max(0, count(rows[-1], key) - count(rows[0], key))
     return rows, aggregate
 
 
@@ -335,6 +360,8 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
     samples = read_jsonl(path, "peer monitor evidence")
     run_id = environment["run_id"]
     times: list[dt.datetime] = []
+    finishes: list[dt.datetime] = []
+    optional_notes: list[str] = []
     previous = None
     interval = None
     for index, sample in enumerate(samples, 1):
@@ -343,8 +370,13 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
         if count(sample, "sample") != index:
             raise InvalidEvidence("peer monitor samples are not consecutive")
         sampled_at = timestamp(sample, "utc")
+        sampled_finished = timestamp(sample, "finished_at")
+        if sampled_finished < sampled_at:
+            raise InvalidEvidence("peer monitor collection boundaries are reversed")
         if times and sampled_at <= times[-1]:
             raise InvalidEvidence("peer monitor timestamps are not strictly increasing")
+        if finishes and sampled_finished <= finishes[-1]:
+            raise InvalidEvidence("peer monitor collection finish times are not increasing")
         if previous is not None and count(sample, "elapsed_ns") < count(previous, "elapsed_ns"):
             raise InvalidEvidence("peer monitor elapsed time decreased")
         current_interval = number(sample, "interval_seconds")
@@ -369,6 +401,8 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
                 raise InvalidEvidence(f"peer monitor is missing the {name} socket")
             if not isinstance(socket.get("local"), str) or not socket["local"]:
                 raise InvalidEvidence(f"peer monitor {name} socket has no local address")
+            if not isinstance(socket.get("namespace"), str) or not socket["namespace"].startswith("net:["):
+                raise InvalidEvidence(f"peer monitor {name} socket has no network namespace")
             for key in SOCKET_KEYS:
                 count(socket, key)
             if count(socket, "pid") < 1 or count(socket, "pid_start_ticks") < 1 or count(socket, "inode") < 1:
@@ -381,42 +415,47 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
         for key in UDP_KEYS:
             count(udp, key)
         cpus = sample.get("cpu")
-        if not isinstance(cpus, dict) or not cpus:
-            raise InvalidEvidence("peer monitor is missing per-core CPU counters")
-        for values in cpus.values():
-            if not isinstance(values, dict):
+        if cpus is not None:
+            if not isinstance(cpus, dict) or not cpus:
                 raise InvalidEvidence("peer monitor CPU counters are malformed")
-            for key in ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"):
-                count(values, key)
+            for values in cpus.values():
+                if not isinstance(values, dict):
+                    raise InvalidEvidence("peer monitor CPU counters are malformed")
+                for key in ("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"):
+                    count(values, key)
         pressure = sample.get("pressure_cpu")
-        if not isinstance(pressure, dict):
-            raise InvalidEvidence("peer monitor is missing CPU pressure evidence")
-        for name in ("some", "full"):
-            values = pressure.get(name)
-            if not isinstance(values, dict):
+        if pressure is not None:
+            if not isinstance(pressure, dict):
                 raise InvalidEvidence("peer monitor CPU pressure is malformed")
-            for key in ("avg10", "avg60", "avg300", "total"):
-                if key not in values:
-                    raise InvalidEvidence("peer monitor CPU pressure is incomplete")
+            for name in ("some", "full"):
+                values = pressure.get(name)
+                if not isinstance(values, dict):
+                    raise InvalidEvidence("peer monitor CPU pressure is malformed")
+                for key in ("avg10", "avg60", "avg300"):
+                    number(values, key)
+                count(values, "total")
         softnet = sample.get("softnet")
-        if not isinstance(softnet, list) or not softnet:
-            raise InvalidEvidence("peer monitor is missing softnet counters")
-        for values in softnet:
-            if not isinstance(values, dict):
+        if softnet is not None:
+            if not isinstance(softnet, list) or not softnet:
                 raise InvalidEvidence("peer monitor softnet counters are malformed")
-            for key in ("processed", "dropped", "time_squeeze"):
-                count(values, key)
+            for values in softnet:
+                if not isinstance(values, dict):
+                    raise InvalidEvidence("peer monitor softnet counters are malformed")
+                for key in ("processed", "dropped", "time_squeeze"):
+                    count(values, key)
         interfaces = sample.get("interfaces")
         if not isinstance(interfaces, dict):
             raise InvalidEvidence("peer monitor is missing interface counters")
         tun = sample.get("tun")
         nic = sample.get("nic")
-        if not isinstance(tun, str) or not isinstance(nic, str) or tun not in interfaces or nic not in interfaces:
-            raise InvalidEvidence("peer monitor is missing the TUN or NIC interface")
+        if not isinstance(tun, str) or tun not in interfaces:
+            raise InvalidEvidence("peer monitor is missing the TUN interface")
+        if nic is not None and (not isinstance(nic, str) or nic not in interfaces):
+            raise InvalidEvidence("peer monitor NIC evidence is malformed")
         tun_ifindex = count(sample, "tun_ifindex")
         if tun_ifindex < 1 or count(interfaces[tun], "ifindex") != tun_ifindex:
             raise InvalidEvidence("peer monitor TUN identity is invalid")
-        for name in (tun, nic):
+        for name in (tun, *( (nic,) if nic is not None else () )):
             if count(interfaces[name], "ifindex") < 1:
                 raise InvalidEvidence("peer monitor interface identity is invalid")
             for key in INTERFACE_KEYS:
@@ -438,23 +477,22 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
         echo = validate_echo(sample.get("echo_stats"), run_id)
         if echo["pid"] != processes["echo"]["pid"]:
             raise InvalidEvidence("echo status and process identity differ")
+        echo_socket = sockets["echo"]
+        if echo["bind"] != echo_socket["local"]:
+            raise InvalidEvidence("echo status bind does not match the selected socket")
+        if echo["pid"] != echo_socket["pid"] or echo["rcvbuf"] != echo_socket["rb"]:
+            raise InvalidEvidence("echo status and selected socket identity or buffer differ")
         updated = timestamp(echo, "updated_at")
-        if sampled_at - updated > dt.timedelta(seconds=max(5.0, interval * 3)):
+        tolerance = max(5.0, interval * 3)
+        if updated > sampled_finished + dt.timedelta(seconds=1):
+            raise InvalidEvidence("echo status timestamp is in the future")
+        if sampled_finished - updated > dt.timedelta(seconds=tolerance):
             raise InvalidEvidence("echo status is stale")
+        last_finish = timestamp(rows[-1], "finished_at")
+        if echo.get("exited") is True and sampled_finished <= last_finish:
+            raise InvalidEvidence("echo exited during the measurement")
         if previous is not None:
             monotonic(previous["udp"], udp, UDP_KEYS, "UDP")
-            if set(cpus) != set(previous["cpu"]):
-                raise InvalidEvidence("peer monitor CPU set changed")
-            for cpu_name, values in cpus.items():
-                monotonic(previous["cpu"][cpu_name], values, tuple(values), f"{cpu_name}")
-            for before, after in zip(previous["softnet"], softnet, strict=False):
-                monotonic(before, after, ("processed", "dropped", "time_squeeze"), "softnet")
-            if len(previous["softnet"]) != len(softnet):
-                raise InvalidEvidence("peer monitor softnet CPU set changed")
-            for name in (tun, nic):
-                if name not in previous["interfaces"]:
-                    raise InvalidEvidence("peer monitor interface set changed")
-                monotonic(previous["interfaces"][name], interfaces[name], INTERFACE_KEYS, name)
             for name in ("openvpn", "echo"):
                 before = previous["process"][name]
                 after = processes[name]
@@ -463,7 +501,7 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
                 monotonic(before, after, ("cpu_ticks",), f"{name} process")
                 previous_socket = previous["sockets"][name]
                 current_socket = sockets[name]
-                identity = ("pid", "pid_start_ticks", "inode", "local")
+                identity = ("pid", "pid_start_ticks", "inode", "local", "namespace")
                 if tuple(previous_socket.get(key) for key in identity) != tuple(current_socket.get(key) for key in identity):
                     raise InvalidEvidence(f"{name} socket identity changed within the run")
                 monotonic(previous_socket, current_socket, ("d",), f"{name} socket")
@@ -471,13 +509,41 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
                     raise InvalidEvidence(f"{name} socket buffer changed within the run")
             if previous.get("tun_ifindex") != sample.get("tun_ifindex") or previous.get("tun") != tun:
                 raise InvalidEvidence("peer TUN identity changed within the run")
+            previous_interfaces = previous["interfaces"]
+            if tun not in previous_interfaces or count(previous_interfaces[tun], "ifindex") != tun_ifindex:
+                raise InvalidEvidence("peer TUN identity changed within the run")
+            if not all(count(interfaces[tun], key) >= count(previous_interfaces[tun], key) for key in INTERFACE_KEYS):
+                optional_notes.append("TUN interface counters reset; TUN deltas are approximate")
+            previous_cpu = previous.get("cpu")
+            if cpus is not None and previous_cpu is not None:
+                if set(cpus) != set(previous_cpu):
+                    optional_notes.append("CPU set changed; CPU/steal deltas are incomplete")
+                else:
+                    for cpu_name, values in cpus.items():
+                        monotonic(previous_cpu[cpu_name], values, CPU_MONOTONIC_KEYS, f"{cpu_name}")
+            elif (cpus is None) != (previous_cpu is None):
+                optional_notes.append("CPU evidence appeared or disappeared")
+            previous_softnet = previous.get("softnet")
+            if softnet is not None and previous_softnet is not None:
+                if len(softnet) != len(previous_softnet) or any(
+                    count(after, key) < count(before, key)
+                    for before, after in zip(previous_softnet, softnet, strict=False)
+                    for key in ("processed", "dropped", "time_squeeze")
+                ):
+                    optional_notes.append("softnet counters wrapped or reset; softnet deltas are approximate")
+            if nic is not None and nic in previous_interfaces:
+                if count(interfaces[nic], "ifindex") != count(previous_interfaces[nic], "ifindex"):
+                    optional_notes.append("NIC identity changed; NIC deltas are unavailable")
+                elif not all(count(interfaces[nic], key) >= count(previous_interfaces[nic], key) for key in INTERFACE_KEYS):
+                    optional_notes.append("NIC counters reset; NIC deltas are approximate")
             monotonic(previous["echo_stats"], echo, ECHO_COUNTERS, "echo")
         previous = sample
         times.append(sampled_at)
+        finishes.append(sampled_finished)
 
     if interval is None or times[0] > timestamp(rows[0], "started_at"):
         raise InvalidEvidence("peer monitor did not start before the first window")
-    if times[-1] < timestamp(rows[-1], "finished_at"):
+    if finishes[-1] < timestamp(rows[-1], "finished_at"):
         raise InvalidEvidence("peer monitor did not cover the last window")
     max_gap = max(5.0, interval * 3)
     for before, after in zip(times, times[1:], strict=False):
@@ -489,15 +555,47 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
         started = timestamp(row, "started_at")
         finished = timestamp(row, "finished_at")
         baseline = bisect.bisect_right(times, started) - 1
-        end = bisect.bisect_left(times, finished)
-        if baseline < 0 or end >= len(times) or end <= baseline:
+        end = bisect.bisect_left(finishes, finished)
+        if baseline < 0 or end >= len(finishes) or end <= baseline:
             raise InvalidEvidence("peer monitor does not cover a measurement window")
         before = samples[baseline]
         after = samples[end]
+        softnet = None
+        if before.get("softnet") is not None and after.get("softnet") is not None and \
+                len(before["softnet"]) == len(after["softnet"]):
+            softnet = {
+                key: sum(count(item, key) for item in after["softnet"]) -
+                     sum(count(item, key) for item in before["softnet"])
+                for key in ("dropped", "time_squeeze")
+            }
+            if softnet["dropped"] < 0 or softnet["time_squeeze"] < 0:
+                softnet = None
+        cpu_steal = None
+        if before.get("cpu") is not None and after.get("cpu") is not None and \
+                set(before["cpu"]) == set(after["cpu"]):
+            cpu_steal = sum(count(after["cpu"][name], "steal") - count(before["cpu"][name], "steal")
+                            for name in after["cpu"])
+            if cpu_steal < 0:
+                cpu_steal = None
+        interfaces = {}
+        for name in (after["tun"], after.get("nic")):
+            if not isinstance(name, str) or name not in before["interfaces"] or name not in after["interfaces"]:
+                continue
+            if count(before["interfaces"][name], "ifindex") != count(after["interfaces"][name], "ifindex"):
+                interfaces[name] = None
+                continue
+            values = {
+                key: count(after["interfaces"][name], key) - count(before["interfaces"][name], key)
+                for key in ("rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped")
+            }
+            interfaces[name] = values if all(value >= 0 for value in values.values()) else None
         peer_windows.append({
             "window": row["window"],
+            "approximate": True,
             "baseline_utc": before["utc"],
+            "baseline_finished_utc": before["finished_at"],
             "end_utc": after["utc"],
+            "end_finished_utc": after["finished_at"],
             "socket_drops": {
                 name: count(after["sockets"][name], "d") - count(before["sockets"][name], "d")
                 for name in ("openvpn", "echo")
@@ -506,20 +604,9 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
                 key: count(after["udp"], key) - count(before["udp"], key)
                 for key in ("InErrors", "RcvbufErrors", "SndbufErrors")
             },
-            "softnet": {
-                key: sum(count(item, key) for item in after["softnet"]) -
-                     sum(count(item, key) for item in before["softnet"])
-                for key in ("dropped", "time_squeeze")
-            },
-            "cpu_steal": sum(count(item, "steal") for item in after["cpu"].values()) -
-                         sum(count(item, "steal") for item in before["cpu"].values()),
-            "interfaces": {
-                name: {
-                    key: count(after["interfaces"][name], key) - count(before["interfaces"][name], key)
-                    for key in ("rx_packets", "tx_packets", "rx_errors", "tx_errors", "rx_dropped", "tx_dropped")
-                }
-                for name in (after["tun"], after["nic"])
-            },
+            "softnet": softnet,
+            "cpu_steal": cpu_steal,
+            "interfaces": interfaces,
             "echo": {
                 key: count(after["echo_stats"], key) - count(before["echo_stats"], key)
                 for key in ("received", "sent", "send_errors_total", "recv_errors_total")
@@ -529,13 +616,17 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
         "samples": len(samples),
         "interval_seconds": interval,
         "started_at": samples[0]["utc"],
-        "finished_at": samples[-1]["utc"],
+        "finished_at": samples[-1]["finished_at"],
+        "approximate": True,
+        "optional_notes": optional_notes,
         "windows": peer_windows,
     }
 
 
 def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None) -> tuple[dict, int]:
-    environment_path = directory / "environment.json"
+    if not 0 <= max_loss_ppm <= MAX_LOSS_PPM:
+        raise InvalidEvidence(f"loss budget must be between 0 and {MAX_LOSS_PPM} ppm")
+    environment_path = directory / "metrics.jsonl.environment.json"
     rows_path = directory / "metrics.jsonl"
     cleanup_path = directory / "metrics.jsonl.cleanup.json"
     manifest_path = directory / "run.json"
@@ -548,6 +639,10 @@ def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None) -> t
     manifest = validate_manifest(manifest_path, settings, timestamp(rows[0], "started_at"),
                                  timestamp(rows[-1], "finished_at"))
     cleanup = validate_cleanup(cleanup_path)
+    cleanup_delta = {
+        key: cleanup["after_cleanup"][key] - cleanup["initial"][key]
+        for key in ("heap_bytes", "stack_bytes", "rss_bytes", "fds", "goroutines")
+    }
     peer = validate_monitor(monitor_path, rows, settings)
 
     unmatched = aggregate["sent"] - aggregate["received"]
@@ -569,11 +664,15 @@ def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None) -> t
             "started_at": manifest["started_at"],
             "finished_at": manifest["finished_at"],
             "test_exit": manifest["test_exit"],
+            "wall_seconds": manifest.get("wall_seconds"),
         },
         "cleanup": cleanup,
+        "cleanup_delta": cleanup_delta,
         "peer": peer,
         "notes": [
-            "PASS_SHORT is scoped to this evidence set and is not a capacity, long-duration or release qualification.",
+            "PASS_SHORT is scoped to this response evidence set and is not a capacity, long-duration or release qualification.",
+            "Peer counter deltas are approximate sampled bounds; adjacent windows may share boundary samples.",
+            "A pass does not prove zero drops, no leak or peer headroom.",
         ],
     }
     if result["status"] == "FAIL":
@@ -589,8 +688,8 @@ def main() -> int:
     parser.add_argument("--peer-monitor", type=Path)
     parser.add_argument("--write-result", type=Path)
     args = parser.parse_args()
-    if not 0 <= args.max_loss_ppm <= 1_000_000:
-        parser.error("loss budget must be between 0 and 1000000 ppm")
+    if not 0 <= args.max_loss_ppm <= MAX_LOSS_PPM:
+        parser.error(f"loss budget must be between 0 and {MAX_LOSS_PPM} ppm")
     try:
         result, code = evaluate(args.run_directory, args.max_loss_ppm, args.peer_monitor)
     except InvalidEvidence as error:

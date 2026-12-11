@@ -1,6 +1,7 @@
 import copy
 import datetime as dt
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -55,7 +56,7 @@ class ExternalLoadGateTest(unittest.TestCase):
             "pause_us": 0,
             "source": copy.deepcopy(SOURCE),
         }
-        (self.root / "environment.json").write_text(json.dumps(settings), encoding="utf-8")
+        (self.root / "metrics.jsonl.environment.json").write_text(json.dumps(settings), encoding="utf-8")
         start = BASE + dt.timedelta(seconds=10)
         rows = []
         for index in range(1, windows + 1):
@@ -122,7 +123,8 @@ class ExternalLoadGateTest(unittest.TestCase):
             "run_id": RUN_ID,
             "test_exit": 0,
             "started_at": iso(BASE),
-            "finished_at": iso(BASE + dt.timedelta(seconds=30)),
+            "finished_at": iso(BASE + dt.timedelta(seconds=30, milliseconds=500)),
+            "wall_seconds": 30.5,
             "source": copy.deepcopy(SOURCE),
         }), encoding="utf-8")
         samples = []
@@ -134,6 +136,7 @@ class ExternalLoadGateTest(unittest.TestCase):
                 "run_id": RUN_ID,
                 "sample": index,
                 "utc": iso(sampled),
+                "finished_at": iso(sampled + dt.timedelta(milliseconds=50)),
                 "elapsed_ns": value * 1_000_000_000,
                 "interval_seconds": 1.0,
                 "sockets": {
@@ -196,6 +199,7 @@ class ExternalLoadGateTest(unittest.TestCase):
                     "fatal": None, "exited": False,
                 },
                 "discontinuities": [],
+                "optional_missing": [],
                 "errors": [],
             })
         (self.root / "peer-monitor.jsonl").write_text(
@@ -268,7 +272,43 @@ class ExternalLoadGateTest(unittest.TestCase):
         self.rewrite_json("run.json", test_exit=124)
         result = self.run_gate()
         self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("test exited with status 124", result.stdout)
+        self.assertIn("outer wall-clock limit", result.stdout)
+
+    def test_relaxed_loss_budget_is_rejected(self):
+        self.set_counts(1000, 800)
+        result = self.run_gate("--max-loss-ppm", "200000")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("loss budget", result.stderr)
+
+    def test_drain_conservation_and_tunnel_bounds_are_required(self):
+        cases = (
+            lambda row: row.pop("late_responses"),
+            lambda row: row.pop("unmatched_after_drain"),
+            lambda row: row.update(unmatched_after_drain=row["sent"] - row["received"] + 1),
+            lambda row: row.update(late_responses=row["received"] + 1),
+            lambda row: row.update(min_tunnel_echoes=row["received"] + 1),
+            lambda row: row.update(max_tunnel_echoes=0),
+        )
+        for update in cases:
+            with self.subTest(update=update):
+                self.write_case()
+                self.rewrite_rows(update)
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["status"], "INVALID")
+
+    def test_tcp_evidence_is_out_of_scope(self):
+        self.rewrite_json("metrics.jsonl.environment.json", network="tcp")
+        self.rewrite_rows(lambda row: row.update(network="tcp"))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("UDP only", result.stdout)
+
+    def test_missing_environment_sidecar_is_invalid(self):
+        (self.root / "metrics.jsonl.environment.json").unlink()
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("missing environment", result.stdout)
 
     def test_missing_cleanup_or_monitor_is_invalid(self):
         for name in ("metrics.jsonl.cleanup.json", "peer-monitor.jsonl"):
@@ -334,9 +374,9 @@ class ExternalLoadGateTest(unittest.TestCase):
     def test_missing_mandatory_monitor_metric_is_invalid(self):
         for update in (
             lambda row: row.update(udp=None) if row["sample"] == 5 else None,
-            lambda row: row.update(pressure_cpu=None) if row["sample"] == 5 else None,
             lambda row: row.update(process={"openvpn": None, "echo": None}) if row["sample"] == 5 else None,
             lambda row: row.update(echo_stats=None) if row["sample"] == 5 else None,
+            lambda row: row.update(sockets={"openvpn": None, "echo": None}) if row["sample"] == 5 else None,
         ):
             with self.subTest(update=update):
                 self.write_case()
@@ -344,11 +384,25 @@ class ExternalLoadGateTest(unittest.TestCase):
                 result = self.run_gate()
                 self.assertEqual(result.returncode, 2, result.stderr)
 
+    def test_missing_optional_diagnostics_does_not_create_a_false_invalid(self):
+        self.rewrite_monitor(lambda row: row.update(
+            pressure_cpu=None, cpu=None, softnet=None,
+            optional_missing=["pressure_cpu_unavailable", "cpu_unavailable", "softnet_unavailable"],
+        ))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["status"], "PASS_SHORT")
+        self.assertIsNone(report["peer"]["windows"][0]["softnet"])
+        self.assertIsNone(report["peer"]["windows"][0]["cpu_steal"])
+
     def test_echo_failure_or_unbalanced_counters_is_invalid(self):
         for update in (
             lambda row: row["echo_stats"].update(fatal="ENETUNREACH") if row["sample"] == 5 else None,
             lambda row: row["echo_stats"].update(sent=0) if row["sample"] == 5 else None,
             lambda row: row["echo_stats"].update(updated_at=iso(BASE)) if row["sample"] == 20 else None,
+            lambda row: row["echo_stats"].update(updated_at=iso(BASE + dt.timedelta(seconds=100))) if row["sample"] == 5 else None,
+            lambda row: row["echo_stats"].update(exited=True) if row["sample"] == 5 else None,
         ):
             with self.subTest(update=update):
                 self.write_case()
@@ -357,7 +411,7 @@ class ExternalLoadGateTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
 
     def test_source_mismatch_and_dirty_tree_are_invalid(self):
-        self.rewrite_json("environment.json", source=dict(SOURCE, dirty=True))
+        self.rewrite_json("metrics.jsonl.environment.json", source=dict(SOURCE, dirty=True))
         self.rewrite_json("run.json", source=dict(SOURCE, dirty=True))
         result = self.run_gate()
         self.assertEqual(result.returncode, 2, result.stderr)
@@ -369,12 +423,183 @@ class ExternalLoadGateTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("source does not match", result.stdout)
 
+    def test_fractional_manifest_boundary_and_run_id_mismatch(self):
+        rows = [json.loads(line) for line in (self.root / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+        last_finish = dt.datetime.fromisoformat(rows[-1]["finished_at"].replace("Z", "+00:00"))
+        self.rewrite_json("run.json", finished_at=iso(last_finish - dt.timedelta(milliseconds=1)))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.rewrite_json("run.json", finished_at=iso(last_finish))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        self.write_case()
+        self.rewrite_json("run.json", run_id="different-run")
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("run_id", result.stdout)
+
+        self.write_case()
+        self.rewrite_rows(lambda row: row.update(run_id="different-run"))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+
+        self.write_case()
+        self.rewrite_json("metrics.jsonl.environment.json", run_id=None)
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("run_id", result.stdout)
+
     def test_result_file_is_written(self):
         result_path = self.root / "qualification.json"
         result = self.run_gate("--write-result", str(result_path))
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result_path.read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "PASS_SHORT")
+
+
+@unittest.skipIf(os.name == "nt", "the lab wrapper is a Linux shell entrypoint")
+class ExternalWrapperContractTest(unittest.TestCase):
+    def test_wrapper_produces_the_sidecar_consumed_by_the_gate(self):
+        repository = Path(__file__).resolve().parents[1]
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            checkout = root / "checkout"
+            (checkout / "tests" / "interop").mkdir(parents=True)
+            (checkout / "go.mod").write_text("module contract\n", encoding="utf-8")
+            (checkout / "tests" / "interop" / "native_load_test.go").write_text("package interop\n", encoding="utf-8")
+            (checkout / "tests" / "interop" / "external_load_test.go").write_text("package interop\n", encoding="utf-8")
+            profile = checkout / "private.ovpn"
+            profile.write_text("client\n", encoding="utf-8")
+            subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+            subprocess.run(["git", "config", "user.email", "contract@example.invalid"], cwd=checkout, check=True)
+            subprocess.run(["git", "config", "user.name", "contract"], cwd=checkout, check=True)
+            subprocess.run(["git", "add", "."], cwd=checkout, check=True)
+            subprocess.run(["git", "commit", "-qm", "contract"], cwd=checkout, check=True)
+
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_go = fake_bin / "go"
+            fake_go.write_text('''#!/usr/bin/env python3
+import datetime as dt
+import json
+import os
+import time
+from pathlib import Path
+
+out = Path(os.environ["OPENVPN_LOAD_JSON"])
+run_id = os.environ["OPENVPN_LOAD_RUN_ID"]
+now = dt.datetime.now(dt.timezone.utc)
+def iso(value):
+    return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+start, finish = now, now + dt.timedelta(seconds=2)
+source = {
+    "commit": os.environ["OPENVPN_LOAD_SOURCE_COMMIT"],
+    "dirty": os.environ["OPENVPN_LOAD_SOURCE_DIRTY"] == "true",
+    "native_load_test_sha256": os.environ["OPENVPN_LOAD_NATIVE_HASH"],
+    "external_load_test_sha256": os.environ["OPENVPN_LOAD_EXTERNAL_HASH"],
+    "profile_sha256": os.environ["OPENVPN_LOAD_PROFILE_HASH"],
+}
+environment = {
+    "schema": 1, "run_id": run_id, "started_at": iso(now), "network": "udp",
+    "workload": "mixed", "sessions": 1, "window_seconds": 3, "windows": 1,
+    "warmup_seconds": 0, "rekey_seconds": 0, "batch": 4, "pause_us": 0,
+    "source": source,
+}
+row = {
+    "window": 1, "run_id": run_id, "network": "udp", "workload": "mixed",
+    "sessions": 1, "window_packets": 4, "configured_seconds": 3,
+    "warmup_seconds": 0, "expected_windows": 1, "pause_us": 0,
+    "restart_every": 0, "rekey_seconds": 0, "late_response_grace_ms": 1000,
+    "managed": False, "started_at": iso(start), "finished_at": iso(finish),
+    "seconds": 3.01, "sent": 1000, "received": 990, "late_responses": 0,
+    "unmatched_after_drain": 10, "payload_bytes": 990 * 36,
+    "received_by_size": [990, 0, 0], "p50_ns": 100000, "p95_ns": 150000,
+    "p99_ns": 200000, "driver_cpu_seconds": 1.0, "driver_allocations": 10,
+    "driver_allocated_bytes": 100, "heap_bytes": 8 << 20, "stack_bytes": 1 << 20,
+    "rss_bytes": 16 << 20, "gc_cycles": 0, "gc_pause_ns": 0, "goroutines": 10,
+    "fds": 16, "queue_drops": 0, "queue_high_water": 0, "connections": 1,
+    "recent_rekeys": 0, "silent_tunnels": 0, "failed_tunnels": 0,
+    "min_tunnel_echoes": 990, "max_tunnel_echoes": 990,
+    "kernel_udp_input_errors": 0, "kernel_udp_receive_buffer_errors": 0,
+    "kernel_udp_send_buffer_errors": 0,
+}
+(out.parent / "metrics.jsonl.environment.json").write_text(json.dumps(environment), encoding="utf-8")
+out.write_text(json.dumps(row) + "\\n", encoding="utf-8")
+(out.parent / "metrics.jsonl.cleanup.json").write_text(json.dumps({
+    "initial": {"heap_bytes": 1, "stack_bytes": 1, "rss_bytes": 1, "fds": 5, "goroutines": 2},
+    "after_cleanup": {"heap_bytes": 1, "stack_bytes": 1, "rss_bytes": 1, "fds": 5, "goroutines": 2},
+}), encoding="utf-8")
+time.sleep(2.1)
+''', encoding="utf-8")
+            fake_go.chmod(0o755)
+            out = root / "evidence"
+            environment = dict(os.environ)
+            environment.update({
+                "PATH": str(fake_bin) + os.pathsep + environment.get("PATH", ""),
+                "GOTOOLCHAIN": "local",
+                "OVPN_EXTERNAL_PROFILE": str(profile),
+                "OPENVPN_LOAD_ECHO_ADDR": "10.77.0.1:26619",
+                "OPENVPN_LOAD_RUN_ID": "contract-run",
+                "OPENVPN_LOAD_WINDOWS": "1",
+                "OPENVPN_LOAD_SECONDS": "3",
+                "OPENVPN_LOAD_WARMUP": "0",
+                "OPENVPN_LOAD_WALL_SECONDS": "60",
+            })
+            result = subprocess.run(["bash", str(repository / "tests" / "interop" / "external-load.sh"), str(out)],
+                                    cwd=checkout, env=environment, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((out / "metrics.jsonl.environment.json").is_file())
+            self.assertFalse((out / "environment.json").exists())
+            row = json.loads((out / "metrics.jsonl").read_text(encoding="utf-8").splitlines()[0])
+            start = dt.datetime.fromisoformat(row["started_at"].replace("Z", "+00:00"))
+            finish = dt.datetime.fromisoformat(row["finished_at"].replace("Z", "+00:00"))
+            samples = []
+            for index in range(1, 12):
+                sampled = start - dt.timedelta(seconds=5) + dt.timedelta(seconds=index)
+                value = index - 1
+                samples.append({
+                    "schema": 1, "run_id": "contract-run", "sample": index,
+                    "utc": iso(sampled), "finished_at": iso(sampled + dt.timedelta(milliseconds=10)),
+                    "elapsed_ns": value * 1_000_000_000, "interval_seconds": 1.0,
+                    "sockets": {
+                        "openvpn": {"local": "0.0.0.0:1194", "pid": 101, "pid_start_ticks": 1001,
+                                    "inode": 111, "namespace": "net:[1]", "rb": 8 << 20,
+                                    "r": 0, "d": value * 10, "epoch": 0},
+                        "echo": {"local": "10.77.0.1:26619", "pid": 202, "pid_start_ticks": 2002,
+                                 "inode": 222, "namespace": "net:[1]", "rb": 8 << 20,
+                                 "r": 0, "d": value * 5, "epoch": 0},
+                    },
+                    "udp": {"InDatagrams": value * 100, "InErrors": value, "RcvbufErrors": value,
+                            "SndbufErrors": value, "NoPorts": value},
+                    "cpu": None, "pressure_cpu": None, "softnet": None,
+                    "interfaces": {"tun0": {"ifindex": 5, "rx_packets": value, "tx_packets": value,
+                                             "rx_bytes": value, "tx_bytes": value, "rx_errors": 0,
+                                             "tx_errors": 0, "rx_dropped": 0, "tx_dropped": 0}},
+                    "tun": "tun0", "tun_ifindex": 5, "nic": None,
+                    "process": {
+                        "openvpn": {"pid": 101, "start_ticks": 1001, "cpu_ticks": value, "rss_bytes": 1 << 20},
+                        "echo": {"pid": 202, "start_ticks": 2002, "cpu_ticks": value, "rss_bytes": 1 << 20},
+                    },
+                    "echo_stats": {"schema": 1, "run_id": "contract-run", "pid": 202,
+                                   "started_at": iso(start - dt.timedelta(seconds=5)),
+                                   "updated_at": iso(sampled), "bind": "10.77.0.1:26619",
+                                   "rcvbuf": 8 << 20, "sndbuf": 8 << 20, "received": value * 10,
+                                   "rejected": 0, "sent": value * 10, "send_errors_total": 0,
+                                   "send_errors": {}, "recv_errors_total": 0, "recv_errors": {},
+                                   "last_error": None, "last_error_at": None, "fatal": None,
+                                   "exited": False},
+                    "discontinuities": [], "optional_missing": ["cpu_unavailable",
+                        "pressure_cpu_unavailable", "softnet_unavailable"], "errors": [],
+                })
+            (out / "peer-monitor.jsonl").write_text(
+                "".join(json.dumps(sample) + "\n" for sample in samples), encoding="utf-8")
+            gate = subprocess.run([
+                sys.executable, str(repository / "tools" / "check_external_load.py"), str(out),
+                "--max-loss-ppm", "10000",
+            ], capture_output=True, text=True, check=False)
+            self.assertEqual(gate.returncode, 0, gate.stdout + gate.stderr)
+            self.assertEqual(json.loads(gate.stdout)["status"], "PASS_SHORT")
 
 
 if __name__ == "__main__":

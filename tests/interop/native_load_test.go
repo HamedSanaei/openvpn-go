@@ -28,6 +28,7 @@ import (
 
 type loadSettings struct {
 	network, workload                      string
+	runID                                  string
 	sessions, windows, batch, restartEvery int
 	duration, warmup, rekey, pause         time.Duration
 	managed                                bool
@@ -407,7 +408,7 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 		WarmupSeconds: int(settings.warmup / time.Second), ExpectedWindows: settings.windows,
 		PauseUS:      int(settings.pause / time.Microsecond),
 		RekeySeconds: int(settings.rekey / time.Second), LateResponseGraceMS: int(loadLateResponseGrace / time.Millisecond),
-		RunID: os.Getenv("OPENVPN_LOAD_RUN_ID"), StartedAt: start.UTC().Format(time.RFC3339Nano),
+		RunID: settings.runID, StartedAt: start.UTC().Format(time.RFC3339Nano),
 		FinishedAt: finished.UTC().Format(time.RFC3339Nano), Seconds: finished.Sub(start).Seconds(),
 		CPUSeconds: processLoadCPU(t) - cpu}
 	runtime.ReadMemStats(&after)

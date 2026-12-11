@@ -141,6 +141,7 @@ func TestExternalNativeLoad(t *testing.T) {
 	if runID == "" {
 		runID = time.Now().UTC().Format("20060102T150405.000000000Z")
 	}
+	settings.runID = runID
 	metadata, err := json.MarshalIndent(map[string]any{
 		"schema":         1,
 		"run_id":         runID,
