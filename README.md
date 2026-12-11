@@ -5,6 +5,50 @@ A pure-Go OpenVPN client implementation with no CGO, OpenSSL, or external OpenVP
 
 > **Status:** M6 engineering checks and the M7 Xray adapter passed. The beta candidate awaits independent review and release approval.
 
+## Quick Start
+
+The canonical module path is `github.com/hamedsanaei/openvpn-go`. From a
+checkout, run the example directly:
+
+```sh
+git clone https://github.com/HamedSanaei/openvpn-go.git
+cd openvpn-go
+go run ./examples/quickstart -profile ./client.ovpn -credentials ./auth.txt
+```
+
+From another Go module, install the package and adapt the
+[`examples/quickstart`](examples/quickstart) code into your application:
+
+```sh
+go get github.com/hamedsanaei/openvpn-go
+```
+
+The minimum embedding flow is:
+
+```go
+root, err := os.OpenRoot(filepath.Dir(profilePath))
+// ... open profilePath and parse it with profile.Parse(file, profile.Options{Root: root})
+// cfg.TLS contains the verified CA/client identity and cfg.Endpoints the ordered remotes.
+c, err := client.New(cfg)
+// ... connect and read ControlInfo ...
+err = c.Run(ctx, device) // device is your caller-owned tunnel.PacketConn
+```
+
+`profile.Parse` validates the profile before any network activity. Supply
+credentials from a protected file or environment via `profile.ReadCredentialsFile`
+or `client.Authentication`; never embed them in source. TLS server identity is
+verified by default. The protocol core does **not** create a TUN device,
+configure routes, DNS or firewall rules, or request privileges: the embedding
+application or a platform adapter owns those resources and closes `device`
+after `Run` returns.
+
+See [`examples/profile`](examples/profile) for local profile inspection,
+[`docs/PROFILE.md`](docs/PROFILE.md) for supported directives, the
+[`ovpn-inspect` tool](cmd/ovpn-inspect) for a ready-made local inspector and
+[`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) for retry and extension boundaries.
+A custom transport implements `transport.Dialer` and is installed with
+`cfg.Dialer`; the core does not require an Xray adapter.
+
 ## Project intent
 
 Build a new implementation from public protocol documentation and independently written requirements. The project is not a continuation of the MPL-2.0 codebase in the legacy go-openvpn repository.
