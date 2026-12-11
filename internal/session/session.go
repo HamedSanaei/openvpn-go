@@ -35,6 +35,12 @@ type DropStats struct {
 	FragmentRejectedDrops uint64
 	FragmentExpiredDrops  uint64
 	FragmentOverflowDrops uint64
+	ControlLaneOverflow   uint64
+	TransportShortBuffer  uint64
+	TransportOversize     uint64
+	TransportEmpty        uint64
+	MalformedHeader       uint64
+	UnexpectedDataFormat  uint64
 }
 
 type Options struct {
@@ -224,6 +230,15 @@ func (s *Session) DropStats() DropStats {
 	}
 	if s.fragments != nil {
 		stats.FragmentExpiredDrops = s.fragments.expired
+	}
+	if s.mux != nil {
+		mux := s.mux.DropStats()
+		stats.ControlLaneOverflow = mux.ControlLaneOverflow
+		stats.TransportShortBuffer = mux.TransportShortBuffer
+		stats.TransportOversize = mux.TransportOversize
+		stats.TransportEmpty = mux.TransportEmpty
+		stats.MalformedHeader = mux.MalformedHeader
+		stats.UnexpectedDataFormat = mux.UnexpectedDataFormat
 	}
 	return stats
 }

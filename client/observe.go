@@ -62,6 +62,12 @@ type Stats struct {
 	FragmentRejectedDrops uint64     // rejected or malformed fragment records
 	FragmentExpiredDrops  uint64     // fragment sets expired or retired before completion
 	FragmentOverflowDrops uint64     // fragment sets rejected at the pending-set limit
+	ControlLaneOverflow   uint64     // UDP control-lane deliveries rejected while full
+	TransportShortBuffer  uint64     // transport datagrams discarded by a short buffer
+	TransportOversize     uint64     // transport datagrams above the configured limit
+	TransportEmpty        uint64     // empty transport datagrams
+	MalformedHeader       uint64     // packets with an unparseable header
+	UnexpectedDataFormat  uint64     // DATA_V1/DATA_V2 opcode mismatch
 	CiphertextQueue       QueueStats // received DATA_V2 frames before authentication
 	InboundQueue          QueueStats // complete authenticated IP packets
 	EarlyRekeyDrops       uint64     // expired, overflowing or rejected transition frames
@@ -90,13 +96,7 @@ func (c *Client) Stats() Stats {
 		mergeQueue(&stats.CiphertextQueue, raw)
 		mergeQueue(&stats.InboundQueue, inbound)
 		stats.EarlyRekeyDrops += earlyRekeyDrops(tracked)
-		drops := receiveDrops(tracked)
-		stats.InvalidPayloadDrops += drops.InvalidPayloadDrops
-		stats.OversizedPayloadDrops += drops.OversizedPayloadDrops
-		stats.IPv6PolicyDrops += drops.IPv6PolicyDrops
-		stats.FragmentRejectedDrops += drops.FragmentRejectedDrops
-		stats.FragmentExpiredDrops += drops.FragmentExpiredDrops
-		stats.FragmentOverflowDrops += drops.FragmentOverflowDrops
+		addReceiveDrops(&stats, receiveDrops(tracked))
 	}
 	stats.PacketsSent, stats.BytesSent = c.sent.Load()
 	stats.PacketsReceived, stats.BytesReceived = c.recv.Load()
@@ -291,13 +291,7 @@ func (c *Client) finishGeneration(active *connection, code ErrorCode) {
 	mergeQueue(&c.stats.CiphertextQueue, raw)
 	mergeQueue(&c.stats.InboundQueue, inbound)
 	c.stats.EarlyRekeyDrops += earlyRekeyDrops(active)
-	drops := receiveDrops(active)
-	c.stats.InvalidPayloadDrops += drops.InvalidPayloadDrops
-	c.stats.OversizedPayloadDrops += drops.OversizedPayloadDrops
-	c.stats.IPv6PolicyDrops += drops.IPv6PolicyDrops
-	c.stats.FragmentRejectedDrops += drops.FragmentRejectedDrops
-	c.stats.FragmentExpiredDrops += drops.FragmentExpiredDrops
-	c.stats.FragmentOverflowDrops += drops.FragmentOverflowDrops
+	addReceiveDrops(&c.stats, receiveDrops(active))
 	if c.closing == active {
 		c.closing = nil
 	}
@@ -362,6 +356,21 @@ func receiveDrops(active *connection) session.DropStats {
 		return reporter.DropStats()
 	}
 	return session.DropStats{}
+}
+
+func addReceiveDrops(dst *Stats, drops session.DropStats) {
+	dst.InvalidPayloadDrops += drops.InvalidPayloadDrops
+	dst.OversizedPayloadDrops += drops.OversizedPayloadDrops
+	dst.IPv6PolicyDrops += drops.IPv6PolicyDrops
+	dst.FragmentRejectedDrops += drops.FragmentRejectedDrops
+	dst.FragmentExpiredDrops += drops.FragmentExpiredDrops
+	dst.FragmentOverflowDrops += drops.FragmentOverflowDrops
+	dst.ControlLaneOverflow += drops.ControlLaneOverflow
+	dst.TransportShortBuffer += drops.TransportShortBuffer
+	dst.TransportOversize += drops.TransportOversize
+	dst.TransportEmpty += drops.TransportEmpty
+	dst.MalformedHeader += drops.MalformedHeader
+	dst.UnexpectedDataFormat += drops.UnexpectedDataFormat
 }
 
 func (c *Client) stateSnapshot() ClientState {
