@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/observability"
@@ -18,6 +20,33 @@ const (
 	DefaultDataQueueSize = 32
 	MaxDataQueueSize     = 128
 )
+
+// DropStats counts bounded transport and control-lane discard reasons.
+type DropStats struct {
+	ControlLaneOverflow  uint64
+	TransportShortBuffer uint64
+	TransportOversize    uint64
+	TransportEmpty       uint64
+	MalformedHeader      uint64
+	UnexpectedDataFormat uint64
+}
+
+type muxDropCounters struct {
+	controlLaneOverflow  atomic.Uint64
+	transportShortBuffer atomic.Uint64
+	transportOversize    atomic.Uint64
+	transportEmpty       atomic.Uint64
+	malformedHeader      atomic.Uint64
+	unexpectedDataFormat atomic.Uint64
+}
+
+func (c *muxDropCounters) snapshot() DropStats {
+	return DropStats{
+		ControlLaneOverflow: c.controlLaneOverflow.Load(), TransportShortBuffer: c.transportShortBuffer.Load(),
+		TransportOversize: c.transportOversize.Load(), TransportEmpty: c.transportEmpty.Load(),
+		MalformedHeader: c.malformedHeader.Load(), UnexpectedDataFormat: c.unexpectedDataFormat.Load(),
+	}
+}
 
 // Mux separates data datagrams from reliable control traffic. The connection
 // has a single reader and all writers share the same cancellable send gate.
@@ -35,6 +64,7 @@ type Mux struct {
 	send      chan struct{}
 	data      chan []byte
 	dataQueue observability.Queue
+	drops     muxDropCounters
 	resets    chan Reset
 
 	mu      sync.Mutex
@@ -166,6 +196,8 @@ func (m *Mux) Data() <-chan []byte { return m.data }
 
 func (m *Mux) DataQueueStats() observability.QueueStats { return m.dataQueue.Stats() }
 
+func (m *Mux) DropStats() DropStats { return m.drops.snapshot() }
+
 func (m *Mux) Resets() <-chan Reset { return m.resets }
 
 func (m *Mux) Done() <-chan struct{} { return m.done }
@@ -220,6 +252,14 @@ func (m *Mux) read() {
 		n, err := m.raw.ReadPacket(m.ctx, buffer)
 		if err != nil {
 			if m.udp && discardedDatagram(err) {
+				switch {
+				case errors.Is(err, io.ErrShortBuffer):
+					m.drops.transportShortBuffer.Add(1)
+				case errors.Is(err, transport.ErrPacketTooLarge):
+					m.drops.transportOversize.Add(1)
+				case errors.Is(err, transport.ErrEmptyPacket):
+					m.drops.transportEmpty.Add(1)
+				}
 				continue
 			}
 			m.mu.Lock()
@@ -227,12 +267,18 @@ func (m *Mux) read() {
 			m.mu.Unlock()
 			return
 		}
-		if n < 1 || n > len(buffer) {
+		if n < 1 {
+			m.drops.transportEmpty.Add(1)
+			continue
+		}
+		if n > len(buffer) {
+			m.drops.malformedHeader.Add(1)
 			continue
 		}
 		packet := buffer[:n]
 		h, err := wire.ParseHeader(packet)
 		if err != nil {
+			m.drops.malformedHeader.Add(1)
 			continue
 		}
 		if h.IsData() {
@@ -244,6 +290,8 @@ func (m *Mux) read() {
 					m.data <- bytes.Clone(packet)
 					m.dataQueue.Observe(max(1, len(m.data)))
 				}
+			} else {
+				m.drops.unexpectedDataFormat.Add(1)
 			}
 			continue
 		}
@@ -278,6 +326,7 @@ type lane struct {
 
 func (l *lane) deliver(packet []byte) {
 	if l.mux.udp && len(l.input) == cap(l.input) {
+		l.mux.drops.controlLaneOverflow.Add(1)
 		return
 	}
 	select {

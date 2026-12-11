@@ -1,9 +1,58 @@
 # OpenVPN Go
 
+[![CI](https://github.com/HamedSanaei/openvpn-go/actions/workflows/ci.yml/badge.svg)](https://github.com/HamedSanaei/openvpn-go/actions/workflows/ci.yml)
+[![Go version](https://img.shields.io/badge/go-1.26.11-00ADD8.svg)](https://go.dev/dl/)
+[![Docs](https://img.shields.io/badge/docs-repository%20docs-2f81f7.svg)](docs/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 An independent, modular Go implementation of the OpenVPN client protocol.
 A pure-Go OpenVPN client implementation with no CGO, OpenSSL, or external OpenVPN runtime dependency.
 
 > **Status:** M6 engineering checks and the M7 Xray adapter passed. The beta candidate awaits independent review and release approval.
+
+## Quick Start
+
+The canonical module path is `github.com/hamedsanaei/openvpn-go`. From a
+checkout, run the example directly:
+
+```sh
+git clone https://github.com/HamedSanaei/openvpn-go.git
+cd openvpn-go
+go run ./examples/quickstart -profile ./client.ovpn -credentials ./auth.txt
+```
+
+From another Go module, install the package and adapt the
+[`examples/quickstart`](examples/quickstart) code into your application:
+
+```sh
+go get github.com/hamedsanaei/openvpn-go
+```
+
+The minimum embedding flow is:
+
+```go
+root, err := os.OpenRoot(filepath.Dir(profilePath))
+// ... open profilePath and parse it with profile.Parse(file, profile.Options{Root: root})
+// cfg.TLS contains the verified CA/client identity and cfg.Endpoints the ordered remotes.
+c, err := client.New(cfg)
+// ... connect and read ControlInfo ...
+err = c.Run(ctx, device) // device is your caller-owned tunnel.PacketConn
+```
+
+`profile.Parse` validates the profile before any network activity. Supply
+credentials from a protected file or environment via `profile.ReadCredentialsFile`
+or `client.Authentication`; never embed them in source. TLS server identity is
+verified by default. The protocol core does **not** create a TUN device,
+configure routes, DNS or firewall rules, or request privileges: the embedding
+application or a platform adapter owns those resources and closes `device`
+after `Run` returns.
+
+See [`examples/profile`](examples/profile) for local profile inspection,
+[`docs/PROFILE.md`](docs/PROFILE.md) for supported directives, the
+[`ovpn-inspect` tool](cmd/ovpn-inspect) for a ready-made local inspector and
+[`docs/LIFECYCLE.md`](docs/LIFECYCLE.md) for retry and extension boundaries.
+A custom transport implements `transport.Dialer` and is installed with
+`cfg.Dialer`; the core does not require an Xray adapter.
 
 ## Project intent
 
@@ -130,6 +179,16 @@ interface connects to the local packet source and sink.
 - integrations/: [TCP proxies, session leases, host network policy and platform bridge](docs/INTEGRATIONS.md).
 - tests/interop/: real OpenVPN interoperability scenarios.
 - docs/: requirements, architecture, security, clean-room process and roadmap.
+
+## Contributing, security and support
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) for the pinned Go toolchain, local
+checks, pull-request expectations and clean-room/provenance rules. Report
+vulnerabilities through the private path in [SECURITY.md](SECURITY.md), never
+through a public issue containing exploit details or secrets. Participation is
+governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Use the issue forms under
+[`.github/ISSUE_TEMPLATE`](.github/ISSUE_TEMPLATE) for reproducible bugs and
+focused feature proposals.
 
 ## License
 

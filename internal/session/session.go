@@ -25,6 +25,24 @@ const (
 
 var ErrRekey = errors.New("OpenVPN data rekey failed")
 
+// DropStats separates authenticated receive-side rejection reasons from queue
+// and early-rekey drops. Keepalives and incomplete fragment assembly are not
+// packet drops.
+type DropStats struct {
+	InvalidPayloadDrops   uint64
+	OversizedPayloadDrops uint64
+	IPv6PolicyDrops       uint64
+	FragmentRejectedDrops uint64
+	FragmentExpiredDrops  uint64
+	FragmentOverflowDrops uint64
+	ControlLaneOverflow   uint64
+	TransportShortBuffer  uint64
+	TransportOversize     uint64
+	TransportEmpty        uint64
+	MalformedHeader       uint64
+	UnexpectedDataFormat  uint64
+}
+
 type Options struct {
 	TLS              tlscontrol.Options
 	Protection       control.Protection
@@ -48,16 +66,21 @@ type Session struct {
 	cancel context.CancelFunc
 	done   chan struct{}
 
-	inbound      chan []byte
-	inboundQueue observability.Queue
-	earlyDrops   atomic.Uint64
-	keyExhausted atomic.Bool
-	writeGate    chan struct{}
-	writeBuffer  []byte // Accessed only by the write gate owner.
-	rotate       chan struct{}
-	notify       sync.Once
-	packetMTU    int
-	fragments    *fragmenter
+	inbound               chan []byte
+	inboundQueue          observability.Queue
+	earlyDrops            atomic.Uint64
+	keyExhausted          atomic.Bool
+	invalidPayloadDrops   atomic.Uint64
+	oversizedPayloadDrops atomic.Uint64
+	ipv6PolicyDrops       atomic.Uint64
+	fragmentRejectedDrops atomic.Uint64
+	fragmentOverflowDrops atomic.Uint64
+	writeGate             chan struct{}
+	writeBuffer           []byte // Accessed only by the write gate owner.
+	rotate                chan struct{}
+	notify                sync.Once
+	packetMTU             int
+	fragments             *fragmenter
 
 	mu                       sync.Mutex
 	channel                  *data.Channel
@@ -194,6 +217,31 @@ func (s *Session) QueueStats() (observability.QueueStats, observability.QueueSta
 }
 
 func (s *Session) EarlyRekeyDrops() uint64 { return s.earlyDrops.Load() }
+
+func (s *Session) DropStats() DropStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stats := DropStats{
+		InvalidPayloadDrops:   s.invalidPayloadDrops.Load(),
+		OversizedPayloadDrops: s.oversizedPayloadDrops.Load(),
+		IPv6PolicyDrops:       s.ipv6PolicyDrops.Load(),
+		FragmentRejectedDrops: s.fragmentRejectedDrops.Load(),
+		FragmentOverflowDrops: s.fragmentOverflowDrops.Load(),
+	}
+	if s.fragments != nil {
+		stats.FragmentExpiredDrops = s.fragments.expired
+	}
+	if s.mux != nil {
+		mux := s.mux.DropStats()
+		stats.ControlLaneOverflow = mux.ControlLaneOverflow
+		stats.TransportShortBuffer = mux.TransportShortBuffer
+		stats.TransportOversize = mux.TransportOversize
+		stats.TransportEmpty = mux.TransportEmpty
+		stats.MalformedHeader = mux.MalformedHeader
+		stats.UnexpectedDataFormat = mux.UnexpectedDataFormat
+	}
+	return stats
+}
 
 // CleanupError is stable after Done closes.
 func (s *Session) CleanupError() error {
@@ -356,6 +404,9 @@ func (s *Session) receive(wrapped []byte) error {
 	packet, epoch, err := s.channel.OpenOwned(wrapped, now)
 	keepalive, validIP := false, false
 	if err == nil {
+		// Authentication on the current key is the peer-key activation signal.
+		// Inner payload validity only controls liveness and delivery.
+		s.recordRekeyPeerDataLocked(epoch)
 		if s.awaitingPeerKey {
 			if epoch == s.channel.KeyUsage().Epoch {
 				s.channel.ShortenRetiringOverlap(now.Add(rekeyOverlap))
@@ -368,15 +419,33 @@ func (s *Session) receive(wrapped []byte) error {
 			}
 		}
 		keepalive = data.IsKeepalive(packet)
+		fragmentOutcome := fragmentDelivered
 		// Some legacy peers also send bare encrypted keepalives.
 		if !keepalive && s.fragments != nil {
-			packet = s.fragments.open(wrapped, packet, epoch, s.packetMTU, now)
+			packet, fragmentOutcome = s.fragments.open(wrapped, packet, epoch, s.packetMTU, now)
+			switch fragmentOutcome {
+			case fragmentRejected:
+				s.fragmentRejectedDrops.Add(1)
+			case fragmentOverflow:
+				s.fragmentOverflowDrops.Add(1)
+			}
 			keepalive = data.IsKeepalive(packet)
 		}
-		validIP = len(packet) <= s.packetMTU && data.IsIP(packet) && !(s.info.Tunnel.BlockIPv6 && packet[0]>>4 == 6)
-		if keepalive || validIP {
+		if keepalive {
 			s.lastRecv = now
-			s.recordRekeyPeerDataLocked(epoch)
+		} else if fragmentOutcome != fragmentIncomplete && fragmentOutcome != fragmentRejected &&
+			fragmentOutcome != fragmentOverflow {
+			switch {
+			case len(packet) > s.packetMTU:
+				s.oversizedPayloadDrops.Add(1)
+			case !data.IsIP(packet):
+				s.invalidPayloadDrops.Add(1)
+			case s.info.Tunnel.BlockIPv6 && packet[0]>>4 == 6:
+				s.ipv6PolicyDrops.Add(1)
+			default:
+				validIP = true
+				s.lastRecv = now
+			}
 		}
 	}
 	due := err == nil && s.rekeyDueLocked()

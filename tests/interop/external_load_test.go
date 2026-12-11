@@ -145,9 +145,14 @@ func TestExternalNativeLoad(t *testing.T) {
 		runID = time.Now().UTC().Format("20060102T150405.000000000Z")
 	}
 	settings.runID = runID
+	dropSchema, err := loadDropCapability()
+	if err != nil {
+		t.Fatal(err)
+	}
 	metadata, err := json.MarshalIndent(map[string]any{
 		"schema":         1,
 		"run_id":         runID,
+		"drop_schema":    dropSchema,
 		"started_at":     time.Now().UTC().Format(time.RFC3339),
 		"go_version":     runtime.Version(),
 		"goos":           runtime.GOOS,

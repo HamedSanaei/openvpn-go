@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 import sys
 
-from check_native_load import check_payload
+from check_native_load import check_drop_counters, check_payload
 
 
 SCHEMA = 1
@@ -174,11 +174,18 @@ def validate_environment(environment: dict) -> dict:
     rekey = count(environment, "rekey_seconds", 3600)
     batch = count(environment, "batch", 8)
     pause = count(environment, "pause_us", 1_000_000)
+    if "drop_schema" not in environment:
+        drop_schema = None
+    else:
+        drop_schema = environment["drop_schema"]
+        if type(drop_schema) is not int or drop_schema not in (0, 1):
+            raise InvalidEvidence("invalid external drop_schema")
     if min(sessions, seconds, windows) < 1 or windows * seconds > 72 * 3600:
         raise InvalidEvidence("invalid external load settings")
     source(environment.get("source"))
     return {
         "run_id": run_id,
+        "drop_schema": drop_schema,
         "network": network,
         "echo_addr": endpoint(environment.get("echo_addr")),
         "workload": workload,
@@ -329,6 +336,10 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
                 check_payload(row, received, payload)
             except (KeyError, TypeError, ValueError) as error:
                 raise InvalidEvidence("payload accounting does not match the workload") from error
+        try:
+            check_drop_counters(row, settings["drop_schema"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise InvalidEvidence(f"drop accounting is invalid: {error}") from error
         aggregate["sent"] += sent
         aggregate["received"] += received
         aggregate["payload_bytes"] += payload
@@ -836,6 +847,10 @@ def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None) -> t
             "loss_ppm": loss_ppm,
         },
         "settings": {key: value for key, value in settings.items() if key != "source"},
+        "drop_evidence": {
+            "schema": settings["drop_schema"],
+            "coverage": "full" if settings["drop_schema"] == 1 else "legacy-unavailable",
+        },
         "source": settings["source"],
         "manifest": {
             "started_at": manifest["started_at"],

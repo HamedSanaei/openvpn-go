@@ -93,7 +93,12 @@ is still the identity verified by TLS.
 connection, recovery and traffic counters. Its active endpoint index refers
 to the original configured list, with `-1` when no session is active.
 Traffic counters count packets successfully forwarded and their plaintext
-byte totals in each direction.
+byte totals in each direction. `PacketDrops` covers packet-local MTU or
+invalid local input drops. `EarlyRekeyDrops` covers transition frames that
+expired, overflowed or were rejected. Additional receive-side fields separate
+authenticated invalid or oversized payloads, IPv6 policy rejection, fragment
+rejection/expiry/overflow and bounded control/transport discard reasons.
+Keepalive and ordinary incomplete-fragment traffic is not counted as a drop.
 
 `Events(afterSequence)` returns a copy of up to 64 recent events. Begin
 with sequence zero and use the last event's sequence to read newer

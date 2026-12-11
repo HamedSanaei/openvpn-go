@@ -43,23 +43,35 @@ type QueueStats struct {
 // Traffic counters count successfully forwarded IP packets and bytes.
 // Queue drop totals and high-water marks include a generation through teardown.
 type Stats struct {
-	State               ClientState
-	ActiveEndpointIndex int
-	ConnectedSince      time.Time
-	Attempts            uint64
-	AttemptFailures     uint64
-	Connections         uint64
-	Disconnects         uint64
-	Reconnects          uint64
-	PacketsSent         uint64
-	BytesSent           uint64
-	PacketsReceived     uint64
-	BytesReceived       uint64
-	PacketDrops         uint64     // packet-local MTU or invalid local input drops
-	CiphertextQueue     QueueStats // received DATA_V2 frames before authentication
-	InboundQueue        QueueStats // complete authenticated IP packets
-	EarlyRekeyDrops     uint64     // expired, overflowing or rejected transition frames
-	LastError           ErrorCode
+	State                 ClientState
+	ActiveEndpointIndex   int
+	ConnectedSince        time.Time
+	Attempts              uint64
+	AttemptFailures       uint64
+	Connections           uint64
+	Disconnects           uint64
+	Reconnects            uint64
+	PacketsSent           uint64
+	BytesSent             uint64
+	PacketsReceived       uint64
+	BytesReceived         uint64
+	PacketDrops           uint64     // packet-local MTU or invalid local input drops
+	InvalidPayloadDrops   uint64     // authenticated non-IP or malformed inner payloads
+	OversizedPayloadDrops uint64     // authenticated inner payloads above the tunnel MTU
+	IPv6PolicyDrops       uint64     // authenticated IPv6 payloads rejected by policy
+	FragmentRejectedDrops uint64     // rejected or malformed fragment records
+	FragmentExpiredDrops  uint64     // fragment sets expired or retired before completion
+	FragmentOverflowDrops uint64     // fragment sets rejected at the pending-set limit
+	ControlLaneOverflow   uint64     // UDP control-lane deliveries rejected while full
+	TransportShortBuffer  uint64     // transport datagrams discarded by a short buffer
+	TransportOversize     uint64     // transport datagrams above the configured limit
+	TransportEmpty        uint64     // empty transport datagrams
+	MalformedHeader       uint64     // packets with an unparseable header
+	UnexpectedDataFormat  uint64     // DATA_V1/DATA_V2 opcode mismatch
+	CiphertextQueue       QueueStats // received DATA_V2 frames before authentication
+	InboundQueue          QueueStats // complete authenticated IP packets
+	EarlyRekeyDrops       uint64     // expired, overflowing or rejected transition frames
+	LastError             ErrorCode
 }
 
 // Stats returns an aggregate snapshot. ActiveEndpointIndex is -1 without a
@@ -84,6 +96,7 @@ func (c *Client) Stats() Stats {
 		mergeQueue(&stats.CiphertextQueue, raw)
 		mergeQueue(&stats.InboundQueue, inbound)
 		stats.EarlyRekeyDrops += earlyRekeyDrops(tracked)
+		addReceiveDrops(&stats, receiveDrops(tracked))
 	}
 	stats.PacketsSent, stats.BytesSent = c.sent.Load()
 	stats.PacketsReceived, stats.BytesReceived = c.recv.Load()
@@ -192,7 +205,8 @@ type RekeyReport struct {
 	KeyID         uint8  `json:"key_id"`
 	PeerInitiated bool   `json:"peer_initiated"`
 	KeyUsage      bool   `json:"key_usage_triggered,omitempty"`
-	// PeerDataReceived is set after an authenticated packet arrives on this key.
+	// PeerDataReceived is set after an authenticated packet confirms peer-key
+	// activation. It does not imply the inner payload was valid or delivered.
 	PeerDataReceived bool          `json:"peer_data_received,omitempty"`
 	Started          time.Time     `json:"started"`
 	Duration         time.Duration `json:"duration_ns"`
@@ -277,6 +291,7 @@ func (c *Client) finishGeneration(active *connection, code ErrorCode) {
 	mergeQueue(&c.stats.CiphertextQueue, raw)
 	mergeQueue(&c.stats.InboundQueue, inbound)
 	c.stats.EarlyRekeyDrops += earlyRekeyDrops(active)
+	addReceiveDrops(&c.stats, receiveDrops(active))
 	if c.closing == active {
 		c.closing = nil
 	}
@@ -334,6 +349,28 @@ func earlyRekeyDrops(active *connection) uint64 {
 		return reporter.EarlyRekeyDrops()
 	}
 	return 0
+}
+
+func receiveDrops(active *connection) session.DropStats {
+	if reporter, ok := active.link.(interface{ DropStats() session.DropStats }); ok {
+		return reporter.DropStats()
+	}
+	return session.DropStats{}
+}
+
+func addReceiveDrops(dst *Stats, drops session.DropStats) {
+	dst.InvalidPayloadDrops += drops.InvalidPayloadDrops
+	dst.OversizedPayloadDrops += drops.OversizedPayloadDrops
+	dst.IPv6PolicyDrops += drops.IPv6PolicyDrops
+	dst.FragmentRejectedDrops += drops.FragmentRejectedDrops
+	dst.FragmentExpiredDrops += drops.FragmentExpiredDrops
+	dst.FragmentOverflowDrops += drops.FragmentOverflowDrops
+	dst.ControlLaneOverflow += drops.ControlLaneOverflow
+	dst.TransportShortBuffer += drops.TransportShortBuffer
+	dst.TransportOversize += drops.TransportOversize
+	dst.TransportEmpty += drops.TransportEmpty
+	dst.MalformedHeader += drops.MalformedHeader
+	dst.UnexpectedDataFormat += drops.UnexpectedDataFormat
 }
 
 func (c *Client) stateSnapshot() ClientState {

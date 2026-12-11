@@ -107,4 +107,49 @@ func TestAuthenticatedKeepaliveAndInvalidData(t *testing.T) {
 	if stats := s.inboundQueue.Stats(); stats.Dropped != 2 || stats.HighWater != 1 {
 		t.Fatalf("authenticated inbound drops = %+v", stats)
 	}
+	drops := s.DropStats()
+	if drops.InvalidPayloadDrops != 1 || drops.OversizedPayloadDrops != 1 ||
+		drops.IPv6PolicyDrops != 0 || drops.FragmentRejectedDrops != 0 ||
+		drops.FragmentExpiredDrops != 0 || drops.FragmentOverflowDrops != 0 {
+		t.Fatalf("authenticated payload drop accounting = %+v", drops)
+	}
+}
+
+func TestIPv6PolicyDropAccounting(t *testing.T) {
+	keys, err := crypt.ExportDataKeys(func(_ string, _ []byte, size int) ([]byte, error) {
+		return make([]byte, size), nil
+	}, crypt.AES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	channel, err := data.NewChannel(0, true, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys.Send, keys.Receive = keys.Receive, keys.Send
+	peer, err := data.NewChannel(0, true, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{
+		channel: channel, inbound: make(chan []byte, 1), rotate: make(chan struct{}, 1),
+		info:      tlscontrol.Negotiation{Tunnel: tunnel.Configuration{BlockIPv6: true}},
+		packetMTU: 1280, opts: Options{MaxPacketSize: 1400, TunnelMTU: 1280},
+	}
+	ipv6 := make([]byte, 40)
+	ipv6[0] = 0x60
+	binary.BigEndian.PutUint16(ipv6[4:6], 0)
+	frame, err := peer.Seal(ipv6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.receive(frame); err != nil {
+		t.Fatal(err)
+	}
+	if drops := s.DropStats(); drops.IPv6PolicyDrops != 1 {
+		t.Fatalf("IPv6 policy drops = %+v", drops)
+	}
+	if !s.lastRecv.IsZero() || len(s.inbound) != 0 {
+		t.Fatal("blocked IPv6 payload refreshed liveness or was delivered")
+	}
 }

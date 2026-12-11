@@ -1,0 +1,53 @@
+name: Feature proposal
+description: Propose a focused capability, compatibility improvement or observability change.
+title: "[feature] "
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not include VPN credentials, private keys, unredacted profiles or real customer traffic.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What concrete user or engineering problem should this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed change
+      description: Describe the smallest useful behavior and which existing interfaces it reuses.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Include whether existing API, documentation or adapters already cover the need.
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and security impact
+      description: Public API, TLS/authentication, replay, rekey, reconnect, TCP/UDP, CGO and platform implications.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation plan
+      description: Deterministic tests, interoperability evidence and documentation changes.
+    validations:
+      required: true
+  - type: checkboxes
+    id: scope
+    attributes:
+      label: Scope check
+      options:
+        - label: This proposal does not request production infrastructure or secret material.
+          required: true
+        - label: I searched existing issues for a duplicate or related requirement.
+          required: true

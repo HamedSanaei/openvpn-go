@@ -33,7 +33,20 @@ The client queue snapshots retain each generation's drops and high-water
 marks through teardown. Drops accumulate across generations and the
 high-water mark is the maximum occupancy seen over the client's lifetime.
 `Stats.EarlyRekeyDrops` separately counts expired, rejected or overflowing
-ciphertext held while a replacement receive key was pending.
+ciphertext held while a replacement receive key was pending. Reports with
+`drop_schema: 1` also contain per-window deltas for authenticated invalid,
+oversized and IPv6-policy payloads, rejected/expired/overflowing fragment
+state, early-rekey drops and client-local packet drops. The same schema also
+reports UDP control-lane overflow and transport datagrams discarded for short
+buffer, oversize, empty datagram, malformed header or unexpected DATA_V1/DATA_V2
+format. Keepalives, ordinary incomplete fragment assembly and intentional
+stale-key/control traffic are not drops. New native reports write a
+`metrics.jsonl.drop-schema.json` capability marker, and external environment
+metadata records the same schema. Historical reports without a marker remain
+readable as legacy evidence. Mixed or schema-less rows carrying new fields are
+rejected, as are missing reset counts, nonzero unexpected drops and counter
+resets. A legacy/full comparison reports its coverage explicitly and is not
+labelled as a full drop qualification.
 RTT percentiles are upper bounds from fixed histogram buckets. CPU
 includes the Go client, echo and load generator in the driver process.
 The Community peer runs in a separate process. Use separate profiles and

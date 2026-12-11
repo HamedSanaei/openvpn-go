@@ -42,6 +42,11 @@ class NativeLoadGateTest(unittest.TestCase):
         (directory / "metrics.jsonl").write_text("".join(
             json.dumps(dict(sample, window=i)) + "\n" for i in range(1, count + 1)
         ))
+        marker = directory / "metrics.jsonl.drop-schema.json"
+        if "drop_schema" in sample:
+            marker.write_text(json.dumps({"schema": sample["drop_schema"]}))
+        elif marker.exists():
+            marker.unlink()
 
     def run_gate(self, *options):
         return subprocess.run([
@@ -158,6 +163,87 @@ class NativeLoadGateTest(unittest.TestCase):
         self.assertIn("candidate window 2 loss 500000 ppm exceeds 2000 ppm", hard.stderr)
         report = json.loads(hard.stdout)["candidate"]["loss_ppm"]
         self.assertEqual((report["median"], report["max"], report["worst_window"]), (1000, 500000, 2))
+
+    def test_new_drop_schema_requires_complete_zero_counters(self):
+        fields = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+                  "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+                  "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer", "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
+        for directory in (self.baseline, self.candidate):
+            self.write_samples(directory, drop_schema=1, drop_resets=0, **{field: 0 for field in fields})
+        self.assertEqual(self.run_gate().returncode, 0)
+        self.write_samples(self.candidate, drop_schema=1, drop_resets=0, invalid_payload_drops=1,
+                           **{field: 0 for field in fields if field != "invalid_payload_drops"})
+        self.assertIn("unexpected packet drops", self.run_gate().stderr)
+        self.write_samples(self.candidate, drop_schema=1, drop_resets=1,
+                           **{field: 0 for field in fields})
+        self.assertIn("counter reset", self.run_gate().stderr)
+
+    def test_drop_schema_marker_is_fail_closed(self):
+        fields = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+                  "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+                  "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer",
+                  "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
+        for directory in (self.baseline, self.candidate):
+            self.write_samples(directory, drop_schema=1, drop_resets=0, **{field: 0 for field in fields})
+        self.assertEqual(self.run_gate().returncode, 0)
+        (self.candidate / "metrics.jsonl.drop-schema.json").unlink()
+        self.assertIn("explicit run-level schema", self.run_gate().stderr)
+        (self.candidate / "metrics.jsonl.drop-schema.json").write_text(json.dumps({"schema": 2}))
+        self.assertIn("drop-schema marker", self.run_gate().stderr)
+        (self.candidate / "metrics.jsonl.drop-schema.json").write_text(json.dumps({"schema": 0}))
+        path = self.candidate / "metrics.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        for row in rows:
+            row["drop_schema"] = 0
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertIn("legacy drop schema", self.run_gate().stderr)
+        for directory in (self.baseline, self.candidate):
+            self.write_samples(directory, drop_schema=1, drop_resets=0, **{field: 0 for field in fields})
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[0].pop("drop_resets")
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertIn("missing drop_resets", self.run_gate().stderr)
+
+        for directory in (self.baseline, self.candidate):
+            self.write_samples(directory, drop_schema=0)
+        (self.candidate / "metrics.jsonl.drop-schema.json").unlink()
+        self.assertIn("explicit run-level schema", self.run_gate().stderr)
+        self.write_samples(self.baseline, drop_schema=1, drop_resets=0, **{field: 0 for field in fields})
+        self.write_samples(self.candidate, drop_schema=1, drop_resets=0, **{field: 0 for field in fields})
+        for bad in (True, 1.0, "1", None, 99):
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[0]["drop_schema"] = bad
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertIn("invalid row drop_schema", self.run_gate().stderr)
+
+    def test_historical_baseline_can_compare_common_metrics(self):
+        fields = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+                  "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+                  "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer",
+                  "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
+        self.write_samples(self.baseline, drop_schema=0)
+        self.write_samples(self.candidate, drop_schema=1, drop_resets=0, **{field: 0 for field in fields})
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["candidate"]["drop_evidence"]["coverage"], "full")
+        self.assertEqual(json.loads(result.stdout)["baseline"]["drop_evidence"]["coverage"], "legacy-unavailable")
+
+    def test_historical_samples_without_drop_schema_remain_compatible(self):
+        self.assertEqual(self.run_gate().returncode, 0)
+        for directory in (self.baseline, self.candidate):
+            self.write_samples(directory, drop_schema=1, drop_resets=0,
+                               **{field: 0 for field in (
+                                   "early_rekey_drops", "packet_drops", "invalid_payload_drops",
+                                   "oversized_payload_drops", "ipv6_policy_drops",
+                                   "fragment_rejected_drops", "fragment_expired_drops",
+                                   "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer", "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")})
+            path = directory / "metrics.jsonl"
+            rows = [json.loads(line) for line in path.read_text().splitlines()]
+            rows[0].pop("invalid_payload_drops")
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertIn("invalid_payload_drops", self.run_gate().stderr)
+            rows[0]["invalid_payload_drops"] = 0
+            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
     def test_window_loss_boundary_and_unequal_packet_counts(self):
         self.set_sent_counts(self.baseline, 999, 1000, 1000)

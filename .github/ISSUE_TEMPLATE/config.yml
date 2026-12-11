@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/HamedSanaei/openvpn-go/security/advisories/new
+    about: Use the private security advisory path. Do not post secrets in a public issue.
+  - name: Contribution and test guide
+    url: https://github.com/HamedSanaei/openvpn-go/blob/main/CONTRIBUTING.md
+    about: Local setup, pinned Go version, formatting, tests, race checks and review expectations.
+  - name: Architecture and profile documentation
+    url: https://github.com/HamedSanaei/openvpn-go/tree/main/docs
+    about: Read the public API, lifecycle, profile and security documentation before filing.
