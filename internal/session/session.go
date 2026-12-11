@@ -19,9 +19,20 @@ import (
 )
 
 const (
-	rekeyOverlap  = 30 * time.Second
-	writeDeadline = 5 * time.Second
+	rekeyOverlap     = 30 * time.Second
+	writeDeadline    = 5 * time.Second
+	defaultTunnelMTU = 1500
 )
+
+func effectiveTunnelMTU(mtu int, configured bool, pushed int) int {
+	if pushed != 0 {
+		return min(mtu, pushed)
+	}
+	if !configured {
+		return min(mtu, defaultTunnelMTU)
+	}
+	return mtu
+}
 
 var ErrRekey = errors.New("OpenVPN data rekey failed")
 
@@ -107,8 +118,11 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 	if err != nil {
 		return nil, err
 	}
-	if opts.TunnelMTU != 0 || mtu < 1500 {
+	configuredMTU := opts.TunnelMTU != 0
+	if configuredMTU || mtu < defaultTunnelMTU {
 		opts.TLS.TunnelMTU = mtu
+	} else {
+		opts.TLS.TunnelMTU = defaultTunnelMTU
 	}
 	mux, err := control.NewMuxForDataFormat(raw, opts.Protection, frameLimit, udp, opts.ReceiveQueueSize, opts.TLS.FixedDataV1)
 	if err != nil {
@@ -135,12 +149,8 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 		return nil, err
 	}
 	observability.Enter(ctx, observability.PhaseDataSetup)
-	if link.Info.Tunnel.MTU != 0 {
-		mtu = min(mtu, int(link.Info.Tunnel.MTU))
-	}
-	if link.Info.Tunnel.MTU != 0 || opts.TunnelMTU != 0 || fragments != nil {
-		link.Info.Tunnel.MTU = uint16(mtu)
-	}
+	mtu = effectiveTunnelMTU(mtu, configuredMTU, int(link.Info.Tunnel.MTU))
+	link.Info.Tunnel.MTU = uint16(mtu)
 	if link.Info.Tunnel.IPv6.IsValid() && mtu < 1280 {
 		return nil, tlscontrol.ErrNegotiation
 	}

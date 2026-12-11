@@ -378,7 +378,7 @@ func TestNativeUDPFrameLimitInAuthenticatedMTU(t *testing.T) {
 		push  string
 		want  int
 	}{
-		{"implicit", 0, "", 65507 - 24},
+		{"implicit", 0, "", 1500},
 		{"local", 1800, "", 1800},
 		{"pushed", 0, "tun-mtu 1600", 1600},
 		{"combined", 1500, "tun-mtu 1600", 1500},
@@ -403,7 +403,7 @@ func TestNativeUDPFrameLimitInAuthenticatedMTU(t *testing.T) {
 			if !ok || info.MaxTunnelPacketSize != tc.want {
 				t.Fatalf("published packet ceiling = %d, want %d", info.MaxTunnelPacketSize, tc.want)
 			}
-			if (tc.local != 0 || tc.push != "") && int(info.Tunnel.MTU) != tc.want {
+			if int(info.Tunnel.MTU) != tc.want {
 				t.Fatalf("published tunnel MTU = %d, want %d", info.Tunnel.MTU, tc.want)
 			}
 			roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("native UDP frame budget"))
