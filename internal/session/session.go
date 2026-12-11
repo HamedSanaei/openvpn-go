@@ -356,6 +356,9 @@ func (s *Session) receive(wrapped []byte) error {
 	packet, epoch, err := s.channel.OpenOwned(wrapped, now)
 	keepalive, validIP := false, false
 	if err == nil {
+		// Authentication on the current key is the peer-key activation signal.
+		// Inner payload validity only controls liveness and delivery.
+		s.recordRekeyPeerDataLocked(epoch)
 		if s.awaitingPeerKey {
 			if epoch == s.channel.KeyUsage().Epoch {
 				s.channel.ShortenRetiringOverlap(now.Add(rekeyOverlap))
@@ -376,7 +379,6 @@ func (s *Session) receive(wrapped []byte) error {
 		validIP = len(packet) <= s.packetMTU && data.IsIP(packet) && !(s.info.Tunnel.BlockIPv6 && packet[0]>>4 == 6)
 		if keepalive || validIP {
 			s.lastRecv = now
-			s.recordRekeyPeerDataLocked(epoch)
 		}
 	}
 	due := err == nil && s.rekeyDueLocked()

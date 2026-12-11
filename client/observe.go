@@ -192,7 +192,8 @@ type RekeyReport struct {
 	KeyID         uint8  `json:"key_id"`
 	PeerInitiated bool   `json:"peer_initiated"`
 	KeyUsage      bool   `json:"key_usage_triggered,omitempty"`
-	// PeerDataReceived is set after an authenticated packet arrives on this key.
+	// PeerDataReceived is set after an authenticated packet confirms peer-key
+	// activation. It does not imply the inner payload was valid or delivered.
 	PeerDataReceived bool          `json:"peer_data_received,omitempty"`
 	Started          time.Time     `json:"started"`
 	Duration         time.Duration `json:"duration_ns"`
