@@ -250,4 +250,9 @@ make audit
 
 Start with docs/PROJECT_PLAN.md, then docs/REQUIREMENTS.md, docs/ARCHITECTURE.md, docs/SECURITY_MODEL.md, docs/INDEPENDENT_AUDIT_PLAN.md, docs/CLEAN_ROOM.md and docs/MILESTONES.md.
 
+Launch materials and research are drafts pending release approval:
+[technical announcement draft](docs/ANNOUNCEMENT.md),
+[independent implementation research](docs/RESEARCH_GO_OPENVPN.md) and
+[proposed repository metadata](docs/REPOSITORY_METADATA.md).
+
 [Protocol feature ledger](docs/FEATURE_LEDGER.md) · [Stress and comparative resource evidence](docs/RESOURCE_EVIDENCE.md)
