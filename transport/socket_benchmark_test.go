@@ -53,6 +53,7 @@ func BenchmarkSocketEcho(b *testing.B) {
 						if !started.IsZero() {
 							latency[samples%len(latency)] = time.Since(started)
 							samples++
+							started = time.Time{}
 						}
 					}
 					reportEchoLatency(b, latency[:min(samples, len(latency))])
@@ -63,6 +64,9 @@ func BenchmarkSocketEcho(b *testing.B) {
 }
 
 func reportEchoLatency(b *testing.B, samples []time.Duration) {
+	if len(samples) == 0 {
+		b.Fatal("benchmark did not collect a latency sample")
+	}
 	slices.Sort(samples)
 	for _, percentile := range []int{50, 95, 99} {
 		index := (len(samples)*percentile + 99) / 100
@@ -114,6 +118,7 @@ func BenchmarkTCPFrameWrites(b *testing.B) {
 					if !started.IsZero() {
 						latency[samples%len(latency)] = time.Since(started)
 						samples++
+						started = time.Time{}
 					}
 				}
 				reportEchoLatency(b, latency[:min(samples, len(latency))])

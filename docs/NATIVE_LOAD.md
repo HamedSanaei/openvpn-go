@@ -44,9 +44,23 @@ stale-key/control traffic are not drops. New native reports write a
 `metrics.jsonl.drop-schema.json` capability marker, and external environment
 metadata records the same schema. Historical reports without a marker remain
 readable as legacy evidence. Mixed or schema-less rows carrying new fields are
-rejected, as are missing reset counts, nonzero unexpected drops and counter
-resets. A legacy/full comparison reports its coverage explicitly and is not
-labelled as a full drop qualification.
+rejected, as are missing reset counts, nonzero unexpected drops, nonzero queue
+drops and counter resets. A legacy/full comparison reports its coverage
+explicitly and is not labelled as a full drop qualification. The injected
+early-rekey, packet-local and queue-drop cases are covered by deterministic
+gate tests.
+`stage_schema: 1` rows add packet-stage evidence for application write
+acceptance (`write_accepted`, equal to `sent`), write/read deadline exits,
+cancellation, unmatched or duplicate replies, pending-cap rejections,
+successful data-path forwarding (`transport_writes`), delivery to the
+application (`delivered_to_application`) and traffic-counter resets. Authenticated
+receive before queueing and payload validation is not separately instrumented;
+the row reports delivery, while rejected authenticated payloads stay in the
+reason counters. `transport_writes` is a client data-path count, not a syscall
+or datagram count. Rows without `stage_schema` remain readable as legacy
+evidence; the gate never substitutes zero for a missing historical counter.
+The pending cap remains 1,024 retained requests per tunnel, and any cap hit
+fails the warmup or measured window.
 RTT percentiles are upper bounds from fixed histogram buckets. CPU
 includes the Go client, echo and load generator in the driver process.
 The Community peer runs in a separate process. Use separate profiles and
@@ -61,7 +75,7 @@ workload metadata, finite complete samples, variance, median goodput,
 CPU per Gbit, p99 and an operator-supplied loss ceiling. The optional
 workflow requires a dedicated `openvpn-native` runner. Regular CI checks
 allocation counts in `TestReusableDataAllocationBudget`.
-[Native workflow](../.github/workflows/native-load.yml) · [Comparison tool](../tools/check_native_load.py)
+[Native workflow](../.github/workflows/native-load.yml) · [Comparison tool](../tools/check_native_load.py) · [Benchmark protocol](PERFORMANCE_BENCHMARKS.md)
 
 Schema 2 compares the driver and peer scheduling policy, nice level, CPU
 affinity, effective cpuset and visible finite cgroup v2 CPU quotas. The
@@ -391,4 +405,4 @@ The native-load `recent_rekeys` field is now defined as the number of successful
 
 The external soak permits up to 2,000 measurement windows; the native comparison gate and local `TestNativeLoad` remain limited to 720. Use 1,440 windows of 60 seconds for a 24-hour external run with one-minute client-side samples. A 60-second warmup is additional to the 24-hour measurement period. For an authorized long run, set `OPENVPN_LOAD_ALLOW_LONG=1` and a sufficient `OPENVPN_LOAD_WALL_SECONDS`; keep the runner service limit above the wrapper limit. For a rekey soak, OPENVPN_LOAD_REKEY=60 exercises periodic key rotation during the run. The profile and JSONL output must remain outside Git and be stored with restrictive permissions.
 
-The harness also has a fixed lab-safety ceiling of 1,024 retained pending requests per tunnel. Reaching it stops that tunnel's offered workload, marks the window failed and preserves `sent == received + unmatched_after_drain`; it is not a packet-loss threshold or a capacity tuning value. A cap-hit warmup or measured window invalidates the run. Full bounded-pending/stage accounting remains issue #212.
+The harness also has a fixed lab-safety ceiling of 1,024 retained pending requests per tunnel. Reaching it stops that tunnel's offered workload, marks the window failed and preserves `sent == received + unmatched_after_drain`; it is not a packet-loss threshold or a capacity tuning value. A cap-hit warmup or measured window invalidates the run. `stage_schema: 1` reports acceptance, transport-write, delivery, deadline, cancellation, unmatched-reply and expired-pending counters; the gate rejects incomplete or mixed stage evidence, queue drops and counter resets.

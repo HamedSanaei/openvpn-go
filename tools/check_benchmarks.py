@@ -15,6 +15,7 @@ LIMITS = {
     "BenchmarkDiscardUnauthenticated": {"ns/op": 8000, "B/op": 1650, "allocs/op": 2},
     "BenchmarkIdleClient": {"ns/op": 150000, "B/op": 24576, "allocs/op": 185, "idle-B/client": 16384},
     "BenchmarkReconnect": {"ns/op": 5000000, "B/op": 4096, "allocs/op": 55},
+    "BenchmarkManagerStartStop": {"ns/op": 200000, "B/op": 32768, "allocs/op": 220},
 }
 
 

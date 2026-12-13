@@ -1,4 +1,4 @@
-.PHONY: fmt test race vet lint fuzz-smoke fuzz bench audit interop
+.PHONY: fmt test race vet lint fuzz-smoke fuzz bench bench-transport bench-evidence audit interop
 
 fmt:
 	go fmt ./...
@@ -22,7 +22,13 @@ fuzz:
 	FUZZ_TIME=1m sh tests/fuzz/run.sh
 
 bench:
-	go test ./client ./internal/data -run '^$$' -bench 'Benchmark(IdleClient|Reconnect|DataRoundTrip|DiscardUnauthenticated)$$' -benchmem -benchtime 500ms -count 3
+	go test ./client ./internal/data ./integrations/sessions -run '^$$' -bench 'Benchmark(IdleClient|Reconnect|DataRoundTrip|DiscardUnauthenticated|ManagerStartStop)$$' -benchmem -benchtime 500ms -count 3
+
+bench-transport:
+	go test ./transport -run '^$$' -bench 'Benchmark(SocketEcho|TCPFrameWrites|LinuxUDPBatch)$$' -benchmem -count 1
+
+bench-evidence:
+	go test ./tests/interop -run '^$$' -bench 'Benchmark(LoadReplyAccounting|DropSnapshot)$$' -benchmem -count 1
 
 audit:
 	python3 tools/release_audit.py --check docs/sbom.spdx.json
