@@ -111,6 +111,8 @@ def check_stage_counters(row):
     """Validate optional packet-stage evidence without inventing legacy zeroes."""
     if "queue_drops" in row and count(row, "queue_drops") != 0:
         raise ValueError("unexpected queue drops")
+    if "cap_hits" in row and count(row, "cap_hits", 1000) != 0:
+        raise ValueError("load harness pending safety ceiling reached")
     has_schema = "stage_schema" in row
     carries_fields = any(key in row for key in STAGE_FIELDS) or "stage_resets" in row
     if not has_schema:
@@ -142,8 +144,6 @@ def check_stage_counters(row):
     if count(row, "write_canceled") or count(row, "read_canceled"):
         raise ValueError("unexpected cancellation invalidated stage evidence")
     if count(row, "pending_cap_rejections") != 0:
-        raise ValueError("load harness pending safety ceiling reached")
-    if "cap_hits" in row and count(row, "cap_hits", 1000) != 0:
         raise ValueError("load harness pending safety ceiling reached")
     if "queue_drops" not in row:
         raise ValueError("missing queue_drops")

@@ -341,7 +341,7 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
             check_drop_counters(row, settings["drop_schema"])
             has_stage = check_stage_counters(row)
         except (KeyError, TypeError, ValueError) as error:
-            raise InvalidEvidence(f"drop accounting is invalid: {error}") from error
+            raise InvalidEvidence(f"drop or stage accounting is invalid: {error}") from error
         if stage_coverage is None:
             stage_coverage = has_stage
         elif stage_coverage != has_stage:

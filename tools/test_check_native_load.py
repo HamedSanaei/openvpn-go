@@ -277,6 +277,11 @@ class NativeLoadGateTest(unittest.TestCase):
         (self.baseline / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
         self.assertIn("mixed stage schema", self.run_gate().stderr)
 
+        for directory in (self.baseline, self.candidate):
+            self.write_samples(directory)
+        self.write_samples(self.candidate, cap_hits=1)
+        self.assertIn("pending safety ceiling", self.run_gate().stderr)
+
     def test_historical_baseline_can_compare_common_metrics(self):
         fields = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
                   "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
