@@ -77,6 +77,7 @@ type Lease struct {
 	result   client.ErrorCode
 	cleanup  CleanupStatus
 	final    client.Stats
+	finished bool
 }
 
 type Status struct {
@@ -217,6 +218,11 @@ func run(ctx context.Context, c *client.Client, open DeviceFactory) (result clie
 func (m *Manager) finish(lease *Lease, c *client.Client, result client.ErrorCode, cleanup CleanupStatus) {
 	lease.cancel()
 	lease.mu.Lock()
+	if lease.finished {
+		lease.mu.Unlock()
+		return
+	}
+	lease.finished = true
 	if c != nil {
 		lease.final = c.Stats()
 	}

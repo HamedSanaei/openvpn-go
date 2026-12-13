@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -575,10 +576,15 @@ func TestReservationReleaseExactlyOnceAcrossCycles(t *testing.T) {
 	if closes.Load() != cycles {
 		t.Fatalf("device closes = %d, want %d", closes.Load(), cycles)
 	}
-	// A duplicate completion must not release a shared reservation twice.
-	m.finish(last, nil, client.CodeTunnel, CleanupStatus{})
-	m.finish(last, nil, client.CodeTunnel, CleanupStatus{})
+	// A duplicate completion must not release a shared reservation twice or
+	// overwrite the completed status.
+	before := last.Status()
+	m.finish(last, nil, client.CodeCanceled, CleanupStatus{DeviceFailed: true})
+	m.finish(last, nil, client.CodeCanceled, CleanupStatus{DeviceFailed: true})
 	if usage := m.Usage(); usage != (Usage{}) {
 		t.Fatalf("duplicate completion changed usage: %+v", usage)
+	}
+	if after := last.Status(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("duplicate completion changed status: before=%+v after=%+v", before, after)
 	}
 }
