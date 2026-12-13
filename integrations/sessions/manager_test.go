@@ -3,9 +3,11 @@ package sessions
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"net"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -226,5 +228,357 @@ func TestQuotasIsolationAndCleanup(t *testing.T) {
 	m.Close()
 	if _, err := m.Start(t.Context(), "active", cfg, factory); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed: %v", err)
+	}
+}
+
+var errManagerTestStop = errors.New("manager test stop")
+
+func managerTestConfig(t *testing.T) client.Config {
+	t.Helper()
+	pki := testkit.NewPKI(t)
+	return client.Config{
+		Endpoints:        []client.Endpoint{{Host: "127.0.0.1"}},
+		ReceiveQueueSize: 4,
+		TLS:              &client.TLSConfig{CA: pki.CA, Certificate: pki.Client.Certificate, PrivateKey: pki.Client.PrivateKey},
+	}
+}
+
+func TestConcurrentAdmissionAtCapacity(t *testing.T) {
+	const capacity, attempts = 2, 8
+	m, err := New(Limits{Sessions: capacity, PacketBytes: capacity * transport.DefaultPacketSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cfg := managerTestConfig(t)
+	release := make(chan struct{})
+	factory := func(ctx context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil, errManagerTestStop
+	}
+	type result struct {
+		lease *Lease
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan result, attempts)
+	for index := range attempts {
+		go func() {
+			<-start
+			lease, err := m.Start(t.Context(), fmt.Sprintf("lease-%d", index), cfg, factory)
+			results <- result{lease, err}
+		}()
+	}
+	close(start)
+	var accepted []*Lease
+	capacityErrors := 0
+	for range attempts {
+		got := <-results
+		switch {
+		case got.err == nil:
+			accepted = append(accepted, got.lease)
+		case errors.Is(got.err, ErrCapacity):
+			capacityErrors++
+		default:
+			t.Fatalf("unexpected admission result: %v", got.err)
+		}
+	}
+	if len(accepted) != capacity || capacityErrors != attempts-capacity {
+		t.Fatalf("admissions = (%d accepted, %d capacity), want (%d, %d)",
+			len(accepted), capacityErrors, capacity, attempts-capacity)
+	}
+	if usage := m.Usage(); usage.Sessions != capacity || usage.PacketBytes != capacity*transport.DefaultPacketSize {
+		t.Fatalf("usage while capacity is reserved: %+v", usage)
+	}
+	close(release)
+	for _, lease := range accepted {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		if _, err := lease.Wait(ctx); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		cancel()
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("reservations remained after admission cleanup: %+v", usage)
+	}
+}
+
+func TestConcurrentDuplicateIdentifierReservesOnce(t *testing.T) {
+	m, err := New(Limits{Sessions: 4, PacketBytes: 4 * transport.DefaultPacketSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cfg := managerTestConfig(t)
+	release := make(chan struct{})
+	factory := func(ctx context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil, errManagerTestStop
+	}
+	const attempts = 8
+	type result struct {
+		lease *Lease
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan result, attempts)
+	for range attempts {
+		go func() {
+			<-start
+			lease, err := m.Start(t.Context(), "shared", cfg, factory)
+			results <- result{lease, err}
+		}()
+	}
+	close(start)
+	var accepted *Lease
+	duplicates := 0
+	for range attempts {
+		got := <-results
+		switch {
+		case got.err == nil:
+			if accepted != nil {
+				t.Fatal("duplicate identifier was admitted twice")
+			}
+			accepted = got.lease
+		case errors.Is(got.err, ErrDuplicate):
+			duplicates++
+		default:
+			t.Fatalf("unexpected duplicate admission result: %v", got.err)
+		}
+	}
+	if accepted == nil || duplicates != attempts-1 {
+		t.Fatalf("duplicate admissions = (accepted=%t, %d duplicate), want (true, %d)",
+			accepted != nil, duplicates, attempts-1)
+	}
+	if usage := m.Usage(); usage.Sessions != 1 || usage.PacketBytes != transport.DefaultPacketSize {
+		t.Fatalf("duplicate identifier bypassed reservations: %+v", usage)
+	}
+	close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := accepted.Wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("duplicate test retained reservations: %+v", usage)
+	}
+}
+
+func TestReservationBudgetExhaustionAndReuse(t *testing.T) {
+	cfg := managerTestConfig(t)
+	adapter := AdapterReservation{BufferBytes: 4096, FileDescriptors: 1}
+	reserved, err := leaseUsage(cfg, transport.DefaultPacketSize, adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name      string
+		limits    Limits
+		resources ResourceLimits
+	}{
+		{"packet bytes", Limits{Sessions: 2, PacketBytes: transport.DefaultPacketSize},
+			ResourceLimits{BufferBytes: 2 * reserved.BufferBytes, FileDescriptors: 2 * reserved.FileDescriptors}},
+		{"buffer bytes", Limits{Sessions: 2, PacketBytes: 2 * transport.DefaultPacketSize},
+			ResourceLimits{BufferBytes: reserved.BufferBytes, FileDescriptors: 2 * reserved.FileDescriptors}},
+		{"descriptors", Limits{Sessions: 2, PacketBytes: 2 * transport.DefaultPacketSize},
+			ResourceLimits{BufferBytes: 2 * reserved.BufferBytes, FileDescriptors: reserved.FileDescriptors}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			m, err := NewWithResources(test.limits, test.resources)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			release := make(chan struct{})
+			factory := func(ctx context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				return nil, nil, errManagerTestStop
+			}
+			lease, err := m.StartWithResources(t.Context(), "first", cfg, adapter, factory)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.StartWithResources(t.Context(), "second", cfg, adapter, factory); !errors.Is(err, ErrCapacity) {
+				t.Fatalf("second admission = %v, want capacity", err)
+			}
+			lease.Stop()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if status, err := lease.Wait(ctx); err != nil || status.Code != client.CodeCanceled {
+				t.Fatalf("first lease cleanup = (%+v, %v)", status, err)
+			}
+			second, err := m.StartWithResources(ctx, "second", cfg, adapter, factory)
+			if err != nil {
+				t.Fatalf("admission after cleanup: %v", err)
+			}
+			close(release)
+			if _, err := second.Wait(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if usage := m.Usage(); usage != (Usage{}) {
+				t.Fatalf("reservation budget test retained usage: %+v", usage)
+			}
+		})
+	}
+}
+
+func TestCancellationDuringInitializationReleasesReservation(t *testing.T) {
+	m, err := New(Limits{Sessions: 1, PacketBytes: transport.DefaultPacketSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cfg := managerTestConfig(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	entered := make(chan struct{})
+	factory := func(ctx context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		close(entered)
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	lease, err := m.Start(ctx, "cancel-init", cfg, factory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("device factory did not start")
+	}
+	cancel()
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer waitCancel()
+	if status, err := lease.Wait(waitCtx); err != nil || status.Code != client.CodeCanceled {
+		t.Fatalf("canceled initialization = (%+v, %v)", status, err)
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("cancellation retained reservations: %+v", usage)
+	}
+	closedCtx, closedCancel := context.WithCancel(t.Context())
+	closedCancel()
+	if _, err := m.Start(closedCtx, "already-canceled", cfg, factory); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled start = %v", err)
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("pre-canceled start retained reservations: %+v", usage)
+	}
+}
+
+func TestConcurrentStopWaitAndManagerClose(t *testing.T) {
+	const leases = 8
+	m, err := New(Limits{Sessions: leases, PacketBytes: leases * transport.DefaultPacketSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := managerTestConfig(t)
+	entered := make(chan struct{}, leases)
+	factory := func(ctx context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		entered <- struct{}{}
+		<-ctx.Done()
+		return nil, nil, ctx.Err()
+	}
+	handles := make([]*Lease, leases)
+	for index := range handles {
+		handles[index], err = m.Start(t.Context(), fmt.Sprintf("stop-%d", index), cfg, factory)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range handles {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("device factory did not start")
+		}
+	}
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer waitCancel()
+	var workers sync.WaitGroup
+	results := make(chan error, len(handles)*2+2)
+	for _, lease := range handles {
+		workers.Go(func() {
+			lease.Stop()
+			lease.Stop()
+			_, err := lease.Wait(waitCtx)
+			results <- err
+		})
+		workers.Go(func() {
+			lease.Stop()
+			results <- nil
+		})
+	}
+	for range 2 {
+		workers.Go(func() {
+			m.Close()
+			results <- nil
+		})
+	}
+	workers.Wait()
+	close(results)
+	for err := range results {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("concurrent shutdown retained reservations: %+v", usage)
+	}
+	for _, lease := range handles {
+		status := lease.Status()
+		if !status.Done || status.Code != client.CodeCanceled {
+			t.Fatalf("lease status after concurrent shutdown: %+v", status)
+		}
+	}
+}
+
+func TestReservationReleaseExactlyOnceAcrossCycles(t *testing.T) {
+	m, err := New(Limits{Sessions: 1, PacketBytes: transport.DefaultPacketSize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	cfg := managerTestConfig(t)
+	var closes atomic.Int32
+	factory := func(context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		device, _ := testkit.PacketPipe(1, 64)
+		return trackedDevice{device, &closes}, nil, errManagerTestStop
+	}
+	const cycles = 32
+	var last *Lease
+	for range cycles {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		lease, err := m.Start(ctx, "reuse", cfg, factory)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		status, err := lease.Wait(ctx)
+		cancel()
+		if err != nil || status.Code != client.CodeTunnel {
+			t.Fatalf("cycle lease cleanup = (%+v, %v)", status, err)
+		}
+		if usage := m.Usage(); usage != (Usage{}) {
+			t.Fatalf("cycle retained reservations: %+v", usage)
+		}
+		last = lease
+	}
+	if closes.Load() != cycles {
+		t.Fatalf("device closes = %d, want %d", closes.Load(), cycles)
+	}
+	// A duplicate completion must not release a shared reservation twice.
+	m.finish(last, nil, client.CodeTunnel, CleanupStatus{})
+	m.finish(last, nil, client.CodeTunnel, CleanupStatus{})
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("duplicate completion changed usage: %+v", usage)
 	}
 }

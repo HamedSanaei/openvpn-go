@@ -30,8 +30,10 @@ type Limits struct {
 }
 
 // ResourceLimits caps estimated packet-buffer bytes and optionally file
-// descriptors. TLS, kernel sockets, stacks and other heap are outside this
-// estimate. One descriptor is reserved for each transport.
+// descriptors. BufferBytes is a declared bounded-buffer reservation, not total
+// process memory: TLS state, kernel socket buffers, goroutine stacks, cipher
+// state and runtime heap are outside it. One descriptor is reserved for each
+// transport.
 type ResourceLimits struct {
 	BufferBytes     int64
 	FileDescriptors int
@@ -220,6 +222,14 @@ func (m *Manager) finish(lease *Lease, c *client.Client, result client.ErrorCode
 	}
 	lease.client, lease.result, lease.cleanup = nil, result, cleanup
 	m.mu.Lock()
+	// A lease is registered once and removed once. Keep the release idempotent
+	// so a duplicate completion cannot underflow a shared reservation or close
+	// a reused identifier's channel.
+	if m.leases[lease.id] != lease {
+		m.mu.Unlock()
+		lease.mu.Unlock()
+		return
+	}
 	delete(m.leases, lease.id)
 	m.usage.PacketBytes -= lease.reserved.PacketBytes
 	m.usage.BufferBytes -= lease.reserved.BufferBytes
