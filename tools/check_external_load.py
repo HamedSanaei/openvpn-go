@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 import sys
 
-from check_native_load import check_drop_counters, check_payload
+from check_native_load import check_drop_counters, check_payload, check_stage_counters
 
 
 SCHEMA = 1
@@ -253,6 +253,7 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
     previous_finish = None
     previous_client = {}
     client_resets = set()
+    stage_coverage = None
     for index, row in enumerate(rows, 1):
         if count(row, "window", 2000) != index:
             raise InvalidEvidence("non-consecutive window set")
@@ -338,8 +339,13 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
                 raise InvalidEvidence("payload accounting does not match the workload") from error
         try:
             check_drop_counters(row, settings["drop_schema"])
+            has_stage = check_stage_counters(row)
         except (KeyError, TypeError, ValueError) as error:
             raise InvalidEvidence(f"drop accounting is invalid: {error}") from error
+        if stage_coverage is None:
+            stage_coverage = has_stage
+        elif stage_coverage != has_stage:
+            raise InvalidEvidence("mixed stage schema")
         aggregate["sent"] += sent
         aggregate["received"] += received
         aggregate["payload_bytes"] += payload
@@ -354,6 +360,10 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         first, last = count(rows[0], key), count(rows[-1], key)
         aggregate[key] = last - first if key not in client_resets else None
     aggregate["client_counter_scope"] = "first-to-last observed; no pre-run baseline"
+    aggregate["stage_evidence"] = {
+        "schema": 1 if stage_coverage else None,
+        "coverage": "full" if stage_coverage else "legacy-unavailable",
+    }
     return rows, aggregate
 
 

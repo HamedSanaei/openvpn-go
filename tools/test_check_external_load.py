@@ -28,6 +28,22 @@ def iso(value):
     return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+STAGE_FIELDS = ("write_accepted", "write_deadline_exits", "write_canceled", "write_errors",
+                "read_deadline_exits", "drain_deadline_exits", "read_canceled", "read_errors",
+                "unmatched_responses", "pending_cap_rejections", "transport_writes",
+                "delivered_to_application")
+
+
+def stage_fields(sent=1000, received=999):
+    return {
+        "stage_schema": 1, "stage_resets": 0, "write_accepted": sent,
+        "write_deadline_exits": 0, "write_canceled": 0, "write_errors": 0,
+        "read_deadline_exits": 0, "drain_deadline_exits": 0, "read_canceled": 0,
+        "read_errors": 0, "unmatched_responses": 0, "pending_cap_rejections": 0,
+        "transport_writes": sent, "delivered_to_application": received,
+    }
+
+
 class ExternalLoadGateTest(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -600,6 +616,46 @@ class ExternalLoadGateTest(unittest.TestCase):
 
         self.write_case()
         self.assertEqual(self.run_gate().returncode, 0)
+
+    def test_stage_schema_and_injected_harness_failures(self):
+        self.rewrite_rows(lambda row: row.update(**stage_fields()))
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["aggregate"]["stage_evidence"]["coverage"], "full")
+
+        updates = stage_fields()
+        updates.pop("write_errors")
+        self.write_case()
+        self.rewrite_rows(lambda row: row.update(**updates))
+        self.assertIn("missing write_errors", self.run_gate().stdout)
+
+        self.write_case()
+        updates = stage_fields()
+        updates.pop("stage_schema")
+        self.rewrite_rows(lambda row: row.update(**updates))
+        self.assertIn("explicit row stage_schema", self.run_gate().stdout)
+
+        for field, value in (("write_accepted", 999), ("unmatched_after_drain", 0),
+                             ("write_errors", 1), ("read_errors", 1),
+                             ("pending_cap_rejections", 1), ("stage_resets", 1), ("cap_hits", 1)):
+            with self.subTest(field=field):
+                self.write_case()
+                updates = stage_fields()
+                updates[field] = value
+                self.rewrite_rows(lambda row: row.update(**updates))
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+
+        self.write_case()
+        self.rewrite_rows(lambda row: row.update(**stage_fields()))
+        path = self.root / "metrics.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        rows[0] = {key: value for key, value in rows[0].items()
+                   if key not in ("stage_schema", "stage_resets", *STAGE_FIELDS)}
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.assertIn("mixed stage schema", self.run_gate().stdout)
 
     def test_source_mismatch_and_dirty_tree_are_invalid(self):
         self.rewrite_json("metrics.jsonl.environment.json", source=dict(SOURCE, dirty=True))

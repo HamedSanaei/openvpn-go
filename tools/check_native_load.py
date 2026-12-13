@@ -14,6 +14,10 @@ DROP_FIELDS = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "ov
                "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
                "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer",
                "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
+STAGE_FIELDS = ("write_accepted", "write_deadline_exits", "write_canceled", "write_errors",
+                "read_deadline_exits", "drain_deadline_exits", "read_canceled", "read_errors",
+                "unmatched_responses", "pending_cap_rejections", "transport_writes",
+                "delivered_to_application")
 
 
 def count(row, key, maximum=(1 << 64) - 1):
@@ -103,6 +107,47 @@ def check_drop_counters(row, schema):
         raise ValueError("unexpected packet drops: " + ", ".join(nonzero))
 
 
+def check_stage_counters(row):
+    """Validate optional packet-stage evidence without inventing legacy zeroes."""
+    has_schema = "stage_schema" in row
+    carries_fields = any(key in row for key in STAGE_FIELDS) or "stage_resets" in row
+    if not has_schema:
+        if carries_fields:
+            raise ValueError("stage evidence requires an explicit row stage_schema")
+        return False
+    if type(row["stage_schema"]) is not int or row["stage_schema"] != 1:
+        raise ValueError("invalid stage_schema")
+    if "stage_resets" not in row:
+        raise ValueError("missing stage_resets")
+    for key in STAGE_FIELDS:
+        if key not in row:
+            raise ValueError(f"missing {key}")
+        count(row, key)
+    if count(row, "stage_resets", 1 << 31) != 0:
+        raise ValueError("traffic counter reset invalidated stage evidence")
+    sent = count(row, "sent")
+    received = count(row, "received")
+    if count(row, "write_accepted") != sent:
+        raise ValueError("write_accepted does not match sent")
+    if "unmatched_after_drain" not in row:
+        raise ValueError("missing unmatched_after_drain")
+    if sent != received + count(row, "unmatched_after_drain"):
+        raise ValueError("sent does not equal received plus unmatched-after-drain")
+    if count(row, "late_responses") > received:
+        raise ValueError("late response count exceeds received replies")
+    if count(row, "write_errors") or count(row, "read_errors"):
+        raise ValueError("harness I/O errors invalidate stage evidence")
+    if count(row, "write_canceled") or count(row, "read_canceled"):
+        raise ValueError("unexpected cancellation invalidated stage evidence")
+    if count(row, "pending_cap_rejections") != 0:
+        raise ValueError("load harness pending safety ceiling reached")
+    if "cap_hits" in row and count(row, "cap_hits", 1000) != 0:
+        raise ValueError("load harness pending safety ceiling reached")
+    if "queue_drops" not in row:
+        raise ValueError("missing queue_drops")
+    return True
+
+
 def report(directory, *, require_fds=False):
     environment = json.loads((directory / "environment.json").read_text())
     if environment.get("schema") != 2:
@@ -124,6 +169,7 @@ def report(directory, *, require_fds=False):
         return value
 
     samples = {}
+    stage_coverage = None
     for window, row in enumerate(rows, 1):
         if count(row, "window", 720) != window or settings(row) != workload:
             raise ValueError("non-consecutive or inconsistent windows")
@@ -137,6 +183,11 @@ def report(directory, *, require_fds=False):
             raise ValueError("incomplete window, failed tunnel or missing measurement")
         check_payload(row, received, octets)
         check_drop_counters(row, schema)
+        has_stage = check_stage_counters(row)
+        if stage_coverage is None:
+            stage_coverage = has_stage
+        elif stage_coverage != has_stage:
+            raise ValueError("mixed stage schema")
         values = {"payload_mbit_s": octets * 8 / seconds / 1e6, "cpu_s_per_gbit": cpu / (octets * 8 / 1e9),
                   "p99_ns": latency, "loss_ppm": (sent - received) * 1e6 / sent,
                   "rss_bytes": rss}
@@ -153,6 +204,8 @@ def report(directory, *, require_fds=False):
     losses = samples["loss_ppm"]
     stats["loss_ppm"]["worst_window"] = losses.index(max(losses)) + 1
     stats["drop_evidence"] = {"schema": schema, "coverage": "full" if schema == 1 else "legacy-unavailable"}
+    stats["stage_evidence"] = {"schema": 1 if stage_coverage else None,
+                               "coverage": "full" if stage_coverage else "legacy-unavailable"}
     return system, workload, stats
 
 
