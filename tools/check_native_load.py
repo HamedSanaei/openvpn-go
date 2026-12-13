@@ -109,6 +109,8 @@ def check_drop_counters(row, schema):
 
 def check_stage_counters(row):
     """Validate optional packet-stage evidence without inventing legacy zeroes."""
+    if "queue_drops" in row and count(row, "queue_drops") != 0:
+        raise ValueError("unexpected queue drops")
     has_schema = "stage_schema" in row
     carries_fields = any(key in row for key in STAGE_FIELDS) or "stage_resets" in row
     if not has_schema:

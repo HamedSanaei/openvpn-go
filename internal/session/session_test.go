@@ -47,6 +47,9 @@ func TestAuthenticatedKeepaliveAndInvalidData(t *testing.T) {
 	if authenticated.IsZero() || len(s.inbound) != 0 {
 		t.Fatal("keepalive was forwarded or did not update authenticated liveness")
 	}
+	if drops := s.DropStats(); drops != (DropStats{}) {
+		t.Fatalf("keepalive was counted as a drop: %+v", drops)
+	}
 	s.receive(packet)
 	if !authenticated.Equal(s.lastRecv) {
 		t.Fatal("a replay extended liveness")

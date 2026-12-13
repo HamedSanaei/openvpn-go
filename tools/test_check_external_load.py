@@ -617,6 +617,21 @@ class ExternalLoadGateTest(unittest.TestCase):
         self.write_case()
         self.assertEqual(self.run_gate().returncode, 0)
 
+    def test_each_drop_reason_invalidates_qualification(self):
+        fields = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+                  "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+                  "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer",
+                  "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
+        for field in fields:
+            with self.subTest(field=field):
+                self.write_case()
+                self.rewrite_json("metrics.jsonl.environment.json", drop_schema=1)
+                self.rewrite_rows(lambda row: row.update(
+                    drop_schema=1, drop_resets=0, **{name: 1 if name == field else 0 for name in fields}))
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("unexpected packet drops", result.stdout)
+
     def test_stage_schema_and_injected_harness_failures(self):
         self.rewrite_rows(lambda row: row.update(**stage_fields()))
         result = self.run_gate()
@@ -637,7 +652,7 @@ class ExternalLoadGateTest(unittest.TestCase):
         self.assertIn("explicit row stage_schema", self.run_gate().stdout)
 
         for field, value in (("write_accepted", 999), ("unmatched_after_drain", 0),
-                             ("write_errors", 1), ("read_errors", 1),
+                             ("write_errors", 1), ("read_errors", 1), ("queue_drops", 1),
                              ("pending_cap_rejections", 1), ("stage_resets", 1), ("cap_hits", 1)):
             with self.subTest(field=field):
                 self.write_case()

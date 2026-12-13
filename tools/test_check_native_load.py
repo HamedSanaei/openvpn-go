@@ -188,9 +188,11 @@ class NativeLoadGateTest(unittest.TestCase):
         for directory in (self.baseline, self.candidate):
             self.write_samples(directory, drop_schema=1, drop_resets=0, **{field: 0 for field in fields})
         self.assertEqual(self.run_gate().returncode, 0)
-        self.write_samples(self.candidate, drop_schema=1, drop_resets=0, invalid_payload_drops=1,
-                           **{field: 0 for field in fields if field != "invalid_payload_drops"})
-        self.assertIn("unexpected packet drops", self.run_gate().stderr)
+        for field in fields:
+            with self.subTest(field=field):
+                self.write_samples(self.candidate, drop_schema=1, drop_resets=0, **{
+                    name: 1 if name == field else 0 for name in fields})
+                self.assertIn("unexpected packet drops", self.run_gate().stderr)
         self.write_samples(self.candidate, drop_schema=1, drop_resets=1,
                            **{field: 0 for field in fields})
         self.assertIn("counter reset", self.run_gate().stderr)
@@ -258,7 +260,7 @@ class NativeLoadGateTest(unittest.TestCase):
         for field, value in (("write_accepted", 999), ("unmatched_after_drain", 0),
                              ("write_errors", 1), ("read_errors", 1), ("write_canceled", 1),
                              ("read_canceled", 1), ("pending_cap_rejections", 1),
-                             ("stage_resets", 1), ("cap_hits", 1)):
+                             ("stage_resets", 1), ("queue_drops", 1), ("cap_hits", 1)):
             with self.subTest(field=field):
                 updates = stage_fields()
                 updates[field] = value

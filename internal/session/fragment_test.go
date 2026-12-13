@@ -61,6 +61,59 @@ func TestLegacyUDPFragmentReassembly(t *testing.T) {
 	}
 }
 
+func TestIncompleteFragmentIsNotADrop(t *testing.T) {
+	keys, err := crypt.ExportDataKeys(func(_ string, _ []byte, size int) ([]byte, error) {
+		raw := make([]byte, size)
+		for i := range raw {
+			raw[i] = byte(i)
+		}
+		return raw, nil
+	}, crypt.AES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := data.NewChannel(0, true, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys.Send, keys.Receive = keys.Receive, keys.Send
+	sender, err := data.NewChannel(0, true, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{
+		channel: receiver, inbound: make(chan []byte, 1), packetMTU: 1400,
+		fragments: &fragmenter{chunkSize: 512}, opts: Options{MaxPacketSize: 1400, TunnelMTU: 1400},
+	}
+	packet := make([]byte, 1000)
+	packet[0] = 0x45
+	binary.BigEndian.PutUint16(packet[2:4], uint16(len(packet)))
+	packets, err := (&fragmenter{chunkSize: 512}).seal(sender, packet)
+	if err != nil || len(packets) < 2 {
+		t.Fatalf("fragment generation = (%d packets, %v)", len(packets), err)
+	}
+	if err := s.receive(packets[0]); err != nil {
+		t.Fatal(err)
+	}
+	if drops := s.DropStats(); drops != (DropStats{}) {
+		t.Fatalf("incomplete fragment was counted as a drop: %+v", drops)
+	}
+	if len(s.inbound) != 0 || len(s.fragments.pending) != 1 {
+		t.Fatalf("incomplete fragment state = (%d inbound, %d pending)", len(s.inbound), len(s.fragments.pending))
+	}
+	for _, wrapped := range packets[1:] {
+		if err := s.receive(wrapped); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if drops := s.DropStats(); drops != (DropStats{}) {
+		t.Fatalf("reassembled fragment was counted as a drop: %+v", drops)
+	}
+	if len(s.inbound) != 1 || !bytes.Equal(<-s.inbound, packet) {
+		t.Fatal("reassembled fragment was not delivered")
+	}
+}
+
 func TestFragmentOutcomesDistinguishIncompleteRejectedExpiredAndOverflow(t *testing.T) {
 	f := fragmenter{}
 	now := time.Now()
