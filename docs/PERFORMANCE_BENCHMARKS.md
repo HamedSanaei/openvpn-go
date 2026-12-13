@@ -17,7 +17,7 @@ allocation and median-time budgets stayed inside their configured ceilings.
 Run the budgeted microbenchmarks with the Go toolchain from `go.mod`:
 
 ```sh
-make bench
+make bench | tee bench.txt
 python3 tools/check_benchmarks.py bench.txt
 ```
 
@@ -68,6 +68,19 @@ samples from a workstation, not a controlled two-host comparison.
 | Manager start/stop | 33.0 µs | 18,488 | 149 | ~30,300 starts/s |
 | Load reply accounting | 56 ns | 0 | 0 | 64-byte reply |
 | Drop-evidence snapshot | 1.15 µs | 0 | 0 | reflection path |
+
+Echo round-trip latency for the 1,400-byte workloads:
+
+| Path | p50 | p95 | p99 |
+|---|---:|---:|---:|
+| UDP control | 5,148 ns | 11,941 ns | 17,741 ns |
+| UDP cancellable | 5,726 ns | 9,652 ns | 15,860 ns |
+| TCP control | 6,802 ns | 13,669 ns | 19,314 ns |
+| TCP cancellable | 7,143 ns | 14,780 ns | 22,252 ns |
+
+`BenchmarkManagerStartStop` fails if any reservation remains after the measured
+leases complete. The manager benchmark therefore also checks bounded resource
+release, not only throughput.
 
 The TCP copy and scatter/gather medians differ by less than 3%; the experiment
 does not establish a material benefit. The cancellable UDP path costs roughly

@@ -53,7 +53,6 @@ func BenchmarkSocketEcho(b *testing.B) {
 						if !started.IsZero() {
 							latency[samples%len(latency)] = time.Since(started)
 							samples++
-							started = time.Time{}
 						}
 					}
 					reportEchoLatency(b, latency[:min(samples, len(latency))])
@@ -118,7 +117,6 @@ func BenchmarkTCPFrameWrites(b *testing.B) {
 					if !started.IsZero() {
 						latency[samples%len(latency)] = time.Since(started)
 						samples++
-						started = time.Time{}
 					}
 				}
 				reportEchoLatency(b, latency[:min(samples, len(latency))])
