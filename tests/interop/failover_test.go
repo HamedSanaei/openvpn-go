@@ -82,19 +82,22 @@ func TestFailoverReconnectOpenVPN26(t *testing.T) {
 	c, app := connectData(t, cfg)
 	waitForConnection(t, c, 1, activeTCP)
 	assertPeerSNI(t, names, testkit.TestServerName)
-	if info, ok := c.ControlInfo(); !ok {
-		t.Fatal("missing initial control negotiation")
+	if info, ok := c.ControlInfo(); !ok || int(info.Tunnel.MTU) != 1500 || info.MaxTunnelPacketSize != 1500 {
+		t.Fatalf("missing or mismatched initial control negotiation: %+v", info)
 	} else {
 		roundtrip(t, app, echoA, info.TunnelIP.AsSlice(), []byte("before failover"))
 	}
 	// The source server uses a session token on rekey. The second server
 	// only accepts the original synthetic username and password.
 	waitForKeyID(t, c, 1)
+	if info, ok := c.ControlInfo(); !ok || int(info.Tunnel.MTU) != 1500 || info.MaxTunnelPacketSize != 1500 {
+		t.Fatalf("rekeyed control negotiation MTU mismatch: %+v", info)
+	}
 	stopA()
 	waitForConnection(t, c, 2, activeUDP)
 	assertPeerSNI(t, names, alternateName)
-	if info, ok := c.ControlInfo(); !ok {
-		t.Fatal("missing UDP recovery negotiation")
+	if info, ok := c.ControlInfo(); !ok || int(info.Tunnel.MTU) != 1500 || info.MaxTunnelPacketSize != 1500 {
+		t.Fatalf("missing or mismatched UDP recovery negotiation: %+v", info)
 	} else {
 		roundtrip(t, app, echoB, info.TunnelIP.AsSlice(), []byte("on UDP fallback"))
 	}
@@ -104,8 +107,8 @@ func TestFailoverReconnectOpenVPN26(t *testing.T) {
 	stopB()
 	waitForConnection(t, c, 3, activeTCP)
 	assertPeerSNI(t, names, testkit.TestServerName)
-	if info, ok := c.ControlInfo(); !ok {
-		t.Fatal("missing restarted server negotiation")
+	if info, ok := c.ControlInfo(); !ok || int(info.Tunnel.MTU) != 1500 || info.MaxTunnelPacketSize != 1500 {
+		t.Fatalf("missing or mismatched restarted server negotiation: %+v", info)
 	} else {
 		roundtrip(t, app, echoA, info.TunnelIP.AsSlice(), []byte("after server restart"))
 	}

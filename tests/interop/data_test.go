@@ -129,7 +129,7 @@ func TestDataRekeyOpenVPN26(t *testing.T) {
 						t.Fatalf("generation %d negotiation = %+v", i, info)
 					}
 				}
-				checkMTUBoundary(t, c, app, echo, info.TunnelIP.AsSlice(), effectiveMTU)
+				checkMTUBoundary(t, c, app, echo, info.TunnelIP.AsSlice(), effectiveMTU, true)
 				roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("packet through generation "+strconv.Itoa(i)))
 			}
 			rekeys := c.RekeyReports()
@@ -382,15 +382,20 @@ func TestNativeUDPFrameLimitInAuthenticatedMTU(t *testing.T) {
 	pki := testkit.NewPKI(t)
 	f := makeFixture(t, interopPeer(t), pki)
 	for _, tc := range []struct {
-		name  string
-		local int
-		push  string
-		want  int
+		name      string
+		network   string
+		local     int
+		push      string
+		serverMTU int
+		want      int
 	}{
-		{"implicit", 0, "", 1500},
-		{"local", 1800, "", 1800},
-		{"pushed", 0, "tun-mtu 1600", 1600},
-		{"combined", 1500, "tun-mtu 1600", 1500},
+		{"udp_implicit", "udp", 0, "", 1500, 1500},
+		{"udp_explicit_below_1500", "udp", 1400, "", 1500, 1400},
+		{"udp_local_above_1500", "udp", 1800, "", 1900, 1800},
+		{"udp_pushed_above_1500", "udp", 0, "tun-mtu 1600", 1700, 1600},
+		{"udp_combined_local_cap", "udp", 1500, "tun-mtu 1600", 1700, 1500},
+		{"tcp_implicit", "tcp", 0, "", 1500, 1500},
+		{"tcp_pushed_smaller", "tcp", 1400, "tun-mtu 1320", 1500, 1320},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// push-remove is legal only in a client-specific config. Use
@@ -403,9 +408,15 @@ func TestNativeUDPFrameLimitInAuthenticatedMTU(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(f.dir, "select-mtu"), []byte(script), 0700); err != nil {
 				t.Fatal(err)
 			}
-			port, echo := startDataPeer(t, f, "udp", "tls", false, "1.3", "AES-256-GCM",
+			port, echo := startDataPeer(t, f, tc.network, "tls", false, "1.3", "AES-256-GCM",
+				"--tun-mtu", strconv.Itoa(tc.serverMTU),
 				"--script-security", "2", "--client-connect", "./select-mtu")
-			cfg := f.config(pki, "udp", "tls", port, false)
+			if tc.serverMTU > 1500 {
+				if output, err := exec.CommandContext(t.Context(), "ip", "link", "set", "dev", dataDevice, "mtu", strconv.Itoa(tc.serverMTU)).CombinedOutput(); err != nil {
+					t.Fatalf("set isolated server TUN MTU %d: %v: %s", tc.serverMTU, err, output)
+				}
+			}
+			cfg := f.config(pki, tc.network, "tls", port, false)
 			cfg.MaxPacketSize, cfg.TunnelMTU = transport.MaxPacketSize, tc.local
 			c, app := connectData(t, cfg)
 			info, ok := c.ControlInfo()
@@ -415,12 +426,13 @@ func TestNativeUDPFrameLimitInAuthenticatedMTU(t *testing.T) {
 			if int(info.Tunnel.MTU) != tc.want {
 				t.Fatalf("published tunnel MTU = %d, want %d", info.Tunnel.MTU, tc.want)
 			}
-			roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("native UDP frame budget"))
+			checkMTUBoundary(t, c, app, echo, info.TunnelIP.AsSlice(), tc.want, tc.serverMTU > tc.want)
+			roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("native frame budget "+tc.name))
 		})
 	}
 }
 
-func checkMTUBoundary(t *testing.T, c *client.Client, app transport.PacketConn, echo *net.UDPConn, source []byte, mtu int) {
+func checkMTUBoundary(t *testing.T, c *client.Client, app transport.PacketConn, echo *net.UDPConn, source []byte, mtu int, checkInboundOversize bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
@@ -429,45 +441,99 @@ func checkMTUBoundary(t *testing.T, c *client.Client, app transport.PacketConn, 
 	}
 	const sourcePort = 26617
 	dest := echo.LocalAddr().(*net.UDPAddr)
-	payload := bytes.Repeat([]byte{'m'}, mtu-28)
+	makePayload := func(size int, seed byte) []byte {
+		out := make([]byte, size)
+		for i := range out {
+			out[i] = byte((int(seed) + i) & 0xff)
+		}
+		return out
+	}
+	readMatchingClient := func(want []byte) {
+		t.Helper()
+		buffer := make([]byte, mtu+64)
+		for {
+			n, err := app.ReadPacket(ctx, buffer)
+			if err != nil {
+				t.Fatalf("client did not receive expected %d-byte payload: %v", len(want), err)
+			}
+			if n < 28 || buffer[9] != 17 || binary.BigEndian.Uint16(buffer[20:22]) != uint16(dest.Port) ||
+				binary.BigEndian.Uint16(buffer[22:24]) != sourcePort ||
+				!bytes.Equal(buffer[12:16], dest.IP.To4()) || !bytes.Equal(buffer[16:20], source) {
+				continue
+			}
+			if n != 28+len(want) || !bytes.Equal(buffer[28:n], want) {
+				t.Fatalf("client inbound payload = %d bytes (want %d with exact content)", n-28, len(want))
+			}
+			return
+		}
+	}
+
+	// 1. N-byte valid outbound and inbound payloads must succeed with exact bytes.
+	payload := makePayload(mtu-28, 0x31)
 	if err := app.WritePacket(ctx, ipv4UDP(source, dest.IP.To4(), sourcePort, uint16(dest.Port), payload)); err != nil {
 		t.Fatalf("packet at MTU was rejected: %v", err)
 	}
 	buffer := make([]byte, mtu+64)
 	n, remote, err := echo.ReadFromUDP(buffer)
-	if err != nil || n != len(payload) {
-		t.Fatalf("server received %d bytes at MTU: %v", n, err)
+	if err != nil || n != len(payload) || !bytes.Equal(buffer[:n], payload) ||
+		!bytes.Equal(remote.IP.To4(), source) || remote.Port != sourcePort {
+		t.Fatalf("server received %d bytes from %v at MTU %d: %v", n, remote, mtu, err)
 	}
-	response := bytes.Repeat([]byte{'r'}, mtu-28)
+	response := makePayload(mtu-28, 0x71)
 	if _, err := echo.WriteToUDP(response, remote); err != nil {
 		t.Fatal(err)
 	}
-	for {
-		n, err := app.ReadPacket(ctx, buffer)
-		if err != nil {
-			t.Fatalf("client did not accept packet at MTU: %v", err)
-		}
-		if n < 28 || buffer[9] != 17 || binary.BigEndian.Uint16(buffer[20:22]) != uint16(dest.Port) ||
-			binary.BigEndian.Uint16(buffer[22:24]) != sourcePort ||
-			!bytes.Equal(buffer[12:16], dest.IP.To4()) || !bytes.Equal(buffer[16:20], source) {
-			continue
-		}
-		if n != mtu || !bytes.Equal(buffer[28:n], response) {
-			t.Fatalf("client inbound ceiling = %d bytes", n)
-		}
-		break
-	}
+	readMatchingClient(response)
 
+	// 2. N+1-byte outbound packet must be dropped locally, increment PacketDrops
+	// by 1, never reach the peer, and leave a subsequent valid N-byte packet working.
 	drops := c.Stats().PacketDrops
-	oversized := ipv4UDP(source, dest.IP.To4(), sourcePort, uint16(dest.Port), bytes.Repeat([]byte{'x'}, mtu-28+1))
+	oversized := ipv4UDP(source, dest.IP.To4(), sourcePort, uint16(dest.Port), makePayload(mtu-28+1, 0x91))
 	if err := app.WritePacket(ctx, oversized); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
-	for c.Stats().PacketDrops == drops {
+	for c.Stats().PacketDrops < drops+1 {
 		if time.Now().After(deadline) {
-			t.Fatal("packet above MTU was not dropped")
+			t.Fatal("outbound packet above MTU was not dropped")
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	if got := c.Stats().PacketDrops; got != drops+1 {
+		t.Fatalf("outbound oversized PacketDrops = %d, want %d", got, drops+1)
+	}
+	followup := makePayload(mtu-28, 0x51)
+	if err := app.WritePacket(ctx, ipv4UDP(source, dest.IP.To4(), sourcePort, uint16(dest.Port), followup)); err != nil {
+		t.Fatalf("subsequent outbound packet at MTU failed: %v", err)
+	}
+	n, remote, err = echo.ReadFromUDP(buffer)
+	if err != nil || n != len(followup) || !bytes.Equal(buffer[:n], followup) ||
+		!bytes.Equal(remote.IP.To4(), source) || remote.Port != sourcePort {
+		t.Fatalf("server received %d bytes after oversized drop (want %d-byte followup): %v", n, len(followup), err)
+	}
+
+	// 3. When the peer TUN allows N+1 bytes, verify inbound N+1-byte packet is
+	// dropped with OversizedPayloadDrops++ and never delivered to the app, while
+	// a subsequent valid N-byte inbound packet succeeds.
+	if checkInboundOversize {
+		beforeOversized := c.Stats().OversizedPayloadDrops
+		if _, err := echo.WriteToUDP(makePayload(mtu-28+1, 0xb1), remote); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for c.Stats().OversizedPayloadDrops < beforeOversized+1 {
+			if time.Now().After(deadline) {
+				t.Fatal("inbound packet above MTU was not dropped")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := c.Stats().OversizedPayloadDrops; got != beforeOversized+1 {
+			t.Fatalf("inbound OversizedPayloadDrops = %d, want %d", got, beforeOversized+1)
+		}
+		followupResp := makePayload(mtu-28, 0xd1)
+		if _, err := echo.WriteToUDP(followupResp, remote); err != nil {
+			t.Fatal(err)
+		}
+		readMatchingClient(followupResp)
 	}
 }

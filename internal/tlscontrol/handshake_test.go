@@ -176,26 +176,29 @@ func TestLegacyLZOStubPush(t *testing.T) {
 }
 
 func TestKeyMethodAdvertisesConsistentTunnelMTU(t *testing.T) {
-	for _, tc := range []struct {
-		configured int
-		want       int
-	}{
-		{0, 1500},
-		{1400, 1400},
-		{2000, 2000},
-	} {
-		var wire bytes.Buffer
-		if err := writeKeyMethodOptions(&wire, "udp", "", []string{"AES-256-GCM"}, Credentials{},
-			Options{TunnelMTU: tc.configured}, nil); err != nil {
-			t.Fatal(err)
-		}
-		raw := wire.Bytes()
-		const fields = 5 + 48 + 32 + 32
-		length := int(binary.BigEndian.Uint16(raw[fields : fields+2]))
-		options := string(raw[fields+2 : fields+2+length-1])
-		if !strings.Contains(options, "tun-mtu "+strconv.Itoa(tc.want)+",") ||
-			!strings.Contains(options, "link-mtu "+strconv.Itoa(tc.want+55)+",") {
-			t.Fatalf("configured %d advertised %q", tc.configured, options)
+	for _, network := range []string{"udp", "tcp"} {
+		for _, tc := range []struct {
+			configured int
+			want       int
+		}{
+			{0, 1500},
+			{1376, 1376},
+			{1400, 1400},
+			{2000, 2000},
+		} {
+			var wire bytes.Buffer
+			if err := writeKeyMethodOptions(&wire, network, "", []string{"AES-256-GCM"}, Credentials{},
+				Options{TunnelMTU: tc.configured}, nil); err != nil {
+				t.Fatal(err)
+			}
+			raw := wire.Bytes()
+			const fields = 5 + 48 + 32 + 32
+			length := int(binary.BigEndian.Uint16(raw[fields : fields+2]))
+			options := string(raw[fields+2 : fields+2+length-1])
+			if !strings.Contains(options, "tun-mtu "+strconv.Itoa(tc.want)+",") ||
+				!strings.Contains(options, "link-mtu "+strconv.Itoa(tc.want+55)+",") {
+				t.Fatalf("%s configured %d advertised %q", network, tc.configured, options)
+			}
 		}
 	}
 }
