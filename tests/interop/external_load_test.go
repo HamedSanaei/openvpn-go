@@ -153,6 +153,7 @@ func TestExternalNativeLoad(t *testing.T) {
 		"schema":         1,
 		"run_id":         runID,
 		"drop_schema":    dropSchema,
+		"stage_schema":   1,
 		"started_at":     time.Now().UTC().Format(time.RFC3339),
 		"go_version":     runtime.Version(),
 		"goos":           runtime.GOOS,

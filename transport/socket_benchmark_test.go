@@ -63,6 +63,9 @@ func BenchmarkSocketEcho(b *testing.B) {
 }
 
 func reportEchoLatency(b *testing.B, samples []time.Duration) {
+	if len(samples) == 0 {
+		b.Fatal("benchmark did not collect a latency sample")
+	}
 	slices.Sort(samples)
 	for _, percentile := range []int{50, 95, 99} {
 		index := (len(samples)*percentile + 99) / 100

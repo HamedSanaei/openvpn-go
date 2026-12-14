@@ -28,6 +28,22 @@ def iso(value):
     return value.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+STAGE_FIELDS = ("write_accepted", "write_deadline_exits", "write_canceled", "write_errors",
+                "read_deadline_exits", "drain_deadline_exits", "read_canceled", "read_errors",
+                "unmatched_responses", "pending_cap_rejections", "session_write_successes",
+                "delivered_to_application")
+
+
+def stage_fields(sent=1000, received=999):
+    return {
+        "drop_schema": 0, "stage_schema": 1, "stage_resets": 0, "write_accepted": sent,
+        "write_deadline_exits": 0, "write_canceled": 0, "write_errors": 0,
+        "read_deadline_exits": 0, "drain_deadline_exits": 0, "read_canceled": 0,
+        "read_errors": 0, "unmatched_responses": 0, "pending_cap_rejections": 0,
+        "session_write_successes": sent, "delivered_to_application": received,
+    }
+
+
 class ExternalLoadGateTest(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -600,6 +616,90 @@ class ExternalLoadGateTest(unittest.TestCase):
 
         self.write_case()
         self.assertEqual(self.run_gate().returncode, 0)
+
+    def test_each_drop_reason_invalidates_qualification(self):
+        fields = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "oversized_payload_drops",
+                  "ipv6_policy_drops", "fragment_rejected_drops", "fragment_expired_drops",
+                  "fragment_overflow_drops", "control_lane_overflow", "transport_short_buffer",
+                  "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
+        for field in fields:
+            with self.subTest(field=field):
+                self.write_case()
+                self.rewrite_json("metrics.jsonl.environment.json", drop_schema=1)
+                self.rewrite_rows(lambda row: row.update(
+                    drop_schema=1, drop_resets=0, **{name: 1 if name == field else 0 for name in fields}))
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn("unexpected packet drops", result.stdout)
+
+    def stage_case(self, updates=None):
+        self.write_case()
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=0, stage_schema=1)
+        fields = stage_fields()
+        if updates is not None:
+            fields.update(updates)
+        self.rewrite_rows(lambda row: row.update(**fields))
+
+    def test_stage_schema_and_injected_harness_failures(self):
+        self.stage_case()
+        result = self.run_gate()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["aggregate"]["stage_evidence"]["coverage"], "fields-present")
+        self.assertEqual(report["aggregate"]["stage_evidence"]["attribution"], "diagnostic-unreconciled")
+
+        self.write_case()
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=0, stage_schema=1)
+        fields = stage_fields()
+        fields.pop("write_errors")
+        self.rewrite_rows(lambda row: row.update(**fields))
+        self.assertIn("missing write_errors", self.run_gate().stdout)
+
+        self.write_case()
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=0, stage_schema=1)
+        fields = stage_fields()
+        fields.pop("stage_schema")
+        self.rewrite_rows(lambda row: row.update(**fields))
+        self.assertIn("missing row stage_schema", self.run_gate().stdout)
+
+        for field, value in (("write_accepted", 999), ("unmatched_after_drain", 0),
+                             ("write_errors", 1), ("read_errors", 1), ("queue_drops", 1),
+                             ("pending_cap_rejections", 1), ("stage_resets", 1), ("cap_hits", 1)):
+            with self.subTest(field=field):
+                self.stage_case({field: value})
+                result = self.run_gate()
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertNotIn("Traceback", result.stderr)
+
+        self.stage_case({"session_write_successes": 0, "delivered_to_application": 0})
+        self.assertIn("no logical forwarding or delivery", self.run_gate().stdout)
+
+        self.stage_case()
+        path = self.root / "metrics.jsonl"
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        for row in rows:
+            for key in ("stage_schema", "stage_resets", *STAGE_FIELDS):
+                row.pop(key, None)
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.assertIn("missing row stage_schema", self.run_gate().stdout)
+
+        self.stage_case()
+        environment_path = self.root / "metrics.jsonl.environment.json"
+        environment = json.loads(environment_path.read_text(encoding="utf-8"))
+        environment.pop("stage_schema")
+        environment_path.write_text(json.dumps(environment), encoding="utf-8")
+        self.assertIn("explicit run-level stage_schema", self.run_gate().stdout)
+
+        for bad in (True, 1.0, "1", None, 0, 2):
+            self.write_case()
+            self.rewrite_json("metrics.jsonl.environment.json", drop_schema=0, stage_schema=bad)
+            self.rewrite_rows(lambda row: row.update(**stage_fields()))
+            self.assertIn("invalid external stage_schema", self.run_gate().stdout)
+
+        for bad in (True, 1.0, "1", None, 0):
+            self.stage_case()
+            self.rewrite_rows(lambda row: row.update(stage_schema=bad))
+            self.assertIn("invalid row stage_schema", self.run_gate().stdout)
 
     def test_source_mismatch_and_dirty_tree_are_invalid(self):
         self.rewrite_json("metrics.jsonl.environment.json", source=dict(SOURCE, dirty=True))

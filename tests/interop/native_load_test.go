@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
@@ -37,73 +38,87 @@ type loadSettings struct {
 }
 
 type loadSample struct {
-	Window                int           `json:"window"`
-	Network               string        `json:"network"`
-	Workload              string        `json:"workload"`
-	Sessions              int           `json:"sessions"`
-	Batch                 int           `json:"window_packets"`
-	ConfiguredSeconds     int           `json:"configured_seconds"`
-	WarmupSeconds         int           `json:"warmup_seconds"`
-	ExpectedWindows       int           `json:"expected_windows"`
-	PauseUS               int           `json:"pause_us"`
-	RestartEvery          int           `json:"restart_every"`
-	RekeySeconds          int           `json:"rekey_seconds"`
-	LateResponseGraceMS   int           `json:"late_response_grace_ms"`
-	RunID                 string        `json:"run_id,omitempty"`
-	StartedAt             string        `json:"started_at,omitempty"`
-	FinishedAt            string        `json:"finished_at,omitempty"`
-	Managed               bool          `json:"managed,omitempty"`
-	Seconds               float64       `json:"seconds"`
-	Sent                  uint64        `json:"sent"`
-	Received              uint64        `json:"received"`
-	LateResponses         uint64        `json:"late_responses"`
-	UnmatchedAfterDrain   uint64        `json:"unmatched_after_drain"`
-	CapHits               int           `json:"cap_hits,omitempty"`
-	PayloadBytes          uint64        `json:"payload_bytes"`
-	ReceivedBySize        [3]uint64     `json:"received_by_size"`
-	P50                   time.Duration `json:"p50_ns"`
-	P95                   time.Duration `json:"p95_ns"`
-	P99                   time.Duration `json:"p99_ns"`
-	CPUSeconds            float64       `json:"driver_cpu_seconds"`
-	Allocations           uint64        `json:"driver_allocations"`
-	AllocatedBytes        uint64        `json:"driver_allocated_bytes"`
-	Heap                  uint64        `json:"heap_bytes"`
-	Stack                 uint64        `json:"stack_bytes"`
-	RSS                   uint64        `json:"rss_bytes"`
-	GC                    uint32        `json:"gc_cycles"`
-	GCPause               uint64        `json:"gc_pause_ns"`
-	Goroutines            int           `json:"goroutines"`
-	FDs                   int           `json:"fds"`
-	QueueDrops            uint64        `json:"queue_drops"`
-	QueueHighWater        uint64        `json:"queue_high_water"`
-	DropSchema            int           `json:"drop_schema"`
-	EarlyRekeyDrops       uint64        `json:"early_rekey_drops"`
-	PacketDrops           uint64        `json:"packet_drops"`
-	InvalidPayloadDrops   uint64        `json:"invalid_payload_drops"`
-	OversizedPayloadDrops uint64        `json:"oversized_payload_drops"`
-	IPv6PolicyDrops       uint64        `json:"ipv6_policy_drops"`
-	FragmentRejectedDrops uint64        `json:"fragment_rejected_drops"`
-	FragmentExpiredDrops  uint64        `json:"fragment_expired_drops"`
-	FragmentOverflowDrops uint64        `json:"fragment_overflow_drops"`
-	ControlLaneOverflow   uint64        `json:"control_lane_overflow"`
-	TransportShortBuffer  uint64        `json:"transport_short_buffer"`
-	TransportOversize     uint64        `json:"transport_oversize"`
-	TransportEmpty        uint64        `json:"transport_empty"`
-	MalformedHeader       uint64        `json:"malformed_header"`
-	UnexpectedDataFormat  uint64        `json:"unexpected_data_format"`
-	DropResets            int           `json:"drop_resets"`
-	Connections           uint64        `json:"connections"`
-	Rekeys                uint64        `json:"recent_rekeys"`
-	SilentTunnels         int           `json:"silent_tunnels"`
-	FailedTunnels         int           `json:"failed_tunnels"`
-	MinTunnelEchoes       uint64        `json:"min_tunnel_echoes"`
-	MaxTunnelEchoes       uint64        `json:"max_tunnel_echoes"`
-	RecoveryP50           time.Duration `json:"recovery_p50_ns,omitempty"`
-	RecoveryP95           time.Duration `json:"recovery_p95_ns,omitempty"`
-	RecoveryP99           time.Duration `json:"recovery_p99_ns,omitempty"`
-	KernelUDPErrors       uint64        `json:"kernel_udp_input_errors"`
-	KernelUDPReadDrops    uint64        `json:"kernel_udp_receive_buffer_errors"`
-	KernelUDPWriteDrops   uint64        `json:"kernel_udp_send_buffer_errors"`
+	Window                 int           `json:"window"`
+	Network                string        `json:"network"`
+	Workload               string        `json:"workload"`
+	Sessions               int           `json:"sessions"`
+	Batch                  int           `json:"window_packets"`
+	ConfiguredSeconds      int           `json:"configured_seconds"`
+	WarmupSeconds          int           `json:"warmup_seconds"`
+	ExpectedWindows        int           `json:"expected_windows"`
+	PauseUS                int           `json:"pause_us"`
+	RestartEvery           int           `json:"restart_every"`
+	RekeySeconds           int           `json:"rekey_seconds"`
+	LateResponseGraceMS    int           `json:"late_response_grace_ms"`
+	RunID                  string        `json:"run_id,omitempty"`
+	StartedAt              string        `json:"started_at,omitempty"`
+	FinishedAt             string        `json:"finished_at,omitempty"`
+	Managed                bool          `json:"managed,omitempty"`
+	Seconds                float64       `json:"seconds"`
+	Sent                   uint64        `json:"sent"`
+	Received               uint64        `json:"received"`
+	LateResponses          uint64        `json:"late_responses"`
+	UnmatchedAfterDrain    uint64        `json:"unmatched_after_drain"`
+	CapHits                int           `json:"cap_hits,omitempty"`
+	PayloadBytes           uint64        `json:"payload_bytes"`
+	ReceivedBySize         [3]uint64     `json:"received_by_size"`
+	P50                    time.Duration `json:"p50_ns"`
+	P95                    time.Duration `json:"p95_ns"`
+	P99                    time.Duration `json:"p99_ns"`
+	CPUSeconds             float64       `json:"driver_cpu_seconds"`
+	Allocations            uint64        `json:"driver_allocations"`
+	AllocatedBytes         uint64        `json:"driver_allocated_bytes"`
+	Heap                   uint64        `json:"heap_bytes"`
+	Stack                  uint64        `json:"stack_bytes"`
+	RSS                    uint64        `json:"rss_bytes"`
+	GC                     uint32        `json:"gc_cycles"`
+	GCPause                uint64        `json:"gc_pause_ns"`
+	Goroutines             int           `json:"goroutines"`
+	FDs                    int           `json:"fds"`
+	QueueDrops             uint64        `json:"queue_drops"`
+	QueueHighWater         uint64        `json:"queue_high_water"`
+	StageSchema            int           `json:"stage_schema"`
+	StageResets            int           `json:"stage_resets"`
+	WriteAccepted          uint64        `json:"write_accepted"`
+	WriteDeadlineExits     uint64        `json:"write_deadline_exits"`
+	WriteCanceled          uint64        `json:"write_canceled"`
+	WriteErrors            uint64        `json:"write_errors"`
+	ReadDeadlineExits      uint64        `json:"read_deadline_exits"`
+	DrainDeadlineExits     uint64        `json:"drain_deadline_exits"`
+	ReadCanceled           uint64        `json:"read_canceled"`
+	ReadErrors             uint64        `json:"read_errors"`
+	UnmatchedResponses     uint64        `json:"unmatched_responses"`
+	PendingCapRejections   uint64        `json:"pending_cap_rejections"`
+	SessionWriteSuccesses  uint64        `json:"session_write_successes"`
+	DeliveredToApplication uint64        `json:"delivered_to_application"`
+	DropSchema             int           `json:"drop_schema"`
+	EarlyRekeyDrops        uint64        `json:"early_rekey_drops"`
+	PacketDrops            uint64        `json:"packet_drops"`
+	InvalidPayloadDrops    uint64        `json:"invalid_payload_drops"`
+	OversizedPayloadDrops  uint64        `json:"oversized_payload_drops"`
+	IPv6PolicyDrops        uint64        `json:"ipv6_policy_drops"`
+	FragmentRejectedDrops  uint64        `json:"fragment_rejected_drops"`
+	FragmentExpiredDrops   uint64        `json:"fragment_expired_drops"`
+	FragmentOverflowDrops  uint64        `json:"fragment_overflow_drops"`
+	ControlLaneOverflow    uint64        `json:"control_lane_overflow"`
+	TransportShortBuffer   uint64        `json:"transport_short_buffer"`
+	TransportOversize      uint64        `json:"transport_oversize"`
+	TransportEmpty         uint64        `json:"transport_empty"`
+	MalformedHeader        uint64        `json:"malformed_header"`
+	UnexpectedDataFormat   uint64        `json:"unexpected_data_format"`
+	DropResets             int           `json:"drop_resets"`
+	Connections            uint64        `json:"connections"`
+	Rekeys                 uint64        `json:"recent_rekeys"`
+	SilentTunnels          int           `json:"silent_tunnels"`
+	FailedTunnels          int           `json:"failed_tunnels"`
+	MinTunnelEchoes        uint64        `json:"min_tunnel_echoes"`
+	MaxTunnelEchoes        uint64        `json:"max_tunnel_echoes"`
+	RecoveryP50            time.Duration `json:"recovery_p50_ns,omitempty"`
+	RecoveryP95            time.Duration `json:"recovery_p95_ns,omitempty"`
+	RecoveryP99            time.Duration `json:"recovery_p99_ns,omitempty"`
+	KernelUDPErrors        uint64        `json:"kernel_udp_input_errors"`
+	KernelUDPReadDrops     uint64        `json:"kernel_udp_receive_buffer_errors"`
+	KernelUDPWriteDrops    uint64        `json:"kernel_udp_send_buffer_errors"`
 }
 
 var loadDropJSONFields = []string{
@@ -396,6 +411,10 @@ var startManagedLoad func(*testing.T, []loadTunnel) func(int, client.Config)
 
 var waitManagedLoad func(*testing.T, []loadTunnel)
 
+type loadTunnelCounters struct {
+	sent, received uint64
+}
+
 type loadTraffic struct {
 	sent, received, payload uint64
 	receivedBySize          [3]uint64
@@ -405,6 +424,42 @@ type loadTraffic struct {
 	firstResponse           time.Time
 	lateResponses           uint64
 	pendingAfterDrain       uint64
+	writeAccepted           uint64
+	writeDeadlineExits      uint64
+	writeCanceled           uint64
+	writeErrors             uint64
+	readDeadlineExits       uint64
+	drainDeadlineExits      uint64
+	readCanceled            uint64
+	readErrors              uint64
+	unmatchedResponses      uint64
+	pendingCapRejections    uint64
+}
+
+// conserved checks structural packet accounting after drain. Harness I/O
+// errors make a window unqualified, but must not hide a valid diagnostic row.
+func (t *loadTraffic) conserved() error {
+	if t.writeAccepted != t.sent {
+		return fmt.Errorf("accepted writes = (stage=%d sent=%d)", t.writeAccepted, t.sent)
+	}
+	if t.sent != t.received+t.pendingAfterDrain {
+		return fmt.Errorf("pending conservation failed: sent=%d received=%d pending=%d",
+			t.sent, t.received, t.pendingAfterDrain)
+	}
+	if t.lateResponses > t.received {
+		return fmt.Errorf("late responses %d exceed received replies %d", t.lateResponses, t.received)
+	}
+	return nil
+}
+
+func (t *loadTraffic) invariant() error {
+	if err := t.conserved(); err != nil {
+		return err
+	}
+	if t.writeErrors != 0 || t.readErrors != 0 {
+		return fmt.Errorf("unexpected harness I/O errors: write=%d read=%d", t.writeErrors, t.readErrors)
+	}
+	return nil
 }
 
 // TestNativeLoad uses only loopback and an isolated peer. It writes one
@@ -434,7 +489,7 @@ func TestNativeLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	schemaRecord, err := json.Marshal(map[string]int{"schema": dropSchema})
+	schemaRecord, err := json.Marshal(map[string]int{"schema": dropSchema, "stage_schema": 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -645,6 +700,7 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
 	dropBaselines := make([]loadDropCounters, len(tunnels))
+	counterBaselines := make([]loadTunnelCounters, len(tunnels))
 	dropSchema := -1
 	for i, tunnel := range tunnels {
 		stats, ok := loadTunnelStats(tunnel)
@@ -661,6 +717,7 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 			t.Fatal("load tunnels expose inconsistent drop counter schemas")
 		}
 		dropBaselines[i] = counters
+		counterBaselines[i] = loadTunnelCounters{sent: stats.PacketsSent, received: stats.PacketsReceived}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), duration)
 	defer cancel()
@@ -678,7 +735,7 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 		WarmupSeconds: int(settings.warmup / time.Second), ExpectedWindows: settings.windows,
 		PauseUS:      int(settings.pause / time.Microsecond),
 		RekeySeconds: int(settings.rekey / time.Second), LateResponseGraceMS: int(loadLateResponseGrace / time.Millisecond),
-		DropSchema: dropSchema, RunID: settings.runID, StartedAt: start.UTC().Format(time.RFC3339Nano),
+		DropSchema: dropSchema, StageSchema: 1, RunID: settings.runID, StartedAt: start.UTC().Format(time.RFC3339Nano),
 		FinishedAt: finished.UTC().Format(time.RFC3339Nano), Seconds: finished.Sub(start).Seconds(),
 		CPUSeconds: processLoadCPU(t) - cpu}
 	runtime.ReadMemStats(&after)
@@ -693,6 +750,15 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 		if result.capHit {
 			sample.CapHits++
 		}
+		sample.WriteDeadlineExits += result.writeDeadlineExits
+		sample.WriteCanceled += result.writeCanceled
+		sample.WriteErrors += result.writeErrors
+		sample.ReadDeadlineExits += result.readDeadlineExits
+		sample.DrainDeadlineExits += result.drainDeadlineExits
+		sample.ReadCanceled += result.readCanceled
+		sample.ReadErrors += result.readErrors
+		sample.UnmatchedResponses += result.unmatchedResponses
+		sample.PendingCapRejections += result.pendingCapRejections
 		sample.PayloadBytes += result.payload
 		for j, count := range result.receivedBySize {
 			sample.ReceivedBySize[j] += count
@@ -713,6 +779,13 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 			count, cursor := newRekeysSince(connection.client.RekeyReports(), connection.lastRekeyStarted)
 			sample.Rekeys += uint64(count)
 			tunnels[i].lastRekeyStarted = cursor
+		}
+		if stats.PacketsSent < counterBaselines[i].sent || stats.PacketsReceived < counterBaselines[i].received {
+			sample.StageResets++
+			result.failed = true
+		} else {
+			sample.SessionWriteSuccesses += stats.PacketsSent - counterBaselines[i].sent
+			sample.DeliveredToApplication += stats.PacketsReceived - counterBaselines[i].received
 		}
 		afterDrops, afterSchema, err := loadDropSnapshot(stats)
 		if err != nil {
@@ -750,6 +823,15 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 	}
 	if sample.CapHits != 0 {
 		t.Logf("load harness safety ceiling reached for %d of %d tunnels in window %d", sample.CapHits, len(tunnels), window)
+	}
+	sample.WriteAccepted = sample.Sent
+	if sample.Sent != sample.Received+sample.UnmatchedAfterDrain {
+		t.Fatalf("window %d pending conservation failed: sent=%d received=%d pending=%d",
+			window, sample.Sent, sample.Received, sample.UnmatchedAfterDrain)
+	}
+	if sample.LateResponses > sample.Received {
+		t.Fatalf("window %d late responses %d exceed received replies %d",
+			window, sample.LateResponses, sample.Received)
 	}
 	readLoadResources(t, &sample)
 	return sample
@@ -834,11 +916,13 @@ func recordLoadReply(reply []byte, n, window int, peer [4]byte, echo netip.AddrP
 		string(reply[12:16]) != string(peer[:]) ||
 		binary.BigEndian.Uint16(reply[20:22]) != echo.Port() || binary.BigEndian.Uint16(reply[22:24]) != 26618 ||
 		binary.BigEndian.Uint32(reply[28:32]) != uint32(window) {
+		traffic.unmatchedResponses++
 		return 0, false
 	}
 	id := binary.BigEndian.Uint64(reply[32:40])
 	packet, ok := pending[id]
 	if !ok || n != packet.size || string(reply[16:20]) != string(packet.source[:]) {
+		traffic.unmatchedResponses++
 		return 0, false
 	}
 	delete(pending, id)
@@ -887,7 +971,7 @@ func TestLoadReplyAccountingTracksLateResponsesOnce(t *testing.T) {
 			id, ok, traffic.received, traffic.lateResponses, len(pending))
 	}
 	if _, ok := recordLoadReply(reply, len(reply), 3, peer, echo, pending, &traffic, deadline.Add(2*time.Millisecond)); ok ||
-		traffic.received != 1 || traffic.lateResponses != 1 {
+		traffic.received != 1 || traffic.lateResponses != 1 || traffic.unmatchedResponses != 1 {
 		t.Fatal("duplicate response was counted more than once")
 	}
 }
@@ -952,16 +1036,20 @@ func TestLoadPendingSafetyCapStopsAdmissionAndPreservesAccounting(t *testing.T) 
 	if !traffic.capHit || !traffic.failed {
 		t.Fatalf("cap status = (capHit=%t failed=%t), want both true", traffic.capHit, traffic.failed)
 	}
-	if app.writes != loadPendingCap || traffic.sent != uint64(loadPendingCap) {
-		t.Fatalf("accepted writes = (transport=%d sent=%d), want %d", app.writes, traffic.sent, loadPendingCap)
+	if app.writes != loadPendingCap || traffic.sent != uint64(loadPendingCap) ||
+		traffic.writeAccepted != traffic.sent {
+		t.Fatalf("accepted writes = (transport=%d sent=%d stage=%d), want %d",
+			app.writes, traffic.sent, traffic.writeAccepted, loadPendingCap)
+	}
+	if traffic.pendingCapRejections != 1 {
+		t.Fatalf("pending cap rejections = %d, want 1", traffic.pendingCapRejections)
 	}
 	if traffic.pendingAfterDrain != uint64(loadPendingCap) || traffic.received != 0 {
 		t.Fatalf("pending/received = (%d, %d), want (%d, 0)",
 			traffic.pendingAfterDrain, traffic.received, loadPendingCap)
 	}
-	if traffic.sent != traffic.received+traffic.pendingAfterDrain {
-		t.Fatalf("conservation failed: sent=%d received=%d pending=%d",
-			traffic.sent, traffic.received, traffic.pendingAfterDrain)
+	if err := traffic.invariant(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1004,6 +1092,170 @@ func TestLoadReplyRejectsWrongWindowSourceAndSize(t *testing.T) {
 				t.Fatalf("wrong %s reply changed accounting: received=%d pending=%d", test.name, traffic.received, len(pending))
 			}
 		})
+	}
+	if traffic.unmatchedResponses != 3 {
+		t.Fatalf("unmatched responses = %d, want 3", traffic.unmatchedResponses)
+	}
+}
+
+func loadTestReply(peer, source [4]byte, echo netip.AddrPort, window int, id uint64, size int) []byte {
+	reply := make([]byte, size)
+	reply[0], reply[9] = 0x45, 17
+	copy(reply[12:16], peer[:])
+	copy(reply[16:20], source[:])
+	binary.BigEndian.PutUint16(reply[20:22], echo.Port())
+	binary.BigEndian.PutUint16(reply[22:24], 26618)
+	binary.BigEndian.PutUint32(reply[28:32], uint32(window))
+	binary.BigEndian.PutUint64(reply[32:40], id)
+	return reply
+}
+
+func TestLoadReplyAccountingAcceptsReorderedReplies(t *testing.T) {
+	echo := netip.MustParseAddrPort("10.77.0.1:26619")
+	peer := echo.Addr().As4()
+	source := [4]byte{10, 77, 0, 2}
+	deadline := time.Unix(2, 0)
+	pending := map[uint64]pendingLoadPacket{
+		1: {sentAt: time.Unix(1, 0), size: 64, deadline: deadline, source: source},
+		2: {sentAt: time.Unix(1, 0), size: 64, deadline: deadline, source: source},
+	}
+	traffic := loadTraffic{sent: 2, writeAccepted: 2}
+	for _, id := range []uint64{2, 1} {
+		reply := loadTestReply(peer, source, echo, 3, id, 64)
+		if got, ok := recordLoadReply(reply, len(reply), 3, peer, echo, pending, &traffic, time.Unix(1, 1)); !ok || got != id {
+			t.Fatalf("reordered reply %d = (%d, %t)", id, got, ok)
+		}
+	}
+	if traffic.received != 2 || traffic.lateResponses != 0 || traffic.unmatchedResponses != 0 ||
+		len(pending) != 0 {
+		t.Fatalf("reordered accounting = received %d, late %d, unmatched %d, pending %d",
+			traffic.received, traffic.lateResponses, traffic.unmatchedResponses, len(pending))
+	}
+	if err := traffic.invariant(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type loadDeadlineTransport struct{}
+
+func (f *loadDeadlineTransport) WritePacket(ctx context.Context, _ []byte) error { return ctx.Err() }
+
+func (f *loadDeadlineTransport) ReadPacket(ctx context.Context, _ []byte) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (f *loadDeadlineTransport) Close() error { return nil }
+
+func TestLoadExpiredPendingIsConservedWithoutCap(t *testing.T) {
+	tunnel := loadTunnel{
+		app:            &loadDeadlineTransport{},
+		managedAddress: func() netip.Addr { return netip.MustParseAddr("10.77.0.2") },
+	}
+	settings := loadSettings{batch: 4, workload: "64", network: "udp"}
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	var traffic loadTraffic
+	loadLoop(ctx, settings, tunnel, netip.MustParseAddrPort("10.77.0.1:26619"), 1, &traffic)
+	if traffic.capHit || traffic.failed {
+		t.Fatalf("unexpected cap or harness failure: cap=%t failed=%t", traffic.capHit, traffic.failed)
+	}
+	if traffic.sent == 0 || traffic.pendingAfterDrain != traffic.sent || traffic.received != 0 {
+		t.Fatalf("expired pending accounting: sent=%d pending=%d received=%d",
+			traffic.sent, traffic.pendingAfterDrain, traffic.received)
+	}
+	if traffic.readDeadlineExits == 0 || traffic.drainDeadlineExits != 1 {
+		t.Fatalf("deadline exits = read %d, drain %d", traffic.readDeadlineExits, traffic.drainDeadlineExits)
+	}
+	if err := traffic.invariant(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type loadReadCancelTransport struct {
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (f *loadReadCancelTransport) WritePacket(ctx context.Context, _ []byte) error { return ctx.Err() }
+
+func (f *loadReadCancelTransport) ReadPacket(ctx context.Context, _ []byte) (int, error) {
+	f.once.Do(func() { close(f.entered) })
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (f *loadReadCancelTransport) Close() error { return nil }
+
+func TestLoadCancellationIsCountedAndConserved(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	app := &loadReadCancelTransport{entered: make(chan struct{})}
+	tunnel := loadTunnel{
+		app:            app,
+		managedAddress: func() netip.Addr { return netip.MustParseAddr("10.77.0.2") },
+	}
+	settings := loadSettings{batch: 4, workload: "64", network: "udp"}
+	var traffic loadTraffic
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		loadLoop(ctx, settings, tunnel, netip.MustParseAddrPort("10.77.0.1:26619"), 1, &traffic)
+	}()
+	select {
+	case <-app.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("load loop did not enter a read")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("load loop did not stop after cancellation")
+	}
+	if traffic.readCanceled == 0 {
+		t.Fatal("cancellation was not counted")
+	}
+	if traffic.pendingAfterDrain != traffic.sent || traffic.received != 0 {
+		t.Fatalf("cancellation accounting: sent=%d pending=%d received=%d",
+			traffic.sent, traffic.pendingAfterDrain, traffic.received)
+	}
+	if err := traffic.invariant(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type loadWriteCancelTransport struct {
+	cancel context.CancelFunc
+}
+
+func (f *loadWriteCancelTransport) WritePacket(context.Context, []byte) error {
+	f.cancel()
+	return context.Canceled
+}
+
+func (f *loadWriteCancelTransport) ReadPacket(context.Context, []byte) (int, error) {
+	return 0, context.DeadlineExceeded
+}
+
+func (f *loadWriteCancelTransport) Close() error { return nil }
+
+func TestLoadWriteCancellationIsCounted(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	app := &loadWriteCancelTransport{cancel: cancel}
+	tunnel := loadTunnel{
+		app:            app,
+		managedAddress: func() netip.Addr { return netip.MustParseAddr("10.77.0.2") },
+	}
+	settings := loadSettings{batch: 4, workload: "64", network: "udp"}
+	var traffic loadTraffic
+	loadLoop(ctx, settings, tunnel, netip.MustParseAddrPort("10.77.0.1:26619"), 1, &traffic)
+	if traffic.writeCanceled != 1 || traffic.failed || traffic.sent != 0 {
+		t.Fatalf("write cancellation = counted %d, failed %t, sent %d",
+			traffic.writeCanceled, traffic.failed, traffic.sent)
+	}
+	if err := traffic.invariant(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1075,6 +1327,7 @@ load:
 			if len(pending) >= loadPendingCap {
 				traffic.failed = true
 				traffic.capHit = true
+				traffic.pendingCapRejections++
 				capHit = true
 				break
 			}
@@ -1090,15 +1343,24 @@ load:
 			binary.BigEndian.PutUint64(request[32:40], id)
 			sentAt := time.Now()
 			if err := tunnel.app.WritePacket(batchCtx, request[:length]); err != nil {
-				if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+				switch {
+				case errors.Is(err, context.DeadlineExceeded):
+					traffic.writeDeadlineExits++
+				case errors.Is(err, context.Canceled):
+					traffic.writeCanceled++
+				default:
+					traffic.writeErrors++
 					traffic.failed = true
+					cancel()
+					break load
 				}
 				break
 			}
 			pending[id] = pendingLoadPacket{sentAt: sentAt, size: length, deadline: deadline, source: source}
+			traffic.sent++
+			traffic.writeAccepted++
 			queued++
 		}
-		traffic.sent += uint64(queued)
 		if capHit {
 			cancel()
 			break load
@@ -1107,9 +1369,15 @@ load:
 		for matchedCurrent := 0; matchedCurrent < queued; {
 			n, err := tunnel.app.ReadPacket(batchCtx, reply[:])
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				if errors.Is(err, context.DeadlineExceeded) {
+					traffic.readDeadlineExits++
+				} else {
+					traffic.readCanceled++
+				}
 				break
 			}
 			if err != nil {
+				traffic.readErrors++
 				traffic.failed = true
 				cancel()
 				break load
@@ -1136,9 +1404,15 @@ load:
 		for len(pending) != 0 {
 			n, err := tunnel.app.ReadPacket(drainCtx, reply[:])
 			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				if errors.Is(err, context.DeadlineExceeded) {
+					traffic.drainDeadlineExits++
+				} else {
+					traffic.readCanceled++
+				}
 				break
 			}
 			if err != nil {
+				traffic.readErrors++
 				traffic.failed = true
 				break
 			}
@@ -1147,4 +1421,193 @@ load:
 		cancel()
 	}
 	traffic.pendingAfterDrain = uint64(len(pending))
+}
+
+type loadPartialWriteTransport struct {
+	writes  int
+	match   bool
+	request []byte
+	replied bool
+}
+
+func (f *loadPartialWriteTransport) WritePacket(ctx context.Context, packet []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.writes++
+	if f.writes == 2 {
+		return errors.New("synthetic write failure")
+	}
+	f.request = append([]byte(nil), packet...)
+	return nil
+}
+
+func (f *loadPartialWriteTransport) ReadPacket(ctx context.Context, dst []byte) (int, error) {
+	if f.match && !f.replied && f.request != nil {
+		f.replied = true
+		reply := loadReplyForRequest(f.request)
+		copy(dst, reply)
+		return len(reply), nil
+	}
+	return 0, context.DeadlineExceeded
+}
+
+func (f *loadPartialWriteTransport) Close() error { return nil }
+
+func TestLoadPartialWriteFailurePreservesAcceptedAccounting(t *testing.T) {
+	for _, match := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unmatched", true: "drained-match"}[match], func(t *testing.T) {
+			app := &loadPartialWriteTransport{match: match}
+			tunnel := loadTunnel{app: app, managedAddress: func() netip.Addr { return netip.MustParseAddr("10.77.0.2") }}
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			var traffic loadTraffic
+			loadLoop(ctx, loadSettings{batch: 4, workload: "64", network: "udp"}, tunnel,
+				netip.MustParseAddrPort("10.77.0.1:26619"), 1, &traffic)
+
+			if app.writes != 2 || traffic.sent != 1 || traffic.writeAccepted != 1 ||
+				traffic.writeErrors != 1 || !traffic.failed {
+				t.Fatalf("partial write accounting = writes=%d sent=%d accepted=%d errors=%d failed=%t",
+					app.writes, traffic.sent, traffic.writeAccepted, traffic.writeErrors, traffic.failed)
+			}
+			if match {
+				if traffic.received != 1 || traffic.pendingAfterDrain != 0 {
+					t.Fatalf("drained match = received %d pending %d", traffic.received, traffic.pendingAfterDrain)
+				}
+			} else if traffic.received != 0 || traffic.pendingAfterDrain != 1 {
+				t.Fatalf("unmatched notification = received %d pending %d", traffic.received, traffic.pendingAfterDrain)
+			}
+			if err := traffic.conserved(); err != nil {
+				t.Fatal(err)
+			}
+			if err := traffic.invariant(); err == nil {
+				t.Fatal("failed window passed the strict invariant")
+			}
+		})
+	}
+}
+
+type loadPartialReadTransport struct {
+	requests [][]byte
+	read     int
+}
+
+func (f *loadPartialReadTransport) WritePacket(ctx context.Context, packet []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.requests = append(f.requests, append([]byte(nil), packet...))
+	return nil
+}
+
+func (f *loadPartialReadTransport) ReadPacket(ctx context.Context, dst []byte) (int, error) {
+	f.read++
+	if f.read == 1 && len(f.requests) != 0 {
+		reply := loadReplyForRequest(f.requests[0])
+		copy(dst, reply)
+		return len(reply), nil
+	}
+	if f.read == 2 {
+		return 0, errors.New("synthetic read failure")
+	}
+	return 0, context.DeadlineExceeded
+}
+
+func (f *loadPartialReadTransport) Close() error { return nil }
+
+func TestLoadReadFailureAfterPartialMatchPreservesConservation(t *testing.T) {
+	app := &loadPartialReadTransport{}
+	tunnel := loadTunnel{app: app, managedAddress: func() netip.Addr { return netip.MustParseAddr("10.77.0.2") }}
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	var traffic loadTraffic
+	loadLoop(ctx, loadSettings{batch: 4, workload: "64", network: "udp"}, tunnel,
+		netip.MustParseAddrPort("10.77.0.1:26619"), 1, &traffic)
+
+	if len(app.requests) != 4 || traffic.sent != 4 || traffic.writeAccepted != 4 ||
+		traffic.readErrors != 1 || traffic.drainDeadlineExits == 0 || !traffic.failed {
+		t.Fatalf("partial read accounting = writes=%d sent=%d accepted=%d read_errors=%d drain_deadlines=%d failed=%t",
+			len(app.requests), traffic.sent, traffic.writeAccepted, traffic.readErrors,
+			traffic.drainDeadlineExits, traffic.failed)
+	}
+	if traffic.received != 1 || traffic.pendingAfterDrain != 3 {
+		t.Fatalf("partial read match = received %d pending %d", traffic.received, traffic.pendingAfterDrain)
+	}
+	if err := traffic.conserved(); err != nil {
+		t.Fatal(err)
+	}
+	if err := traffic.invariant(); err == nil {
+		t.Fatal("read-failed window passed the strict invariant")
+	}
+}
+
+func loadReplyForRequest(request []byte) []byte {
+	reply := append([]byte(nil), request...)
+	copy(reply[12:16], request[16:20])
+	copy(reply[16:20], request[12:16])
+	copy(reply[20:22], request[22:24])
+	copy(reply[22:24], request[20:22])
+	return reply
+}
+
+func TestNativeLoadGoRowContractWithPythonGate(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 is unavailable for the producer/validator contract test")
+	}
+	root := t.TempDir()
+	base, candidate := filepath.Join(root, "base"), filepath.Join(root, "candidate")
+	for _, directory := range []string{base, candidate} {
+		if err := os.Mkdir(directory, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sample := loadSample{
+			Network: "udp", Workload: "64", Sessions: 1, Batch: 4,
+			ConfiguredSeconds: 3, ExpectedWindows: 3,
+			Seconds: 3, Sent: 1000, Received: 999, UnmatchedAfterDrain: 1,
+			PayloadBytes: 999 * 36, ReceivedBySize: [3]uint64{999, 0, 0},
+			P99: time.Millisecond, CPUSeconds: 1,
+			RSS: 16 << 20, FDs: 16, QueueDrops: 0,
+			StageSchema: 1, StageResets: 0, WriteAccepted: 1000,
+			WriteDeadlineExits: 0, WriteCanceled: 0, WriteErrors: 0,
+			ReadDeadlineExits: 0, DrainDeadlineExits: 0, ReadCanceled: 0, ReadErrors: 0,
+			UnmatchedResponses: 0, PendingCapRejections: 0,
+			SessionWriteSuccesses: 1000, DeliveredToApplication: 999,
+			DropSchema: 1, DropResets: 0,
+		}
+		rows := make([]loadSample, 3)
+		for index := range rows {
+			rows[index] = sample
+			rows[index].Window = index + 1
+		}
+		var encoded bytes.Buffer
+		encoder := json.NewEncoder(&encoded)
+		for _, row := range rows {
+			if err := encoder.Encode(row); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(directory, "metrics.jsonl"), encoded.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(directory, "metrics.jsonl.drop-schema.json"),
+			[]byte(`{"schema":1,"stage_schema":1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		environment := []byte(`{"schema":2,"dirty":false,"system":{"profiled":false}}`)
+		if err := os.WriteFile(filepath.Join(directory, "environment.json"), environment, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		participant := `{"nice":0,"scheduler":0,"affinity":[0,1],"quota_period_us":[[200000,100000]],"cpuset_effective":"0-1"}`
+		constraints := []byte(`{"driver":` + participant + `,"peer":` + participant + `}`)
+		if err := os.WriteFile(filepath.Join(directory, "metrics.jsonl.constraints.json"), constraints, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	validator := filepath.Join("..", "..", "tools", "check_native_load.py")
+	command := exec.CommandContext(t.Context(), python, validator, base, candidate, "--max-loss-ppm", "2000")
+	output, err := command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("Go-produced stage fixture rejected by Python gate: %v\n%s", err, output)
+	}
 }

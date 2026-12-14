@@ -20,7 +20,7 @@ import tempfile
 from pathlib import Path
 import sys
 
-from check_native_load import check_drop_counters, check_payload
+from check_native_load import check_drop_counters, check_payload, check_stage_counters
 
 
 SCHEMA = 1
@@ -180,12 +180,19 @@ def validate_environment(environment: dict) -> dict:
         drop_schema = environment["drop_schema"]
         if type(drop_schema) is not int or drop_schema not in (0, 1):
             raise InvalidEvidence("invalid external drop_schema")
+    if "stage_schema" not in environment:
+        stage_schema = None
+    else:
+        stage_schema = environment["stage_schema"]
+        if type(stage_schema) is not int or stage_schema != 1:
+            raise InvalidEvidence("invalid external stage_schema")
     if min(sessions, seconds, windows) < 1 or windows * seconds > 72 * 3600:
         raise InvalidEvidence("invalid external load settings")
     source(environment.get("source"))
     return {
         "run_id": run_id,
         "drop_schema": drop_schema,
+        "stage_schema": stage_schema,
         "network": network,
         "echo_addr": endpoint(environment.get("echo_addr")),
         "workload": workload,
@@ -338,8 +345,9 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
                 raise InvalidEvidence("payload accounting does not match the workload") from error
         try:
             check_drop_counters(row, settings["drop_schema"])
+            check_stage_counters(row, settings["stage_schema"])
         except (KeyError, TypeError, ValueError) as error:
-            raise InvalidEvidence(f"drop accounting is invalid: {error}") from error
+            raise InvalidEvidence(f"drop or stage accounting is invalid: {error}") from error
         aggregate["sent"] += sent
         aggregate["received"] += received
         aggregate["payload_bytes"] += payload
@@ -354,6 +362,11 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         first, last = count(rows[0], key), count(rows[-1], key)
         aggregate[key] = last - first if key not in client_resets else None
     aggregate["client_counter_scope"] = "first-to-last observed; no pre-run baseline"
+    aggregate["stage_evidence"] = {
+        "schema": settings["stage_schema"],
+        "coverage": "fields-present" if settings["stage_schema"] == 1 else "legacy-unavailable",
+        "attribution": "diagnostic-unreconciled" if settings["stage_schema"] == 1 else "unavailable",
+    }
     return rows, aggregate
 
 

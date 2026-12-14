@@ -66,6 +66,18 @@ sample varies with the host. Kernels with a working DCO device need
 separate measurements and must report the driver and backend used.
 [Benchmark harness](../tests/interop/comparative_bench_test.go) · [Go microbenchmark budgets](../tools/check_benchmarks.py) · [DCO decision](adr/0008-linux-data-offload.md)
 
+## Reusable performance evidence
+
+`make bench` now includes session-manager start/stop admission and cleanup in
+addition to the existing client and data-path budgets. `make bench-transport`
+runs portable UDP/TCP packet I/O, TCP framing and the Linux UDP batch prototype;
+`make bench-evidence` measures native-load reply and drop-evidence accounting.
+The exact commands, representative packet sizes, local observations, controlled
+two-host protocol and outstanding 64/128/256/512/1,000-session experiments are
+documented in [PERFORMANCE_BENCHMARKS.md](PERFORMANCE_BENCHMARKS.md). Transport
+batching was evaluated and deferred on current evidence; see
+[TRANSPORT_OPTIMIZATION.md](TRANSPORT_OPTIMIZATION.md).
+
 ## 2026-11-29 ARM64 and server-side follow-up
 
 The pinned Go 1.26.11 Linux ARM64 race, vet, build, and three-sample benchmark gates passed on the current candidate tree. The native-load rekey counter correction, external two-host load harness, and detailed test limitations are recorded in the 2026-11-29 evidence report. The raw three-sample benchmark log is retained under docs/evidence.

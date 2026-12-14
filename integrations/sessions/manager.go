@@ -30,8 +30,10 @@ type Limits struct {
 }
 
 // ResourceLimits caps estimated packet-buffer bytes and optionally file
-// descriptors. TLS, kernel sockets, stacks and other heap are outside this
-// estimate. One descriptor is reserved for each transport.
+// descriptors. BufferBytes is a declared bounded-buffer reservation, not total
+// process memory: TLS state, kernel socket buffers, goroutine stacks, cipher
+// state and runtime heap are outside it. One descriptor is reserved for each
+// transport.
 type ResourceLimits struct {
 	BufferBytes     int64
 	FileDescriptors int
@@ -215,15 +217,26 @@ func run(ctx context.Context, c *client.Client, open DeviceFactory) (result clie
 func (m *Manager) finish(lease *Lease, c *client.Client, result client.ErrorCode, cleanup CleanupStatus) {
 	lease.cancel()
 	lease.mu.Lock()
+	select {
+	case <-lease.done:
+		lease.mu.Unlock()
+		return
+	default:
+	}
 	if c != nil {
 		lease.final = c.Stats()
 	}
 	lease.client, lease.result, lease.cleanup = nil, result, cleanup
 	m.mu.Lock()
-	delete(m.leases, lease.id)
-	m.usage.PacketBytes -= lease.reserved.PacketBytes
-	m.usage.BufferBytes -= lease.reserved.BufferBytes
-	m.usage.FileDescriptors -= lease.reserved.FileDescriptors
+	// A lease is registered once and removed once. A stale completion may
+	// still publish its terminal state, but it must not release a reused
+	// identifier's reservation.
+	if m.leases[lease.id] == lease {
+		delete(m.leases, lease.id)
+		m.usage.PacketBytes -= lease.reserved.PacketBytes
+		m.usage.BufferBytes -= lease.reserved.BufferBytes
+		m.usage.FileDescriptors -= lease.reserved.FileDescriptors
+	}
 	close(lease.done)
 	m.mu.Unlock()
 	lease.mu.Unlock()
