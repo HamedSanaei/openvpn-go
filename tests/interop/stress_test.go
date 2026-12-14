@@ -178,21 +178,25 @@ func runLossySessionSoak(t *testing.T, binaryPath string, seed uint64, sessions,
 				}
 			}
 			if productionBudget {
-				if stats := c.Stats(); stats.Connections != 1 || stats.Reconnects != 0 {
-					t.Fatalf("Seed 29 diagnostic reconnected instead of rekeying in-session: %+v", stats)
-				}
-				reports := c.RekeyReports()
-				if len(reports) < 2 {
-					t.Fatalf("expected at least 2 in-session rekeys, got %+v", reports)
-				}
-				var keyIDs []uint8
-				for _, report := range reports {
-					if report.Generation != 1 || report.Code != "" {
-						t.Fatalf("unexpected rekey report in Seed 29 diagnostic: %+v", report)
+				verifyProductionState := func(stage string) []uint8 {
+					t.Helper()
+					if stats := c.Stats(); stats.Connections != 1 || stats.Reconnects != 0 {
+						t.Fatalf("Seed 29 diagnostic reconnected %s: %+v", stage, stats)
 					}
-					keyIDs = append(keyIDs, report.KeyID)
+					reports := c.RekeyReports()
+					if len(reports) < 2 {
+						t.Fatalf("expected at least 2 in-session rekeys %s, got %+v", stage, reports)
+					}
+					var keyIDs []uint8
+					for _, report := range reports {
+						if report.Generation != 1 || report.Code != "" {
+							t.Fatalf("unexpected rekey report %s in Seed 29 diagnostic: %+v", stage, report)
+						}
+						keyIDs = append(keyIDs, report.KeyID)
+					}
+					return keyIDs
 				}
-				t.Logf("seed=%d rekeys=%v connections=%d", seed+uint64(index), keyIDs, c.Stats().Connections)
+				verifyProductionState("before post-rekey echo")
 				// Verify authenticated bidirectional traffic after all rekeys.
 				info, ok := c.ControlInfo()
 				if !ok || info.KeyID == 0 {
@@ -203,18 +207,26 @@ func runLossySessionSoak(t *testing.T, binaryPath string, seed uint64, sessions,
 					binary.BigEndian.PutUint32(seedPayload[:4], uint32(packets+attempt))
 					packet := ipv4UDP(info.TunnelIP.AsSlice(), dst.IP.To4(), uint16(26000+index), uint16(dst.Port), seedPayload[:])
 					ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
-					err := app.WritePacket(ctx, packet)
-					if err == nil {
-						for {
-							n, rerr := app.ReadPacket(ctx, buf[:])
-							if rerr != nil {
-								break
+					if err := app.WritePacket(ctx, packet); err != nil {
+						cancel()
+						if !errors.Is(err, context.DeadlineExceeded) || t.Context().Err() != nil {
+							t.Fatalf("post-rekey echo write failed in Seed 29 diagnostic: %v", err)
+						}
+						continue
+					}
+					for {
+						n, rerr := app.ReadPacket(ctx, buf[:])
+						if rerr != nil {
+							if !errors.Is(rerr, context.DeadlineExceeded) || t.Context().Err() != nil {
+								cancel()
+								t.Fatalf("post-rekey echo read failed in Seed 29 diagnostic: %v", rerr)
 							}
-							if n == 28+len(seedPayload) && bytes.Equal(buf[32:n], seedPayload[4:]) &&
-								binary.BigEndian.Uint32(buf[28:32]) == uint32(packets+attempt) {
-								delivered = true
-								break
-							}
+							break
+						}
+						if n == 28+len(seedPayload) && bytes.Equal(buf[32:n], seedPayload[4:]) &&
+							binary.BigEndian.Uint32(buf[28:32]) == uint32(packets+attempt) {
+							delivered = true
+							break
 						}
 					}
 					cancel()
@@ -225,6 +237,8 @@ func runLossySessionSoak(t *testing.T, binaryPath string, seed uint64, sessions,
 				if !delivered {
 					t.Fatal("post-rekey verified echo failed in Seed 29 diagnostic")
 				}
+				keyIDs := verifyProductionState("after post-rekey echo")
+				t.Logf("seed=%d rekeys=%v connections=%d", seed+uint64(index), keyIDs, c.Stats().Connections)
 			}
 			stats := relay.Stats()
 			t.Logf("seed=%d received=%d missed=%d relay=%+v", seed+uint64(index), received, missed, stats)

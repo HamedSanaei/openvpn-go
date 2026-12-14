@@ -475,11 +475,15 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 		assertNoPacket := func() {
 			t.Helper()
 			synctest.Wait()
-			ctx, cancel := context.WithCancel(t.Context())
-			cancel()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
+			defer cancel()
 			var buf [512]byte
-			if n, err := remote.ReadPacket(ctx, buf[:]); err == nil {
+			n, err := remote.ReadPacket(ctx, buf[:])
+			if err == nil {
 				t.Fatalf("unexpected premature control packet (%d bytes)", n)
+			}
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("unexpected error checking for premature control packet: %v", err)
 			}
 		}
 		sendPeer := func(op wire.Opcode, id uint32, payload []byte, acks ...uint32) {
@@ -529,9 +533,10 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 		sendPeer(wire.ACK, 0, nil, 2, 0)
 
 		// Verify no premature retry before initialRetry (2s), then exact delivery at 2s.
-		time.Sleep(initialRetry - time.Millisecond)
+		retry1At := flight1Start.Add(initialRetry)
+		time.Sleep(time.Until(retry1At.Add(-time.Millisecond)))
 		assertNoPacket()
-		time.Sleep(time.Millisecond)
+		time.Sleep(time.Until(retry1At))
 		synctest.Wait()
 		retry1 := readPacket()
 		if retry1.ID != 1 || !bytes.Equal(retry1.Payload, p1.Payload) || time.Since(flight1Start) != initialRetry {
@@ -539,9 +544,10 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 		}
 
 		// Drop retry #1 (loss #2); verify no premature retry before +4s, then exact delivery at 6s total.
-		time.Sleep(2*initialRetry - time.Millisecond)
+		retry2At := retry1At.Add(2 * initialRetry)
+		time.Sleep(time.Until(retry2At.Add(-time.Millisecond)))
 		assertNoPacket()
-		time.Sleep(time.Millisecond)
+		time.Sleep(time.Until(retry2At))
 		synctest.Wait()
 		retry2 := readPacket()
 		if retry2.ID != 1 || !bytes.Equal(retry2.Payload, p1.Payload) || time.Since(flight1Start) != 3*initialRetry {
@@ -564,9 +570,10 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 		if p3.ID != 3 {
 			t.Fatalf("flight 2 packet ID = %d, want 3", p3.ID)
 		}
-		time.Sleep(initialRetry - time.Millisecond)
+		retry3At := flight2Start.Add(initialRetry)
+		time.Sleep(time.Until(retry3At.Add(-time.Millisecond)))
 		assertNoPacket()
-		time.Sleep(time.Millisecond)
+		time.Sleep(time.Until(retry3At))
 		synctest.Wait()
 		retry3 := readPacket()
 		if retry3.ID != 3 || string(retry3.Payload) != "client-finished" || time.Since(flight2Start) != initialRetry {
