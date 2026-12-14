@@ -42,3 +42,59 @@ OPENVPN_LOAD_SESSIONS=64 OPENVPN_LOAD_SECONDS=360 OPENVPN_LOAD_WINDOWS=240 \
 
 Use 720 windows for the 72-hour qualification workload.
 [Native workload and evidence requirements](../NATIVE_LOAD.md)
+
+## 2026-12-14 pre-beta root-cause follow-up (Seed 29)
+
+Historical failures above are retained unchanged. A fresh investigation on the
+pre-beta hardening branch (branched from `da295ad60288b3fa0fca4dcf282c76802dc5a589`,
+Go 1.26.11, `-race`, isolated Linux `unshare -Urn` namespaces on WSL2
+`6.6.114.1-microsoft-standard-WSL2`) reproduced and isolated the intermittent
+four-client, 400-packet Seed 29 lease 3 (`seed=32`) timeout:
+
+- **OpenVPN Community 2.6.23** (`e73349a42fe1c8630ace00cc75b6e6e5c86c65981fe5ae2cd3ab1c680611ed52`):
+  10 passes and 1 failure across 11 unmodified runs (`TestLossySessionSoak/3`
+  timed out at `8.001s` in `phase=tls_verification` on Key ID 2), plus 1 failure
+  in 5 packet-traced 4-lease diagnostic runs.
+- **OpenVPN Community 2.7.9** (`c7bffd3b7b4e5c8ae9c2c5958b65121fd429b6c3b8a9ce4060c766c8c00e0994`):
+  5 passes and 3 failures across 8 unmodified runs (two 8-second `waitForKeyID`
+  timeouts waiting for Key ID 2 on lease 3, and one `8.001s` `phase=reset_ack`
+  timeout on Key ID 3 following a lost Key ID 2 final ACK).
+- **Existing nightly seeds (`34`, `2131`, `59341`):** 3/3 passed on both 2.6.23
+  and 2.7.9 under `-race` (`9.84s–12.15s`, heap `553–569 KiB`, 5 goroutines).
+  `TestRekeyWaitsForSharedAdmission` and `TestUDPRekeyRecoversLostPreviousACK`
+  also passed on both peers under `-race`.
+
+### Confirmed root cause
+
+Control-packet traces and inspection of `testkit.Relay`'s deterministic PCG
+loss stream confirm this is a **test-fixture timing boundary under clustered
+packet loss**, not a production rekey state-machine, activation, replay or race
+defect:
+
+1. Every delivered control packet on lease 3 (`seed=32`) completed in `< 12 ms`,
+   and `ackLane` recovered lost previous-generation ACKs cleanly.
+2. Lease 3 (`rand.NewPCG(32, 1)` / `rand.NewPCG(32, 2)`) injects a tight
+   5-packet loss cluster at client→server indices `[286, 290, 295]` and
+   server→client back-to-back indices `[293, 294]`. None of the 12 leases in
+   nightly seeds `34`, `2131` or `59341` have an equivalent cluster in that
+   range.
+3. At checkpoint `seq = 2*400/3 = 266`, lease 3 has sent ~283 packets and
+   pauses data traffic inside `waitForKeyID(t, c, 2)` just as Key ID 2 begins,
+   driving Key ID 2's control flights directly through the 5-loss cluster.
+4. Under the documented 2-second exponential backoff (`2s -> 4s -> 8s`, shared
+   by both OpenVPN-Go and the OpenVPN 2.6.23/2.7.9 reference server), dropping
+   three distinct flights once takes `6.06s` (barely passing), whereas a single
+   extra keepalive shifts `id=1`'s retry onto `#290` (dropped twice: `2s + 4s =
+   6s`) followed by `id=3` hitting `#295` (`+2s`), requiring `8.03s` — just
+   beyond the test fixture's 8-second `HandshakeTimeout` (`tests/interop/control_test.go`)
+   and `waitForKeyID` limit (`tests/interop/data_test.go`). The production
+   default `HandshakeTimeout` is `60s`.
+
+A deterministic `synctest` unit regression
+(`TestSoftResetRecoversClusteredLossAndBackoff` in
+`internal/control/reliable_test.go`) now verifies this exact multi-loss
+`SoftReset` sequence without modifying production reliability timers or
+arbitrarily relaxing test timeouts. Because Seed 29 remains sensitive to the
+unchanged 8-second fixture limit, it is not added to
+`.github/workflows/lossy-soak.yml`; the nightly matrix retains `[34, 2131,
+59341]`.
