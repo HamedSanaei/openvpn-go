@@ -343,7 +343,12 @@ func checksum(payload []byte, sum uint32) uint16 {
 
 func waitForKeyID(t *testing.T, c *client.Client, want uint8) {
 	t.Helper()
-	until := time.Now().Add(8 * time.Second)
+	waitForKeyIDWithin(t, c, want, 8*time.Second)
+}
+
+func waitForKeyIDWithin(t *testing.T, c *client.Client, want uint8, timeout time.Duration) {
+	t.Helper()
+	until := time.Now().Add(timeout)
 	for time.Now().Before(until) {
 		info, ok := c.ControlInfo()
 		if !ok {

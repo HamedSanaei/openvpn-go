@@ -448,11 +448,11 @@ func TestMuxQueueBoundsAndDiscardedDatagrams(t *testing.T) {
 	}
 }
 
-// TestSoftResetRecoversClusteredLossAndBackoff deterministically exercises the
-// exact multi-loss pattern observed on Seed 29 lease 3 (key ID 2): the first
-// fragment of a split flight is lost twice while the second is acknowledged,
-// followed by a single loss on the next flight. It verifies strict ordering,
-// exact 2s -> 4s exponential backoff, and clean drain without stalls.
+// TestSoftResetRecoversClusteredLossAndBackoff is a scripted reliable-control
+// layer test (not a full TLS/rekey lifecycle proof) exercising a two-fragment
+// flight where id=1 is dropped twice while id=2 is acknowledged, followed by a
+// single drop on id=3. It verifies no premature retransmission, exact 2s -> 4s
+// virtual-clock backoff intervals, strict ordering and clean drain.
 func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		self, remote := testkit.PacketPipe(16, 512)
@@ -471,6 +471,16 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 				t.Fatal(err)
 			}
 			return p
+		}
+		assertNoPacket := func() {
+			t.Helper()
+			synctest.Wait()
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			var buf [512]byte
+			if n, err := remote.ReadPacket(ctx, buf[:]); err == nil {
+				t.Fatalf("unexpected premature control packet (%d bytes)", n)
+			}
 		}
 		sendPeer := func(op wire.Opcode, id uint32, payload []byte, acks ...uint32) {
 			t.Helper()
@@ -505,6 +515,7 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 		}
 
 		// Write a two-fragment flight (chunkSize=64 -> id=1 of 64B, id=2 of 16B).
+		flight1Start := time.Now()
 		flight1 := bytes.Repeat([]byte{'a'}, 80)
 		if _, err := s.Conn().Write(flight1); err != nil {
 			t.Fatal(err)
@@ -516,22 +527,25 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 		}
 		// Drop id=1 (loss #1); peer receives id=2 and sends SACK [2, 0].
 		sendPeer(wire.ACK, 0, nil, 2, 0)
-		synctest.Wait()
 
-		// Retry #1 of id=1 arrives after initialRetry (2s); drop it again (loss #2).
-		time.Sleep(initialRetry)
+		// Verify no premature retry before initialRetry (2s), then exact delivery at 2s.
+		time.Sleep(initialRetry - time.Millisecond)
+		assertNoPacket()
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		retry1 := readPacket()
-		if retry1.ID != 1 || !bytes.Equal(retry1.Payload, p1.Payload) {
-			t.Fatalf("first retry = id=%d len=%d", retry1.ID, len(retry1.Payload))
+		if retry1.ID != 1 || !bytes.Equal(retry1.Payload, p1.Payload) || time.Since(flight1Start) != initialRetry {
+			t.Fatalf("first retry = id=%d len=%d elapsed=%s", retry1.ID, len(retry1.Payload), time.Since(flight1Start))
 		}
 
-		// Retry #2 of id=1 waits 4s (2s << 1), totaling 6s; deliver it now.
-		time.Sleep(2 * initialRetry)
+		// Drop retry #1 (loss #2); verify no premature retry before +4s, then exact delivery at 6s total.
+		time.Sleep(2*initialRetry - time.Millisecond)
+		assertNoPacket()
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		retry2 := readPacket()
-		if retry2.ID != 1 || !bytes.Equal(retry2.Payload, p1.Payload) {
-			t.Fatalf("second retry = id=%d len=%d", retry2.ID, len(retry2.Payload))
+		if retry2.ID != 1 || !bytes.Equal(retry2.Payload, p1.Payload) || time.Since(flight1Start) != 3*initialRetry {
+			t.Fatalf("second retry = id=%d len=%d elapsed=%s", retry2.ID, len(retry2.Payload), time.Since(flight1Start))
 		}
 		sendPeer(wire.Control, 1, []byte("server-hello"), 1, 2, 0)
 
@@ -541,7 +555,8 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 			t.Fatalf("peer flight 1 = %q, %v", buf[:n], err)
 		}
 
-		// Write next flight (id=3) and drop it once (loss #3 -> +2s, total >8s).
+		// Write next flight (id=3) and drop it once (loss #3 -> +2s, total 8s elapsed).
+		flight2Start := time.Now()
 		if _, err := s.Conn().Write([]byte("client-finished")); err != nil {
 			t.Fatal(err)
 		}
@@ -549,16 +564,21 @@ func TestSoftResetRecoversClusteredLossAndBackoff(t *testing.T) {
 		if p3.ID != 3 {
 			t.Fatalf("flight 2 packet ID = %d, want 3", p3.ID)
 		}
-		time.Sleep(initialRetry)
+		time.Sleep(initialRetry - time.Millisecond)
+		assertNoPacket()
+		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		retry3 := readPacket()
-		if retry3.ID != 3 || string(retry3.Payload) != "client-finished" {
-			t.Fatalf("flight 2 retry = id=%d payload=%q", retry3.ID, retry3.Payload)
+		if retry3.ID != 3 || string(retry3.Payload) != "client-finished" || time.Since(flight2Start) != initialRetry {
+			t.Fatalf("flight 2 retry = id=%d payload=%q elapsed=%s", retry3.ID, retry3.Payload, time.Since(flight2Start))
 		}
 		sendPeer(wire.ACK, 0, nil, 3, 2, 1, 0)
 
 		if err := s.Drain(t.Context()); err != nil {
 			t.Fatalf("drain after clustered loss failed: %v", err)
+		}
+		if elapsed := time.Since(flight1Start); elapsed != 4*initialRetry {
+			t.Fatalf("total scripted backoff elapsed = %s, want %s", elapsed, 4*initialRetry)
 		}
 	})
 }

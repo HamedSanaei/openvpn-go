@@ -64,27 +64,26 @@ func TestEffectiveTunnelMTUDefaultPolicy(t *testing.T) {
 	}
 }
 
-func TestOpenMTUAdvertisementAndEffectiveCeilingConsistency(t *testing.T) {
+func TestPacketBudgetAndApplyTunnelMTUComposition(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		udp            bool
-		maxPacketSize  int
-		tunnelMTU      int
-		fragmentSize   int
-		pushedMTU      int
-		wantAdvertised int
-		wantEffective  int
+		name          string
+		udp           bool
+		maxPacketSize int
+		tunnelMTU     int
+		fragmentSize  int
+		pushedMTU     int
+		wantEffective int
 	}{
-		{"udp_default_no_push", true, transport.DefaultPacketSize, 0, 0, 0, 1500, 1500},
-		{"tcp_default_no_push", false, transport.DefaultPacketSize, 0, 0, 0, 1500, 1500},
-		{"udp_explicit_below_1500", true, transport.DefaultPacketSize, 1400, 0, 0, 1400, 1400},
-		{"tcp_explicit_above_1500", false, transport.DefaultPacketSize, 2000, 0, 0, 2000, 2000},
-		{"udp_pushed_smaller", true, transport.DefaultPacketSize, 0, 0, 1320, 1500, 1320},
-		{"udp_pushed_larger", true, transport.DefaultPacketSize, 0, 0, 1600, 1500, 1600},
-		{"udp_frame_budget_limited", true, 1400, 0, 0, 0, 1376, 1376},
-		{"tcp_frame_budget_caps_explicit", false, 1400, 2000, 0, 0, 1376, 1376},
-		{"udp_fragmented_default", true, transport.DefaultPacketSize, 0, 1200, 0, 1500, 1500},
-		{"udp_fragmented_explicit_2000", true, transport.DefaultPacketSize, 2000, 1200, 0, 2000, 2000},
+		{"udp_default_no_push", true, transport.DefaultPacketSize, 0, 0, 0, 1500},
+		{"tcp_default_no_push", false, transport.DefaultPacketSize, 0, 0, 0, 1500},
+		{"udp_explicit_below_1500", true, transport.DefaultPacketSize, 1400, 0, 0, 1400},
+		{"tcp_explicit_above_1500", false, transport.DefaultPacketSize, 2000, 0, 0, 2000},
+		{"udp_pushed_smaller", true, transport.DefaultPacketSize, 0, 0, 1320, 1320},
+		{"udp_pushed_larger", true, transport.DefaultPacketSize, 0, 0, 1600, 1600},
+		{"udp_frame_budget_limited", true, 1400, 0, 0, 0, 1376},
+		{"tcp_frame_budget_caps_explicit", false, 1400, 2000, 0, 0, 1376},
+		{"udp_fragmented_default", true, transport.DefaultPacketSize, 0, 1200, 0, 1500},
+		{"udp_fragmented_explicit_2000", true, transport.DefaultPacketSize, 2000, 1200, 0, 2000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := Options{
@@ -98,13 +97,6 @@ func TestOpenMTUAdvertisementAndEffectiveCeilingConsistency(t *testing.T) {
 			}
 			if (tc.fragmentSize != 0) != (fragments != nil) {
 				t.Fatalf("fragmenter presence = %t, want %t", fragments != nil, tc.fragmentSize != 0)
-			}
-			advertised := defaultTunnelMTU
-			if opts.TunnelMTU != 0 || budgetMTU < defaultTunnelMTU {
-				advertised = budgetMTU
-			}
-			if advertised != tc.wantAdvertised {
-				t.Fatalf("advertised MTU = %d, want %d", advertised, tc.wantAdvertised)
 			}
 			info := tlscontrol.Negotiation{Tunnel: tunnel.Configuration{MTU: uint16(tc.pushedMTU)}}
 			if err := applyTunnelMTU(&info, budgetMTU, opts.TunnelMTU); err != nil {

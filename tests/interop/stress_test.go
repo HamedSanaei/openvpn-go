@@ -38,6 +38,23 @@ func TestLossySessionSoak(t *testing.T) {
 	if long {
 		sessions, packets = 4, 400
 	}
+	runLossySessionSoak(t, binaryPath, seed, sessions, packets, long, false)
+}
+
+// TestLossySessionSoakSeed29ProductionBudget is a separate opt-in full-session
+// diagnostic for the 4-lease, 400-packet Seed 29 workload using the client's
+// production default HandshakeTimeout (60s) and a bounded 30s key-transition
+// observer, without relaxing the fast TestLossySessionSoak gate or hiding
+// reconnects.
+func TestLossySessionSoakSeed29ProductionBudget(t *testing.T) {
+	if os.Getenv("OPENVPN_SOAK_SEED29_DIAG") != "1" {
+		t.Skip("explicit opt-in for bounded Seed 29 full-session diagnostic")
+	}
+	runLossySessionSoak(t, interopPeer(t), 29, 4, 400, true, true)
+}
+
+func runLossySessionSoak(t *testing.T, binaryPath string, seed uint64, sessions, packets int, long, productionBudget bool) {
+	t.Helper()
 	pki := testkit.NewPKI(t)
 	fixture := makePKIFixture(t, binaryPath, pki)
 	port, echo := startDataPeer(t, fixture, "udp", "tls", false, "1.2", "AES-256-GCM", "--duplicate-cn")
@@ -56,12 +73,16 @@ func TestLossySessionSoak(t *testing.T) {
 		runtime.GC()
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
-		t.Logf("seed=%d leases=%d packets_per_lease=%d elapsed=%s heap_bytes=%d goroutines=%d",
-			seed, sessions, packets, time.Since(start), mem.HeapAlloc, runtime.NumGoroutine())
+		t.Logf("seed=%d leases=%d packets_per_lease=%d production_budget=%t elapsed=%s heap_bytes=%d goroutines=%d",
+			seed, sessions, packets, productionBudget, time.Since(start), mem.HeapAlloc, runtime.NumGoroutine())
 		if mem.HeapAlloc > 64<<20 {
 			t.Fatal("post-soak heap exceeded 64 MiB")
 		}
 	})
+	keyWait := 8 * time.Second
+	if productionBudget {
+		keyWait = 30 * time.Second
+	}
 	for index := range sessions {
 		t.Run(strconv.Itoa(index), func(t *testing.T) {
 			t.Parallel()
@@ -71,6 +92,11 @@ func TestLossySessionSoak(t *testing.T) {
 			}
 			t.Cleanup(relay.Close)
 			cfg := fixture.config(pki, "udp", "tls", uint16(relay.Address().Port), false)
+			if productionBudget {
+				// Use the client's existing 60s default HandshakeTimeout rather
+				// than the fast 8s test-fixture timeout.
+				cfg.HandshakeTimeout = 0
+			}
 			cfg.RekeyInterval = 2 * time.Second
 			c, app := connectData(t, cfg)
 			t.Cleanup(func() {
@@ -139,7 +165,7 @@ func TestLossySessionSoak(t *testing.T) {
 				}
 				if seq == packets/3 {
 					if info, _ := c.ControlInfo(); info.KeyID == 0 {
-						waitForKeyID(t, c, 1)
+						waitForKeyIDWithin(t, c, 1, keyWait)
 					}
 				}
 				if seq == 2*packets/3 {
@@ -147,8 +173,57 @@ func TestLossySessionSoak(t *testing.T) {
 						t.Fatal("rekey did not survive impairment")
 					}
 					if info, _ := c.ControlInfo(); info.KeyID == 1 {
-						waitForKeyID(t, c, 2)
+						waitForKeyIDWithin(t, c, 2, keyWait)
 					}
+				}
+			}
+			if productionBudget {
+				if stats := c.Stats(); stats.Connections != 1 || stats.Reconnects != 0 {
+					t.Fatalf("Seed 29 diagnostic reconnected instead of rekeying in-session: %+v", stats)
+				}
+				reports := c.RekeyReports()
+				if len(reports) < 2 {
+					t.Fatalf("expected at least 2 in-session rekeys, got %+v", reports)
+				}
+				var keyIDs []uint8
+				for _, report := range reports {
+					if report.Generation != 1 || report.Code != "" {
+						t.Fatalf("unexpected rekey report in Seed 29 diagnostic: %+v", report)
+					}
+					keyIDs = append(keyIDs, report.KeyID)
+				}
+				t.Logf("seed=%d rekeys=%v connections=%d", seed+uint64(index), keyIDs, c.Stats().Connections)
+				// Verify authenticated bidirectional traffic after all rekeys.
+				info, ok := c.ControlInfo()
+				if !ok || info.KeyID == 0 {
+					t.Fatalf("final control state after Seed 29 diagnostic: %+v (ok=%t)", info, ok)
+				}
+				delivered := false
+				for attempt := range 10 {
+					binary.BigEndian.PutUint32(seedPayload[:4], uint32(packets+attempt))
+					packet := ipv4UDP(info.TunnelIP.AsSlice(), dst.IP.To4(), uint16(26000+index), uint16(dst.Port), seedPayload[:])
+					ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
+					err := app.WritePacket(ctx, packet)
+					if err == nil {
+						for {
+							n, rerr := app.ReadPacket(ctx, buf[:])
+							if rerr != nil {
+								break
+							}
+							if n == 28+len(seedPayload) && bytes.Equal(buf[32:n], seedPayload[4:]) &&
+								binary.BigEndian.Uint32(buf[28:32]) == uint32(packets+attempt) {
+								delivered = true
+								break
+							}
+						}
+					}
+					cancel()
+					if delivered {
+						break
+					}
+				}
+				if !delivered {
+					t.Fatal("post-rekey verified echo failed in Seed 29 diagnostic")
 				}
 			}
 			stats := relay.Stats()
