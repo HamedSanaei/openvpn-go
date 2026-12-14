@@ -233,3 +233,80 @@ before certifying a release. [Interop harness plan](../tests/interop/README.md)
 
 
 > **2026-11-29 follow-up:** A separate two-host Access Server 3.2.4 exploratory run covered UDP/TCP, AES-128/256-GCM, forced UDP rekey, reconnect/data exchange, and TLS-proxy identity checks. It used Go 1.27.4 rather than the pinned Go 1.26.11 and is therefore recorded as exploratory, not as the final release gate. See [the detailed evidence report](evidence/server-side-load-and-interop-2026-11-29.md).
+
+### 2026-12-14 pre-beta MTU and rekey qualification
+
+Executed on exact clean Go code commit `11a45c3dda7988a58835d24cb49bdf9ee72d7791`
+(clean working tree, Linux/amd64 WSL2 `6.6.114.1-microsoft-standard-WSL2`,
+pinned Go `1.26.11`, `-race`) in isolated loopback network namespaces
+(`unshare -Urn`) against both signed Community reference builds (OpenSSL 3.0.13,
+DCO disabled):
+
+- OpenVPN Community **2.6.23** (executable SHA-256
+  `e73349a42fe1c8630ace00cc75b6e6e5c86c65981fe5ae2cd3ab1c680611ed52`)
+- OpenVPN Community **2.7.9** (executable SHA-256
+  `c7bffd3b7b4e5c8ae9c2c5958b65121fd429b6c3b8a9ce4060c766c8c00e0994`)
+
+Reproducible live command:
+
+~~~sh
+OPENVPN_INTEROP_BIN="$PEER" go test -race -v -count=1 -timeout 3m ./tests/interop \
+    -run '^(TestDataIPv6OpenVPN26|TestDataRekeyOpenVPN26|TestNativeUDPFrameLimitInAuthenticatedMTU|TestFailoverReconnectOpenVPN26)$'
+~~~
+
+#### Live classic `DATA_V2` results (exact commit `11a45c3dda7988a58835d24cb49bdf9ee72d7791`)
+
+All live tests below exercise classic `DATA_V2` with TLS exporter derivation
+and verify actual bidirectional payload bytes (not lengths or counters alone):
+
+| Live test / subcase | Scope verified | 2.6.23 | 2.7.9 |
+|---|---|---|---|
+| `TestNativeUDPFrameLimitInAuthenticatedMTU/udp_implicit` | UDP default MTU 1,500 (`serverMTU=1500`); `ControlInfo.Tunnel.MTU == MaxTunnelPacketSize == 1500`; bidirectional N-byte echo; outbound N+1 drop (`PacketDrops` +1, non-delivery to peer); N-byte recovery | PASS (`0.10s`) | PASS (`0.09s`) |
+| `TestNativeUDPFrameLimitInAuthenticatedMTU/udp_explicit_below_1500` | UDP local explicit MTU 1,400 (`serverMTU=1500`); bidirectional N-byte echo; outbound N+1 drop (`PacketDrops` +1); inbound N+1 drop (`OversizedPayloadDrops` +1, non-delivery to app); N-byte recovery | PASS (`0.10s`) | PASS (`0.08s`) |
+| `TestNativeUDPFrameLimitInAuthenticatedMTU/udp_local_above_1500` | UDP local explicit MTU 1,800 (`serverMTU=1900`, server TUN raised to 1,900); bidirectional N-byte echo; outbound + inbound N+1 drops; N-byte recovery | PASS (`0.11s`) | PASS (`0.11s`) |
+| `TestNativeUDPFrameLimitInAuthenticatedMTU/udp_pushed_above_1500` | UDP pushed `tun-mtu 1600` (`serverMTU=1700`, server TUN raised to 1,700); bidirectional N-byte echo; outbound + inbound N+1 drops; N-byte recovery | PASS (`0.11s`) | PASS (`0.07s`) |
+| `TestNativeUDPFrameLimitInAuthenticatedMTU/udp_combined_local_cap` | UDP local cap 1,500 vs pushed `tun-mtu 1600` (`serverMTU=1700`); effective MTU 1,500; bidirectional N-byte echo; outbound + inbound N+1 drops; N-byte recovery | PASS (`0.12s`) | PASS (`0.07s`) |
+| `TestNativeUDPFrameLimitInAuthenticatedMTU/tcp_implicit` | TCP default MTU 1,500 (`serverMTU=1500`); bidirectional N-byte echo; outbound N+1 drop (`PacketDrops` +1); N-byte recovery | PASS (`0.14s`) | PASS (`0.07s`) |
+| `TestNativeUDPFrameLimitInAuthenticatedMTU/tcp_pushed_smaller` | TCP pushed `tun-mtu 1320` (`serverMTU=1500`); bidirectional N-byte echo; outbound + inbound N+1 drops (`OversizedPayloadDrops` +1); N-byte recovery | PASS (`0.19s`) | PASS (`0.07s`) |
+| `TestDataRekeyOpenVPN26/server-initiated` | UDP `tls-crypt-v2`, pushed `tun-mtu 1320` (`serverMTU=1500`), real server-initiated key transition; MTU 1,320 + bidirectional N-byte + outbound/inbound N+1 drops verified before and after rekey | PASS (`2.45s`) | PASS (`1.28s`) |
+| `TestDataRekeyOpenVPN26/client-initiated-rollover` | TCP `tls-auth`, pushed `tun-mtu 1320` (`serverMTU=1500`), 10-round client-initiated key-ID rollover (`0 -> 1..7 -> 1..3`); MTU 1,320 + bidirectional N-byte + outbound/inbound N+1 drops verified across every generation | PASS (`12.50s`) | PASS (`12.34s`) |
+| `TestFailoverReconnectOpenVPN26` | Multi-endpoint failover, reconnect and traffic continuity | PASS (`4.50s`) | PASS (`4.34s`) |
+| `TestDataIPv6OpenVPN26` | Live IPv6 tunnel traffic over IPv6 UDP | PASS (`0.09s`) | PASS (`0.08s`) |
+
+Live inbound N+1 drop checks (`checkInboundOversize`, asserting
+`OversizedPayloadDrops` +1 and non-delivery to the application) run in the
+**5 of 7** `TestNativeUDPFrameLimitInAuthenticatedMTU` subcases where
+`serverMTU > want` (`udp_explicit_below_1500`, `udp_local_above_1500`,
+`udp_pushed_above_1500`, `udp_combined_local_cap`, `tcp_pushed_smaller`) and
+across every generation of `TestDataRekeyOpenVPN26` (`serverMTU=1500 > 1320`).
+In `udp_implicit` and `tcp_implicit`, `serverMTU == want == 1500`, so the
+server's Linux TUN interface cannot inject a 1,501-byte IPv4 packet; those two
+subcases verify bidirectional 1,500-byte payloads, outbound 1,501-byte
+rejection, and post-rejection recovery. Earlier branch runs also passed
+`TestRekeyWaitsForSharedAdmission`, `TestUDPRekeyRecoversLostPreviousACK`, and
+long-mode `TestLossySessionSoak` seeds `34`, `2131` and `59341` on both peers.
+
+#### Deterministic unit and synthetic coverage (distinct from live `DATA_V2` runs)
+
+The following policy paths are verified by deterministic unit tests rather than
+live Community peers:
+
+- **`DATA_V1`, `DATA_V2`, and UDP fragmentation bounds:**
+  `TestTunnelMTUPacketBoundary` and `TestPacketBudgetAndApplyTunnelMTUComposition`
+  in [mtu_policy_test.go](../internal/session/mtu_policy_test.go) verify
+  effective ceiling composition (`MaxPacketSize=16384` with `TunnelMTU=0`,
+  explicit below/above 1,500, pushed smaller/larger, no pushed MTU,
+  frame-budget ceiling, and IPv6 1,280-byte minimum enforcement) plus
+  synthetic `DATA_V1`, `DATA_V2` and fragmented N / N+1 boundaries
+  (`OversizedPayloadDrops` for unfragmented inbound drops and
+  `FragmentRejectedDrops` for fragmented inbound drops).
+- **Key Method 2 initial advertisement vs. accepted pushed `tun-mtu`:**
+  `TestKeyMethodAdvertisesConsistentTunnelMTU` in
+  [handshake_test.go](../internal/tlscontrol/handshake_test.go) verifies that
+  the client's initial Key Method 2 `tun-mtu` proposal matches the pre-push
+  configured/budgeted ceiling, independently from the post-handshake
+  authenticated pushed `tun-mtu` applied by `ApplyTunnelMTU`.
+
+Pure-Go userspace remains the sole supported beta backend (DCO is not shipped);
+the beta scope is a pure-Go OpenVPN TLS client library for integration and
+operational evaluation rather than full production capacity certification.

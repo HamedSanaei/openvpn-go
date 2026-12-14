@@ -198,8 +198,8 @@ func TestExternalNativeLoad(t *testing.T) {
 
 	if settings.warmup > 0 {
 		warmup := runLoadWindow(t, settings, tunnels, echo, settings.warmup, 0, time.Time{})
-		if warmup.CapHits != 0 {
-			t.Fatalf("warmup reached the load harness safety ceiling for %d tunnel(s)", warmup.CapHits)
+		if err := validateLoadWarmup(warmup); err != nil {
+			t.Fatal(err)
 		}
 	}
 	for window := 1; window <= settings.windows; window++ {

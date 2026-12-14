@@ -597,8 +597,8 @@ func TestNativeLoad(t *testing.T) {
 	t.Logf("workload ready: network=%s tunnels=%d windows=%d", settings.network, settings.sessions, settings.windows)
 	if settings.warmup != 0 {
 		warmup := runLoadWindow(t, settings, tunnels, echo.LocalAddr().(*net.UDPAddr).AddrPort(), settings.warmup, 0, time.Time{})
-		if warmup.CapHits != 0 {
-			t.Fatalf("warmup reached the load harness safety ceiling for %d tunnel(s)", warmup.CapHits)
+		if err := validateLoadWarmup(warmup); err != nil {
+			t.Fatal(err)
 		}
 	}
 	for i := 1; i <= settings.windows; i++ {
@@ -691,6 +691,17 @@ func validateLoadWindows(settings loadSettings, external bool) error {
 		return fmt.Errorf("load measurement must not exceed 72 hours")
 	}
 	return nil
+}
+
+// validateLoadWarmup enforces the shared warmup validity policy for both
+// native and external load callers without imposing measured throughput or
+// latency thresholds.
+func validateLoadWarmup(sample loadSample) error {
+	if sample.CapHits == 0 && sample.FailedTunnels == 0 {
+		return nil
+	}
+	return fmt.Errorf("load warmup failed: cap_hits=%d failed_tunnels=%d stage_resets=%d drop_resets=%d write_errors=%d read_errors=%d",
+		sample.CapHits, sample.FailedTunnels, sample.StageResets, sample.DropResets, sample.WriteErrors, sample.ReadErrors)
 }
 
 func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, echo netip.AddrPort, duration time.Duration, window int, restarting time.Time) loadSample {
@@ -1610,4 +1621,307 @@ func TestNativeLoadGoRowContractWithPythonGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Go-produced stage fixture rejected by Python gate: %v\n%s", err, output)
 	}
+}
+
+func TestValidateLoadWarmup(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		sample       loadSample
+		wantOK       bool
+		wantContains []string
+	}{
+		{
+			name: "healthy",
+			sample: loadSample{
+				Window: 0, Sent: 16, Received: 16, P99: time.Millisecond,
+			},
+			wantOK: true,
+		},
+		{
+			name: "ordinary_deadlines_and_late_responses",
+			sample: loadSample{
+				Window: 0, Sent: 12, Received: 8, LateResponses: 3, UnmatchedAfterDrain: 4,
+				WriteDeadlineExits: 1, ReadDeadlineExits: 2, DrainDeadlineExits: 1,
+				UnmatchedResponses: 1, SilentTunnels: 0, P99: 0,
+			},
+			wantOK: true,
+		},
+		{
+			name: "zero_received_without_failure",
+			sample: loadSample{
+				Window: 0, Sent: 4, Received: 0, UnmatchedAfterDrain: 4,
+				ReadDeadlineExits: 1, DrainDeadlineExits: 1, SilentTunnels: 1,
+			},
+			wantOK: true,
+		},
+		{
+			name:         "pending_cap_hit_only",
+			sample:       loadSample{Window: 0, CapHits: 1, PendingCapRejections: 1},
+			wantOK:       false,
+			wantContains: []string{"cap_hits=1", "failed_tunnels=0"},
+		},
+		{
+			name:         "failed_tunnel_without_cap_hit",
+			sample:       loadSample{Window: 0, FailedTunnels: 1},
+			wantOK:       false,
+			wantContains: []string{"cap_hits=0", "failed_tunnels=1"},
+		},
+		{
+			name:         "traffic_counter_reset",
+			sample:       loadSample{Window: 0, FailedTunnels: 1, StageResets: 1},
+			wantOK:       false,
+			wantContains: []string{"failed_tunnels=1", "stage_resets=1"},
+		},
+		{
+			name:         "drop_counter_reset",
+			sample:       loadSample{Window: 0, FailedTunnels: 1, DropResets: 1},
+			wantOK:       false,
+			wantContains: []string{"failed_tunnels=1", "drop_resets=1"},
+		},
+		{
+			name:         "fatal_write_io_error",
+			sample:       loadSample{Window: 0, FailedTunnels: 1, WriteErrors: 1},
+			wantOK:       false,
+			wantContains: []string{"failed_tunnels=1", "write_errors=1"},
+		},
+		{
+			name:         "fatal_read_io_error",
+			sample:       loadSample{Window: 0, FailedTunnels: 1, ReadErrors: 1},
+			wantOK:       false,
+			wantContains: []string{"failed_tunnels=1", "read_errors=1"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateLoadWarmup(tc.sample)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("validateLoadWarmup(%+v) = %v, want ok=%t", tc.sample, err, tc.wantOK)
+			}
+			for _, sub := range tc.wantContains {
+				if err == nil || !strings.Contains(err.Error(), sub) {
+					t.Fatalf("validateLoadWarmup error %v missing %q", err, sub)
+				}
+			}
+		})
+	}
+}
+
+type loadWarmupLateTransport struct {
+	mu       sync.Mutex
+	requests [][]byte
+	reads    int
+}
+
+func (f *loadWarmupLateTransport) WritePacket(ctx context.Context, packet []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.requests = append(f.requests, append([]byte(nil), packet...))
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *loadWarmupLateTransport) ReadPacket(ctx context.Context, dst []byte) (int, error) {
+	f.mu.Lock()
+	f.reads++
+	readNum := f.reads
+	var req []byte
+	if readNum == 2 && len(f.requests) != 0 {
+		req = f.requests[0]
+	}
+	f.mu.Unlock()
+	if readNum == 1 {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	}
+	if req != nil {
+		reply := loadReplyForRequest(req)
+		copy(dst, reply)
+		return len(reply), nil
+	}
+	return 0, context.DeadlineExceeded
+}
+
+func (f *loadWarmupLateTransport) Close() error { return nil }
+
+func TestRunLoadWindowWarmupAndMeasuredFailureHandling(t *testing.T) {
+	echo := netip.MustParseAddrPort("10.77.0.1:26619")
+	sourceAddr := func() netip.Addr { return netip.MustParseAddr("10.77.0.2") }
+	settings := loadSettings{
+		network: "udp", workload: "64", sessions: 1, windows: 1, batch: 2,
+		duration: time.Second, warmup: time.Second,
+	}
+
+	t.Run("warmup_ordinary_deadline_and_late_response", func(t *testing.T) {
+		tunnel := loadTunnel{
+			app:            &loadWarmupLateTransport{},
+			managedAddress: sourceAddr,
+			managedStatus:  func() (client.Stats, bool) { return client.Stats{PacketsSent: 2, PacketsReceived: 1}, false },
+		}
+		sample := runLoadWindow(t, settings, []loadTunnel{tunnel}, echo, 320*time.Millisecond, 0, time.Time{})
+		if sample.ReadDeadlineExits == 0 || sample.LateResponses != 1 || sample.Received != 1 ||
+			sample.CapHits != 0 || sample.FailedTunnels != 0 {
+			t.Fatalf("unexpected warmup deadline/late sample: read_deadlines=%d late=%d received=%d cap=%d failed=%d",
+				sample.ReadDeadlineExits, sample.LateResponses, sample.Received, sample.CapHits, sample.FailedTunnels)
+		}
+		if err := validateLoadWarmup(sample); err != nil {
+			t.Fatalf("ordinary warmup deadline/late diagnostics rejected: %v", err)
+		}
+	})
+
+	t.Run("warmup_pending_cap_hit", func(t *testing.T) {
+		previous := loadPendingCap
+		loadPendingCap = 2
+		t.Cleanup(func() { loadPendingCap = previous })
+
+		tunnel := loadTunnel{
+			app:            &loadCapTransport{},
+			managedAddress: sourceAddr,
+			managedStatus:  func() (client.Stats, bool) { return client.Stats{}, false },
+		}
+		sample := runLoadWindow(t, loadSettings{network: "udp", workload: "64", sessions: 1, windows: 1, batch: 4},
+			[]loadTunnel{tunnel}, echo, 320*time.Millisecond, 0, time.Time{})
+		if sample.CapHits != 1 || sample.FailedTunnels != 1 {
+			t.Fatalf("cap hit warmup sample = cap=%d failed=%d", sample.CapHits, sample.FailedTunnels)
+		}
+		if err := validateLoadWarmup(sample); err == nil || !strings.Contains(err.Error(), "cap_hits=1") {
+			t.Fatalf("cap hit warmup error = %v", err)
+		}
+	})
+
+	t.Run("warmup_failed_tunnel", func(t *testing.T) {
+		var calls int
+		tunnel := loadTunnel{
+			app:            &loadDeadlineTransport{},
+			managedAddress: sourceAddr,
+			managedStatus: func() (client.Stats, bool) {
+				calls++
+				return client.Stats{}, calls > 1
+			},
+		}
+		sample := runLoadWindow(t, settings, []loadTunnel{tunnel}, echo, 20*time.Millisecond, 0, time.Time{})
+		if sample.CapHits != 0 || sample.FailedTunnels != 1 {
+			t.Fatalf("failed tunnel warmup = cap=%d failed=%d", sample.CapHits, sample.FailedTunnels)
+		}
+		if err := validateLoadWarmup(sample); err == nil || !strings.Contains(err.Error(), "failed_tunnels=1") {
+			t.Fatalf("failed tunnel warmup error = %v", err)
+		}
+	})
+
+	t.Run("warmup_traffic_counter_reset", func(t *testing.T) {
+		var calls int
+		tunnel := loadTunnel{
+			app:            &loadDeadlineTransport{},
+			managedAddress: sourceAddr,
+			managedStatus: func() (client.Stats, bool) {
+				calls++
+				if calls == 1 {
+					return client.Stats{PacketsSent: 10, PacketsReceived: 10}, false
+				}
+				return client.Stats{PacketsSent: 4, PacketsReceived: 10}, false
+			},
+		}
+		sample := runLoadWindow(t, settings, []loadTunnel{tunnel}, echo, 20*time.Millisecond, 0, time.Time{})
+		if sample.CapHits != 0 || sample.StageResets != 1 || sample.FailedTunnels != 1 {
+			t.Fatalf("counter reset warmup = cap=%d resets=%d failed=%d",
+				sample.CapHits, sample.StageResets, sample.FailedTunnels)
+		}
+		if err := validateLoadWarmup(sample); err == nil ||
+			!strings.Contains(err.Error(), "failed_tunnels=1") ||
+			!strings.Contains(err.Error(), "stage_resets=1") {
+			t.Fatalf("counter reset warmup error = %v", err)
+		}
+	})
+
+	t.Run("warmup_fatal_io_failure", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			app     transport.PacketConn
+			wantErr string
+		}{
+			{"write", &loadPartialWriteTransport{}, "write_errors=1"},
+			{"read", &loadPartialReadTransport{}, "read_errors=1"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tunnel := loadTunnel{
+					app:            tc.app,
+					managedAddress: sourceAddr,
+					managedStatus:  func() (client.Stats, bool) { return client.Stats{}, false },
+				}
+				sample := runLoadWindow(t, settings, []loadTunnel{tunnel}, echo, 320*time.Millisecond, 0, time.Time{})
+				if sample.CapHits != 0 || sample.FailedTunnels != 1 {
+					t.Fatalf("fatal %s I/O warmup = cap=%d write_errors=%d read_errors=%d failed=%d",
+						tc.name, sample.CapHits, sample.WriteErrors, sample.ReadErrors, sample.FailedTunnels)
+				}
+				if err := validateLoadWarmup(sample); err == nil ||
+					!strings.Contains(err.Error(), "failed_tunnels=1") ||
+					!strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("fatal %s I/O warmup error = %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("measured_failure_retains_diagnostic_row", func(t *testing.T) {
+		for _, tc := range []struct {
+			name       string
+			app        transport.PacketConn
+			duration   time.Duration
+			statsCalls func() func() (client.Stats, bool)
+			wantKey    string
+			wantValue  float64
+		}{
+			{
+				name:     "counter_reset",
+				app:      &loadDeadlineTransport{},
+				duration: 20 * time.Millisecond,
+				statsCalls: func() func() (client.Stats, bool) {
+					var calls int
+					return func() (client.Stats, bool) {
+						calls++
+						if calls == 1 {
+							return client.Stats{PacketsSent: 20, PacketsReceived: 20}, false
+						}
+						return client.Stats{PacketsSent: 20, PacketsReceived: 5}, false
+					}
+				},
+				wantKey:   "stage_resets",
+				wantValue: 1,
+			},
+			{
+				name:     "fatal_write_io",
+				app:      &loadPartialWriteTransport{},
+				duration: 320 * time.Millisecond,
+				statsCalls: func() func() (client.Stats, bool) {
+					return func() (client.Stats, bool) { return client.Stats{}, false }
+				},
+				wantKey:   "write_errors",
+				wantValue: 1,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tunnel := loadTunnel{
+					app:            tc.app,
+					managedAddress: sourceAddr,
+					managedStatus:  tc.statsCalls(),
+				}
+				sample := runLoadWindow(t, settings, []loadTunnel{tunnel}, echo, tc.duration, 1, time.Time{})
+				var encoded bytes.Buffer
+				if err := json.NewEncoder(&encoded).Encode(sample); err != nil {
+					t.Fatalf("encoding failed measured row: %v", err)
+				}
+				var decoded map[string]any
+				if err := json.Unmarshal(encoded.Bytes(), &decoded); err != nil {
+					t.Fatalf("decoding failed measured row: %v", err)
+				}
+				if decoded["window"] != float64(1) || decoded["failed_tunnels"] != float64(1) ||
+					decoded["stage_schema"] != float64(1) || decoded[tc.wantKey] != tc.wantValue {
+					t.Fatalf("serialized failed measured row = %v", decoded)
+				}
+				if sample.FailedTunnels == 0 {
+					t.Fatal("failed measured row was not marked failed for post-encode rejection")
+				}
+			})
+		}
+	})
 }

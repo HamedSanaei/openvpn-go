@@ -61,3 +61,32 @@ NIC or the project's client data plane. Backend selection still
 depends on physical-network evidence, scoped key lifecycle and
 privilege handling, and independent security review.
 [Sustained comparison and reproduction](../evidence/dco-veth-2026-11-28.md)
+
+## Pre-beta decision for `v0.1.0-beta` (2026-12-14)
+
+**Decision: No-Go / Deferred for `v0.1.0-beta` (Issue #118 remains open).**
+
+The pure-Go userspace data plane ships as the sole supported backend for
+`v0.1.0-beta`. No kernel key-management or DCO backend is included in the
+pre-beta release, and no DCO support is claimed in the README, compatibility
+matrix or release notes.
+
+Evaluation summary:
+
+- **Driver and ABI availability:** On the pre-beta verification host (WSL2
+  Linux `6.6.114.1-microsoft-standard-WSL2`), `genl ctrl list` exposes no `ovpn`
+  or legacy DCO family, `/proc/modules` shows no loaded DCO driver, and
+  `ip link add type ovpn` fails with `Unknown device type`. Prior KVM lab
+  evidence (`Linux 7.0.0-44-generic`) confirmed mainline `ovpn` link creation
+  and virtual `veth` interoperability between OpenVPN 2.7.0 peers, not kernel
+  support inferred from version alone and not physical NIC throughput.
+- **Compatibility and privilege boundary:** DCO excludes legacy DATA_V1,
+  legacy UDP fragmentation and several transport/cipher combinations, while
+  requiring `CAP_NET_ADMIN` in a scoped network namespace, kernel key custody,
+  verified retiring-key deletion, crash rollback and strict prohibition of
+  in-place downgrade after key installation.
+- **Missing qualification gates:** Reproducible physical 1/10 GbE comparisons
+  against OpenVPN-Go's own userspace path, tail-latency/drop/reconnect/rekey
+  qualification under failure and crash recovery, and an independent security
+  review are all required before separately scoping an optional DCO backend
+  after beta.
