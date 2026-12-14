@@ -37,10 +37,9 @@ jobs:
           go build ./...
           go test -timeout 5m ./...
 
-  test:
-    name: Go test and static checks
+  static-checks:
+    name: Linux static checks
     runs-on: ubuntu-24.04
-    needs: platform-tests
     env:
       GOTOOLCHAIN: local
     steps:
@@ -73,6 +72,23 @@ jobs:
           python3 -m unittest discover -s tools -p test_peer_evidence.py
       - name: Decoder fuzz smoke tests
         run: make fuzz-smoke
+
+  test:
+    name: Go test and static checks
+    runs-on: ubuntu-24.04
+    needs: [platform-tests, static-checks]
+    if: always()
+    timeout-minutes: 2
+    steps:
+      - name: Require platform and Linux static checks success
+        env:
+          PLATFORM_RESULT: ${{ needs.platform-tests.result }}
+          STATIC_RESULT: ${{ needs.static-checks.result }}
+        run: |
+          if [ "$PLATFORM_RESULT" != "success" ] || [ "$STATIC_RESULT" != "success" ]; then
+            printf 'platform=%s static=%s\n' "$PLATFORM_RESULT" "$STATIC_RESULT" >&2
+            exit 1
+          fi
 
   userspace:
     name: Optional userspace adapter
