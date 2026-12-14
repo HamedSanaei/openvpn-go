@@ -233,3 +233,37 @@ before certifying a release. [Interop harness plan](../tests/interop/README.md)
 
 
 > **2026-11-29 follow-up:** A separate two-host Access Server 3.2.4 exploratory run covered UDP/TCP, AES-128/256-GCM, forced UDP rekey, reconnect/data exchange, and TLS-proxy identity checks. It used Go 1.27.4 rather than the pinned Go 1.26.11 and is therefore recorded as exploratory, not as the final release gate. See [the detailed evidence report](evidence/server-side-load-and-interop-2026-11-29.md).
+
+### 2026-12-14 pre-beta MTU and rekey qualification
+
+Executed on Linux/amd64 (WSL2 `6.6.114.1-microsoft-standard-WSL2`), pinned Go
+1.26.11, `-race`, in isolated loopback network namespaces (`unshare -Urn`)
+against both signed Community reference builds (OpenSSL 3.0.13, DCO disabled):
+
+- OpenVPN Community **2.6.23** (executable SHA-256
+  `e73349a42fe1c8630ace00cc75b6e6e5c86c65981fe5ae2cd3ab1c680611ed52`)
+- OpenVPN Community **2.7.9** (executable SHA-256
+  `c7bffd3b7b4e5c8ae9c2c5958b65121fd429b6c3b8a9ce4060c766c8c00e0994`)
+
+Both peers passed:
+
+- `TestNativeUDPFrameLimitInAuthenticatedMTU`: UDP and TCP implicit 1,500,
+  explicit 1,400 and 1,800, pushed 1,600 and 1,320, and local-capped 1,500
+  (`ControlInfo.Tunnel.MTU == ControlInfo.MaxTunnelPacketSize`, verified
+  bidirectional N-byte payloads, outbound N+1-byte drop with `PacketDrops` +1
+  and non-delivery to peer, inbound N+1-byte drop with `OversizedPayloadDrops`
+  +1 and non-delivery to application, and subsequent N-byte recovery).
+- `TestDataRekeyOpenVPN26`: server-initiated UDP `tls-crypt-v2` rekey and
+  10-round client-initiated TCP `tls-auth` key-ID rollover (`0 -> 1..7 -> 1..3`)
+  preserving negotiated MTU 1,320 and bidirectional N/N+1 boundaries across
+  every generation.
+- `TestFailoverReconnectOpenVPN26`, `TestDataIPv6OpenVPN26`,
+  `TestRekeyWaitsForSharedAdmission`, `TestUDPRekeyRecoversLostPreviousACK`,
+  and long-mode `TestLossySessionSoak` seeds `34`, `2131` and `59341`.
+
+Deterministic unit tests additionally cover DATA_V1, DATA_V2, UDP/TCP,
+IPv6 1,280-byte minimum enforcement, UDP fragmentation reassembly bounds and
+Key Method 2 MTU advertisement consistency. Pure-Go userspace remains the sole
+supported beta backend (DCO is not shipped); the beta scope is a pure-Go
+OpenVPN TLS client library for integration and operational evaluation rather
+than full production capacity certification.

@@ -7,6 +7,15 @@
 - Authenticated address, route, gateway, MTU and DNS snapshots with push policy.
 - Transactional tunnel setup on reconnect and generation-bound Xray DNS sockets.
   [Tunnel and DNS contracts](docs/TUNNEL.md)
+- Consistent Key Method 2 advertised `tun-mtu` and effective inner packet
+  ceiling across UDP, TCP, DATA_V1/DATA_V2, IPv6, fragmentation, rekey and
+  reconnect, with live OpenVPN 2.6.23 and 2.7.9 boundary qualification.
+- Native and external load-harness warmup rejection on both pending-cap hits
+  and failed tunnels (including counter resets and fatal I/O errors) while
+  preserving measured failed-row diagnostic serialization.
+- Deterministic multi-loss UDP soft-reset reliability regression coverage and
+  recorded pre-beta No-Go/deferred decisions keeping the pure-Go userspace
+  transport and data plane as the sole shipped `v0.1.0-beta` backend.
 
 ## v0.1.0-beta
 

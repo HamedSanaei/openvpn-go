@@ -83,3 +83,31 @@ batching was evaluated and deferred on current evidence; see
 The pinned Go 1.26.11 Linux ARM64 race, vet, build, and three-sample benchmark gates passed on the current candidate tree. The native-load rekey counter correction, external two-host load harness, and detailed test limitations are recorded in the 2026-11-29 evidence report. The raw three-sample benchmark log is retained under docs/evidence.
 
 The long-mode seeded impairment rerun still reproduces an intermittent seed-29 Key ID 2 timeout; it is not a clean pass. No 24h/72h external load run or 64–1,000 session capacity claim is recorded yet.
+
+## 2026-12-14 pre-beta hardening evidence
+
+- **Microbenchmark budgets (`make bench` + `tools/check_benchmarks.py`):**
+  Passed on Go 1.26.11, `CGO_ENABLED=0`, Linux/amd64 WSL2 (Intel i7-1185G7):
+  medians `AES-128-GCM` 1,509 ns/op, `AES-256-GCM` 2,464 ns/op,
+  `ChaCha20-Poly1305` 3,548 ns/op (each 3,072 B / 2 allocs/op), invalid discard
+  742 ns/op (1,536 B / 1 alloc/op), idle client 15,033 B/client, virtual
+  reconnect 1.573 ms, manager start/stop 71.4 µs. These are local deterministic
+  regression budgets, not sustained throughput or capacity certification.
+- **Lossy soak & Seed 29 investigation:** Existing nightly seeds `34`, `2131`
+  and `59341` passed 3/3 under `-race` against both pinned OpenVPN 2.6.23 and
+  2.7.9. Seed 29 was reproduced (10/11 pass on 2.6.23, 5/8 pass on 2.7.9) and
+  traced to a 5-loss cluster on lease 3 (`seed=32`) exceeding the 8-second test
+  fixture timeout under standard 2-second exponential backoff, with no
+  production rekey or state-machine defect found. Seed 29 is not added to
+  nightly CI without weakening timeouts.
+  [Seed 29 root-cause follow-up](evidence/soak-follow-up-2026-11-28.md#2026-12-14-pre-beta-root-cause-follow-up-seed-29)
+- **Warmup failure rejection:** Native and external load-harness warmup callers
+  now reject both `CapHits != 0` and `FailedTunnels != 0` (including counter
+  resets and fatal I/O errors) while preserving measured failed-row
+  serialization.
+- **Transport and DCO beta decisions:** Both Linux UDP batching/TCP
+  scatter-gather and optional Linux DCO are explicitly **No-Go / Deferred** for
+  `v0.1.0-beta`; the pure-Go userspace transport and data plane remain the sole
+  shipped beta implementation. Sustained 64–1,000-session capacity, 256-session
+  4-hour runs and physical-NIC qualification remain open outside beta scope.
+  [Transport decision](TRANSPORT_OPTIMIZATION.md#decision) · [DCO ADR](adr/0008-linux-data-offload.md#pre-beta-decision-for-v010-beta-2026-12-14)
