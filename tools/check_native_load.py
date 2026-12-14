@@ -16,7 +16,7 @@ DROP_FIELDS = ("early_rekey_drops", "packet_drops", "invalid_payload_drops", "ov
                "transport_oversize", "transport_empty", "malformed_header", "unexpected_data_format")
 STAGE_FIELDS = ("write_accepted", "write_deadline_exits", "write_canceled", "write_errors",
                 "read_deadline_exits", "drain_deadline_exits", "read_canceled", "read_errors",
-                "unmatched_responses", "pending_cap_rejections", "transport_writes",
+                "unmatched_responses", "pending_cap_rejections", "session_write_successes",
                 "delivered_to_application")
 
 
@@ -60,17 +60,22 @@ def check_payload(row, received, octets):
         raise ValueError("payload_bytes is outside the mixed packet workload bounds")
 
 
-def drop_schema(directory):
+def run_markers(directory):
+    """Read the drop and stage declarations written before the first row."""
     path = directory / "metrics.jsonl.drop-schema.json"
     if not path.exists():
-        return None
+        return None, None
     try:
-        value = json.loads(path.read_text()).get("schema")
+        marker = json.loads(path.read_text())
+        value = marker.get("schema")
+        stage = marker["stage_schema"] if "stage_schema" in marker else None
     except (OSError, ValueError, AttributeError) as error:
         raise ValueError("invalid drop-schema marker") from error
     if type(value) is not int or value not in (0, 1):
         raise ValueError("invalid drop-schema marker")
-    return value
+    if "stage_schema" in marker and (type(stage) is not int or stage != 1):
+        raise ValueError("invalid run-level stage_schema")
+    return value, stage
 
 
 def check_drop_counters(row, schema):
@@ -107,20 +112,24 @@ def check_drop_counters(row, schema):
         raise ValueError("unexpected packet drops: " + ", ".join(nonzero))
 
 
-def check_stage_counters(row):
-    """Validate optional packet-stage evidence without inventing legacy zeroes."""
+def check_stage_counters(row, expected):
+    """Validate stage evidence against the run marker, never inferred rows."""
     if "queue_drops" in row and count(row, "queue_drops") != 0:
         raise ValueError("unexpected queue drops")
     if "cap_hits" in row and count(row, "cap_hits", 1000) != 0:
         raise ValueError("load harness pending safety ceiling reached")
     has_schema = "stage_schema" in row
     carries_fields = any(key in row for key in STAGE_FIELDS) or "stage_resets" in row
-    if not has_schema:
-        if carries_fields:
-            raise ValueError("stage evidence requires an explicit row stage_schema")
+    if expected is None:
+        if has_schema or carries_fields:
+            raise ValueError("stage evidence requires an explicit run-level stage_schema")
         return False
+    if type(expected) is not int or expected != 1:
+        raise ValueError("invalid run-level stage_schema")
+    if not has_schema:
+        raise ValueError("missing row stage_schema")
     if type(row["stage_schema"]) is not int or row["stage_schema"] != 1:
-        raise ValueError("invalid stage_schema")
+        raise ValueError("invalid row stage_schema")
     if "stage_resets" not in row:
         raise ValueError("missing stage_resets")
     for key in STAGE_FIELDS:
@@ -147,6 +156,15 @@ def check_stage_counters(row):
         raise ValueError("load harness pending safety ceiling reached")
     if "queue_drops" not in row:
         raise ValueError("missing queue_drops")
+    # Snapshots can lag one bounded batch per tunnel and may include prior
+    # window traffic. Zero logical counters beyond that allowance cannot
+    # describe a window with accepted or matched traffic.
+    sessions = count(row, "sessions", 1000) if "sessions" in row else 1
+    batch = count(row, "window_packets", 8) if "window_packets" in row else 1
+    allowance = max(1, sessions * batch)
+    if received > allowance and count(row, "session_write_successes") == 0 and \
+            count(row, "delivered_to_application") == 0:
+        raise ValueError("matched replies have no logical forwarding or delivery evidence")
     return True
 
 
@@ -162,7 +180,7 @@ def report(directory, *, require_fds=False):
     if len(rows) < 3 or len(rows) != count(rows[0], "expected_windows", 720):
         raise ValueError("at least three windows and the complete sample set are required")
     workload = settings(rows[0])
-    schema = drop_schema(directory)
+    schema, stage_schema = run_markers(directory)
 
     def numeric(row, key):
         value = row[key]
@@ -171,7 +189,6 @@ def report(directory, *, require_fds=False):
         return value
 
     samples = {}
-    stage_coverage = None
     for window, row in enumerate(rows, 1):
         if count(row, "window", 720) != window or settings(row) != workload:
             raise ValueError("non-consecutive or inconsistent windows")
@@ -185,11 +202,7 @@ def report(directory, *, require_fds=False):
             raise ValueError("incomplete window, failed tunnel or missing measurement")
         check_payload(row, received, octets)
         check_drop_counters(row, schema)
-        has_stage = check_stage_counters(row)
-        if stage_coverage is None:
-            stage_coverage = has_stage
-        elif stage_coverage != has_stage:
-            raise ValueError("mixed stage schema")
+        check_stage_counters(row, stage_schema)
         values = {"payload_mbit_s": octets * 8 / seconds / 1e6, "cpu_s_per_gbit": cpu / (octets * 8 / 1e9),
                   "p99_ns": latency, "loss_ppm": (sent - received) * 1e6 / sent,
                   "rss_bytes": rss}
@@ -206,8 +219,11 @@ def report(directory, *, require_fds=False):
     losses = samples["loss_ppm"]
     stats["loss_ppm"]["worst_window"] = losses.index(max(losses)) + 1
     stats["drop_evidence"] = {"schema": schema, "coverage": "full" if schema == 1 else "legacy-unavailable"}
-    stats["stage_evidence"] = {"schema": 1 if stage_coverage else None,
-                               "coverage": "full" if stage_coverage else "legacy-unavailable"}
+    stats["stage_evidence"] = {
+        "schema": stage_schema,
+        "coverage": "fields-present" if stage_schema == 1 else "legacy-unavailable",
+        "attribution": "diagnostic-unreconciled" if stage_schema == 1 else "unavailable",
+    }
     return system, workload, stats
 
 

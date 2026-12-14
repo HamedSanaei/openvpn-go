@@ -8,17 +8,17 @@ import unittest
 
 STAGE_FIELDS = ("write_accepted", "write_deadline_exits", "write_canceled", "write_errors",
                 "read_deadline_exits", "drain_deadline_exits", "read_canceled", "read_errors",
-                "unmatched_responses", "pending_cap_rejections", "transport_writes",
+                "unmatched_responses", "pending_cap_rejections", "session_write_successes",
                 "delivered_to_application")
 
 
 def stage_fields(sent=1000, received=999):
     return {
-        "stage_schema": 1, "stage_resets": 0, "write_accepted": sent,
+        "drop_schema": 0, "stage_schema": 1, "stage_resets": 0, "write_accepted": sent,
         "write_deadline_exits": 0, "write_canceled": 0, "write_errors": 0,
         "read_deadline_exits": 0, "drain_deadline_exits": 0, "read_canceled": 0,
         "read_errors": 0, "unmatched_responses": 0, "pending_cap_rejections": 0,
-        "transport_writes": sent, "delivered_to_application": received,
+        "session_write_successes": sent, "delivered_to_application": received,
         "late_responses": 0, "unmatched_after_drain": sent - received, "queue_drops": 0,
     }
 
@@ -60,8 +60,13 @@ class NativeLoadGateTest(unittest.TestCase):
             json.dumps(dict(sample, window=i)) + "\n" for i in range(1, count + 1)
         ))
         marker = directory / "metrics.jsonl.drop-schema.json"
+        declaration = {}
         if "drop_schema" in sample:
-            marker.write_text(json.dumps({"schema": sample["drop_schema"]}))
+            declaration["schema"] = sample["drop_schema"]
+        if "stage_schema" in sample:
+            declaration["stage_schema"] = sample["stage_schema"]
+        if declaration:
+            marker.write_text(json.dumps(declaration))
         elif marker.exists():
             marker.unlink()
 
@@ -240,7 +245,8 @@ class NativeLoadGateTest(unittest.TestCase):
             self.write_samples(directory, **stage_fields())
         self.assertEqual(self.run_gate().returncode, 0)
         report = json.loads(self.run_gate().stdout)
-        self.assertEqual(report["candidate"]["stage_evidence"]["coverage"], "full")
+        self.assertEqual(report["candidate"]["stage_evidence"]["coverage"], "fields-present")
+        self.assertEqual(report["candidate"]["stage_evidence"]["attribution"], "diagnostic-unreconciled")
 
         updates = stage_fields()
         updates.pop("write_errors")
@@ -250,12 +256,12 @@ class NativeLoadGateTest(unittest.TestCase):
         updates = stage_fields()
         updates["stage_schema"] = 0
         self.write_samples(self.candidate, **updates)
-        self.assertIn("invalid stage_schema", self.run_gate().stderr)
+        self.assertIn("invalid run-level stage_schema", self.run_gate().stderr)
 
         updates = stage_fields()
         updates.pop("stage_schema")
         self.write_samples(self.candidate, **updates)
-        self.assertIn("explicit row stage_schema", self.run_gate().stderr)
+        self.assertIn("explicit run-level stage_schema", self.run_gate().stderr)
 
         for field, value in (("write_accepted", 999), ("unmatched_after_drain", 0),
                              ("write_errors", 1), ("read_errors", 1), ("write_canceled", 1),
@@ -270,12 +276,49 @@ class NativeLoadGateTest(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertTrue(result.stderr or result.stdout)
 
-        self.write_samples(self.baseline, **stage_fields())
-        rows = [json.loads(line) for line in (self.baseline / "metrics.jsonl").read_text().splitlines()]
+        updates = stage_fields()
+        updates["session_write_successes"] = 0
+        updates["delivered_to_application"] = 0
+        self.write_samples(self.candidate, **updates)
+        self.assertIn("no logical forwarding or delivery", self.run_gate().stderr)
+
+        for directory in (self.baseline, self.candidate):
+            self.write_samples(directory, **stage_fields())
+        rows = [json.loads(line) for line in (self.candidate / "metrics.jsonl").read_text().splitlines()]
+        for row in rows:
+            for key in ("stage_schema", "stage_resets", *STAGE_FIELDS):
+                row.pop(key, None)
+        (self.candidate / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertIn("missing row stage_schema", self.run_gate().stderr)
+
+        self.write_samples(self.candidate, **stage_fields())
+        rows = [json.loads(line) for line in (self.candidate / "metrics.jsonl").read_text().splitlines()]
         rows[0] = {key: value for key, value in rows[0].items()
                    if key not in ("stage_schema", "stage_resets", *STAGE_FIELDS)}
-        (self.baseline / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-        self.assertIn("mixed stage schema", self.run_gate().stderr)
+        (self.candidate / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.assertIn("missing row stage_schema", self.run_gate().stderr)
+
+        self.write_samples(self.candidate, **stage_fields())
+        marker = self.candidate / "metrics.jsonl.drop-schema.json"
+        declaration = json.loads(marker.read_text())
+        declaration.pop("stage_schema")
+        marker.write_text(json.dumps(declaration))
+        self.assertIn("explicit run-level stage_schema", self.run_gate().stderr)
+
+        for bad in (True, 1.0, "1", None, 0, 2):
+            self.write_samples(self.candidate, **stage_fields())
+            declaration = json.loads(marker.read_text())
+            declaration["stage_schema"] = bad
+            marker.write_text(json.dumps(declaration))
+            self.assertIn("invalid run-level stage_schema", self.run_gate().stderr)
+
+        for bad in (True, 1.0, "1", None, 0):
+            self.write_samples(self.candidate, **stage_fields())
+            marker.write_text(json.dumps({"schema": 0, "stage_schema": 1}))
+            rows = [json.loads(line) for line in (self.candidate / "metrics.jsonl").read_text().splitlines()]
+            rows[0]["stage_schema"] = bad
+            (self.candidate / "metrics.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+            self.assertIn("invalid row stage_schema", self.run_gate().stderr)
 
         for directory in (self.baseline, self.candidate):
             self.write_samples(directory)

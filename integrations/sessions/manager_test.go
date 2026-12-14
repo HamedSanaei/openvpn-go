@@ -587,4 +587,33 @@ func TestReservationReleaseExactlyOnceAcrossCycles(t *testing.T) {
 	if after := last.Status(); !reflect.DeepEqual(after, before) {
 		t.Fatalf("duplicate completion changed status: before=%+v after=%+v", before, after)
 	}
+
+	release := make(chan struct{})
+	active, err := m.Start(t.Context(), "reuse", cfg, func(context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		<-release
+		return nil, nil, errManagerTestStop
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usage := m.Usage()
+	if current, ok := m.Lookup("reuse"); !ok || current != active || usage.Sessions != 1 {
+		t.Fatalf("reused identifier not registered: lease=%p active=%p usage=%+v", current, active, usage)
+	}
+	m.finish(last, nil, client.CodeCanceled, CleanupStatus{DeviceFailed: true})
+	if current, ok := m.Lookup("reuse"); !ok || current != active || m.Usage() != usage {
+		t.Fatalf("stale completion changed reused lease or quota: current=%p active=%p usage=%+v", current, active, m.Usage())
+	}
+	if after := last.Status(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("stale completion changed old status: before=%+v after=%+v", before, after)
+	}
+	close(release)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if status, err := active.Wait(ctx); err != nil || status.Code != client.CodeTunnel {
+		t.Fatalf("reused lease cleanup = (%+v, %v)", status, err)
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("reused lease retained reservations: %+v", usage)
+	}
 }

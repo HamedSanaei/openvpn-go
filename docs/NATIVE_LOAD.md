@@ -41,26 +41,34 @@ reports UDP control-lane overflow and transport datagrams discarded for short
 buffer, oversize, empty datagram, malformed header or unexpected DATA_V1/DATA_V2
 format. Keepalives, ordinary incomplete fragment assembly and intentional
 stale-key/control traffic are not drops. New native reports write a
-`metrics.jsonl.drop-schema.json` capability marker, and external environment
-metadata records the same schema. Historical reports without a marker remain
-readable as legacy evidence. Mixed or schema-less rows carrying new fields are
-rejected, as are missing reset counts, nonzero unexpected drops, nonzero queue
-drops and counter resets. A legacy/full comparison reports its coverage
-explicitly and is not labelled as a full drop qualification. The injected
-early-rekey, packet-local and queue-drop cases are covered by deterministic
-gate tests.
+`metrics.jsonl.drop-schema.json` capability marker; external environment
+metadata records the same schema. The marker also declares `stage_schema: 1`
+for current packet-stage runs. Historical reports without the marker remain
+readable as legacy evidence. A declared current run requires every row to
+carry the exact row schema and complete stage fields; removing the marker or
+all stage fields from every row cannot downgrade the run to legacy evidence.
+Markerless rows carrying stage fields, malformed or mixed markers, missing
+reset counts, nonzero unexpected drops, nonzero queue drops and counter resets
+are rejected. A legacy/full comparison reports its coverage explicitly and is
+not labelled as a full drop qualification. The injected early-rekey,
+packet-local and queue-drop cases are covered by deterministic gate tests.
 `stage_schema: 1` rows add packet-stage evidence for application write
 acceptance (`write_accepted`, equal to `sent`), write/read deadline exits,
 cancellation, unmatched or duplicate replies, pending-cap rejections,
-successful data-path forwarding (`transport_writes`), delivery to the
-application (`delivered_to_application`) and traffic-counter resets. Authenticated
-receive before queueing and payload validation is not separately instrumented;
-the row reports delivery, while rejected authenticated payloads stay in the
-reason counters. `transport_writes` is a client data-path count, not a syscall
-or datagram count. Rows without `stage_schema` remain readable as legacy
-evidence; the gate never substitutes zero for a missing historical counter.
-The pending cap remains 1,024 retained requests per tunnel, and any cap hit
-fails the warmup or measured window.
+successful session data-path writes (`session_write_successes`), delivery to
+the application (`delivered_to_application`) and traffic-counter resets.
+Authenticated receive before queueing and payload validation is not separately
+instrumented; the row reports delivery, while rejected authenticated payloads
+stay in the reason counters. `session_write_successes` is a logical
+successful client data-path write count, not a syscall or datagram count.
+`unmatched_responses` combines invalid, duplicate and stale replies.
+Window snapshots are cumulative: a row may lag in-flight work or include
+prior-window traffic, so the field is diagnostic evidence, not a packet-for-
+packet reconciliation. Zero forwarding and delivery counts beyond one bounded
+batch per session are rejected. Rows without a run-level stage declaration
+remain readable as legacy evidence; the gate never substitutes zero for a
+missing historical counter. The pending cap remains 1,024 retained requests
+per tunnel, and any cap hit fails the warmup or measured window.
 RTT percentiles are upper bounds from fixed histogram buckets. CPU
 includes the Go client, echo and load generator in the driver process.
 The Community peer runs in a separate process. Use separate profiles and
@@ -394,9 +402,9 @@ python3 tools/check_external_load.py /var/tmp/ovpn-external-run \
   --max-loss-ppm 10000 --write-result /var/tmp/ovpn-external-run/qualification.json
 ```
 
-The gate consumes the produced `metrics.jsonl.environment.json` sidecar directly. It returns `PASS_SHORT`, `FAIL` or `INVALID` (exit 0, 1 or 2), requires the manifest and test exit to be zero, a clean recorded source, the complete ordered window set, a cleanup record, peer-monitor coverage, stable socket/TUN/process identity, mandatory monotonic counters, no failed or silent tunnels, actual UTC window duration consistent with the reported duration, and aggregate unique matches at least 99% of accepted writes. It also requires the recorded client `echo_addr` to match the selected peer socket, all socket/process identities to match the monitor namespace, and a pre-measurement and post-measurement peer echo status with the same process/socket identity and a successful-send delta large enough to corroborate the matched replies; contradictory or unbound peer evidence is invalid. The loss budget is capped at 10,000 ppm, and sent must equal received plus unmatched-after-drain. `stage_schema: 1` rows require the complete packet-stage set and reject pending-cap hits, I/O errors, cancellation, mixed or incomplete evidence and counter resets; queue drops are rejected independently. Rows without the stage marker remain legacy-unavailable rather than assumed zero. Client kernel UDP counters are reported as first-to-last observed values with no pre-run baseline, and become null on reset. The peer per-window deltas are reported as approximate sampled bounds, not packet-level attribution. `PASS_SHORT` is not a capacity, 4h/6h/24h or release qualification and does not prove headroom, zero drops or leak freedom; historical failed or incomplete evidence stays non-pass and is never relabeled.
+The gate consumes the produced `metrics.jsonl.environment.json` sidecar directly. It returns `PASS_SHORT`, `FAIL` or `INVALID` (exit 0, 1 or 2), requires the manifest and test exit to be zero, a clean recorded source, the complete ordered window set, a cleanup record, peer-monitor coverage, stable socket/TUN/process identity, mandatory monotonic counters, no failed or silent tunnels, actual UTC window duration consistent with the reported duration, and aggregate unique matches at least 99% of accepted writes. It also requires the recorded client `echo_addr` to match the selected peer socket, all socket/process identities to match the monitor namespace, and a pre-measurement and post-measurement peer echo status with the same process/socket identity and a successful-send delta large enough to corroborate the matched replies; contradictory or unbound peer evidence is invalid. The loss budget is capped at 10,000 ppm, and sent must equal received plus unmatched-after-drain. A run-level `stage_schema: 1` declaration requires the complete packet-stage set in every row and rejects pending-cap hits, I/O errors, cancellation, missing or mixed evidence and counter resets; queue drops are rejected independently. Stage coverage is reported as `fields-present` with `diagnostic-unreconciled` attribution, not as fully reconciled packet accounting. Runs without the stage marker remain legacy-unavailable rather than assumed zero. Client kernel UDP counters are reported as first-to-last observed values with no pre-run baseline, and become null on reset. The peer per-window deltas are reported as approximate sampled bounds, not packet-level attribution. `PASS_SHORT` is not a capacity, 4h/6h/24h or release qualification and does not prove headroom, zero drops or leak freedom; historical failed or incomplete evidence stays non-pass and is never relabeled.
 
-Change one experimental factor at a time. Use `getsockopt`/`ss` to record effective buffers rather than requested values; the historical 8 MiB effective receive buffer is a comparison point, not a production default. Restore host settings on exit or failure. The existing `loadLoop` is closed-loop, so `OPENVPN_LOAD_PAUSE_US` is not a fixed offered PPS. It retains bounded pending state and reports packet-stage evidence; a true fixed-rate offered-load generator remains out of scope. Do not add catch-up bursts. Keep the native comparison gate unchanged.
+Change one experimental factor at a time. Use `getsockopt`/`ss` to record effective buffers rather than requested values; the historical 8 MiB effective receive buffer is a comparison point, not a production default. Restore host settings on exit or failure. The existing `loadLoop` is closed-loop, so `OPENVPN_LOAD_PAUSE_US` is not a fixed offered PPS. It retains bounded pending state and reports packet-stage evidence; a true fixed-rate offered-load generator remains out of scope. Do not add catch-up bursts. Keep the existing loss/drop gates and bounds unchanged.
 
 The native-load `recent_rekeys` field is now defined as the number of successful rekeys observed since the preceding sample window (not the cumulative retained history). The client currently retains a bounded history of rekey reports, so keep the number of rekeys per sample window below that history limit; the 6-minute/60-second example stays within it. See issue #207 for the accounting fix and regression test.
 
@@ -405,4 +413,4 @@ The native-load `recent_rekeys` field is now defined as the number of successful
 
 The external soak permits up to 2,000 measurement windows; the native comparison gate and local `TestNativeLoad` remain limited to 720. Use 1,440 windows of 60 seconds for a 24-hour external run with one-minute client-side samples. A 60-second warmup is additional to the 24-hour measurement period. For an authorized long run, set `OPENVPN_LOAD_ALLOW_LONG=1` and a sufficient `OPENVPN_LOAD_WALL_SECONDS`; keep the runner service limit above the wrapper limit. For a rekey soak, OPENVPN_LOAD_REKEY=60 exercises periodic key rotation during the run. The profile and JSONL output must remain outside Git and be stored with restrictive permissions.
 
-The harness also has a fixed lab-safety ceiling of 1,024 retained pending requests per tunnel. Reaching it stops that tunnel's offered workload, marks the window failed and preserves `sent == received + unmatched_after_drain`; it is not a packet-loss threshold or a capacity tuning value. A cap-hit warmup or measured window invalidates the run. `stage_schema: 1` reports acceptance, transport-write, delivery, deadline, cancellation, unmatched-reply and expired-pending counters; the gate rejects incomplete or mixed stage evidence, queue drops and counter resets.
+The harness also has a fixed lab-safety ceiling of 1,024 retained pending requests per tunnel. Reaching it stops that tunnel's offered workload, marks the window failed and preserves `sent == received + unmatched_after_drain`; it is not a packet-loss threshold or a capacity tuning value. A cap-hit warmup or measured window invalidates the run. `stage_schema: 1` reports acceptance, session-write, delivery, deadline, cancellation, unmatched-reply and expired-pending counters; the gate rejects incomplete or mixed stage evidence, queue drops and counter resets. These are logical data-path snapshots and remain diagnostic, not packet-level reconciled attribution.

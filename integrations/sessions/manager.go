@@ -77,7 +77,6 @@ type Lease struct {
 	result   client.ErrorCode
 	cleanup  CleanupStatus
 	final    client.Stats
-	finished bool
 }
 
 type Status struct {
@@ -218,28 +217,26 @@ func run(ctx context.Context, c *client.Client, open DeviceFactory) (result clie
 func (m *Manager) finish(lease *Lease, c *client.Client, result client.ErrorCode, cleanup CleanupStatus) {
 	lease.cancel()
 	lease.mu.Lock()
-	if lease.finished {
+	select {
+	case <-lease.done:
 		lease.mu.Unlock()
 		return
+	default:
 	}
-	lease.finished = true
 	if c != nil {
 		lease.final = c.Stats()
 	}
 	lease.client, lease.result, lease.cleanup = nil, result, cleanup
 	m.mu.Lock()
-	// A lease is registered once and removed once. Keep the release idempotent
-	// so a duplicate completion cannot underflow a shared reservation or close
-	// a reused identifier's channel.
-	if m.leases[lease.id] != lease {
-		m.mu.Unlock()
-		lease.mu.Unlock()
-		return
+	// A lease is registered once and removed once. A stale completion may
+	// still publish its terminal state, but it must not release a reused
+	// identifier's reservation.
+	if m.leases[lease.id] == lease {
+		delete(m.leases, lease.id)
+		m.usage.PacketBytes -= lease.reserved.PacketBytes
+		m.usage.BufferBytes -= lease.reserved.BufferBytes
+		m.usage.FileDescriptors -= lease.reserved.FileDescriptors
 	}
-	delete(m.leases, lease.id)
-	m.usage.PacketBytes -= lease.reserved.PacketBytes
-	m.usage.BufferBytes -= lease.reserved.BufferBytes
-	m.usage.FileDescriptors -= lease.reserved.FileDescriptors
 	close(lease.done)
 	m.mu.Unlock()
 	lease.mu.Unlock()

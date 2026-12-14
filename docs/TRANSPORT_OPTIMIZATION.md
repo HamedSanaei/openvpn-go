@@ -12,10 +12,11 @@ The portable `PacketConn` path already reuses bounded per-connection buffers:
   oversize and short-buffer datagrams, then copies the accepted datagram into
   the caller's buffer. Writes issue one datagram per call and preserve caller
   buffer ownership.
-- TCP reads the two-byte length prefix and payload with `io.ReadFull`, rejects
-  invalid lengths, discards oversize payloads before returning
-  `io.ErrShortBuffer`, and closes after truncated frames so the next read cannot
-  misinterpret payload bytes as a prefix.
+- TCP reads the two-byte length prefix and payload with `io.ReadFull`. A length
+  above the configured frame limit closes the stream as invalid. A legal frame
+  larger than the caller's destination is drained and returns
+  `io.ErrShortBuffer`; a truncated frame closes the stream so the next read
+  cannot misinterpret payload bytes as a prefix.
 - TCP writes copy the frame into a retained `2+limit` buffer, handle partial
   writes in a loop and close on an unrecoverable partial frame.
 - Both directions use direction-local gates and `context.AfterFunc` deadlines;

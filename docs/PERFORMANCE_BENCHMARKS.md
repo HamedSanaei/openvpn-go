@@ -24,7 +24,10 @@ python3 tools/check_benchmarks.py bench.txt
 `make bench` writes three samples for each budgeted benchmark, including
 `BenchmarkManagerStartStop`. `tools/check_benchmarks.py` rejects missing,
 malformed or incomplete sample sets and checks the median `ns/op`, `B/op`,
-`allocs/op` and idle bytes per client.
+`allocs/op` and idle bytes per client. This is an explicit local/hardening
+command, not a normal pull-request CI gate. `BenchmarkManagerStartStop` uses a
+failing device factory, so it measures admission, client construction and
+failed-lease cleanup, not active connection or tunnel throughput.
 
 Additional focused benchmarks:
 
@@ -36,6 +39,9 @@ go test ./internal/control ./internal/session -run '^$' \
   -benchtime=20x -count=3 -benchmem
 ```
 
+`make bench-transport` and `make bench-evidence` use `-count=1`; their
+outputs are single samples, not repeated medians or isolated A/B evidence.
+
 The packet benchmarks cover 64-, 256- and 1,400-byte payloads and the mixed
 64/256/1400/1400 sequence. `BenchmarkSocketEcho` measures a connected portable
 UDP/TCP echo round trip in control and cancellable modes. `BenchmarkTCPFrameWrites`
@@ -45,16 +51,18 @@ scatter/gather experiment. `BenchmarkLinuxUDPBatch` measures raw Linux
 transport. `BenchmarkLoadReplyAccounting` and `BenchmarkDropSnapshot` measure
 the native-load evidence path.
 
-The regular CI benchmark gate runs only the budgeted set. Shared runners do not
-run absolute throughput, PPS or tail-latency thresholds.
+Normal CI does not run `make bench`, `make bench-transport` or
+`make bench-evidence`; they are explicit local/hardening commands. Shared
+runners do not run absolute throughput, PPS or tail-latency thresholds.
 
 ## Baseline observations
 
 These local observations were made on 2026-12-14 with Go 1.26.11,
 `CGO_ENABLED=0`, Linux/amd64 under WSL2, on an Intel Core i5-13450HX with
-16 logical CPUs. Baseline source was `a82e90c26cc2e48c96a85332f31d03130f5c7fec`.
-The benchmark code is the candidate change in this branch. Values are single
-samples from a workstation, not a controlled two-host comparison.
+16 logical CPUs. Baseline source was `a82e90c26cc2e48c96a85332f31d03130f5c7fec`;
+the measured candidate tree was this branch at `d9fe09e`. Raw logs are not
+committed. Values are single samples from a workstation, not repeated medians
+or a controlled two-host comparison.
 
 | Benchmark | Time/op | Bytes/op | Allocs/op | Additional |
 |---|---:|---:|---:|---|
@@ -80,10 +88,12 @@ Echo round-trip latency for the 1,400-byte workloads:
 
 `BenchmarkManagerStartStop` fails if any reservation remains after the measured
 leases complete. The manager benchmark therefore also checks bounded resource
-release, not only throughput.
+release, not only admission/cleanup cost. Its `starts/s` metric describes
+failed-factory admission and cleanup cycles, not active connection setup or
+steady-state session capacity.
 
-The TCP copy and scatter/gather medians differ by less than 3%; the experiment
-does not establish a material benefit. The cancellable UDP path costs roughly
+The TCP copy and scatter/gather single samples differ by less than 3%; the
+experiment does not establish a material benefit. The cancellable UDP path costs roughly
 1 µs per round trip for deadline cancellation support. These observations
 support the transport decision recorded in
 [TRANSPORT_OPTIMIZATION.md](TRANSPORT_OPTIMIZATION.md).
