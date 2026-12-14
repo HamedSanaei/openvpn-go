@@ -95,12 +95,18 @@ The long-mode seeded impairment rerun still reproduces an intermittent seed-29 K
   regression budgets, not sustained throughput or capacity certification.
 - **Lossy soak & Seed 29 investigation:** Existing nightly seeds `34`, `2131`
   and `59341` passed 3/3 under `-race` against both pinned OpenVPN 2.6.23 and
-  2.7.9. Seed 29 was reproduced (10/11 pass on 2.6.23, 5/8 pass on 2.7.9) and
-  traced to a 5-loss cluster on lease 3 (`seed=32`) exceeding the 8-second test
-  fixture timeout under standard 2-second exponential backoff, with no
-  production rekey or state-machine defect found. Seed 29 is not added to
-  nightly CI without weakening timeouts.
-  [Seed 29 root-cause follow-up](evidence/soak-follow-up-2026-11-28.md#2026-12-14-pre-beta-root-cause-follow-up-seed-29)
+  2.7.9. Under the unchanged 8-second `TestLossySessionSoak` fixture, Seed 29
+  still fails intermittently (10/11 pass on 2.6.23, 5/8 pass on 2.7.9). On exact
+  commit `11a45c3dda7988a58835d24cb49bdf9ee72d7791`, the separate opt-in
+  production-budget diagnostic (`TestLossySessionSoakSeed29ProductionBudget`,
+  default 60s `HandshakeTimeout`, `-race`) passed 5/5 on 2.6.23 and 5/5 on 2.7.9
+  with `connections=1`, `reconnects=0`, and verified post-rekey traffic. Results
+  are consistent with the 8-second fixture timeout intersecting lease 3's
+  (`seed=32`) 5-loss cluster under 2-second exponential backoff; no production
+  rekey defect was identified, though this bounded sample does not prove every
+  historical failure mode or exclude rare defects. Seed 29 is not added to
+  nightly CI, and `#120`/`#213` remain open.
+  [Seed 29 diagnostic follow-up](evidence/soak-follow-up-2026-11-28.md#2026-12-14-pre-beta-diagnostic-follow-up-seed-29)
 - **Warmup failure rejection:** Native and external load-harness warmup callers
   now reject both `CapHits != 0` and `FailedTunnels != 0` (including counter
   resets and fatal I/O errors) while preserving measured failed-row
