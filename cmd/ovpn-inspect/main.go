@@ -55,11 +55,19 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if *capabilities {
 		report, err := profile.InspectWithOptions(r, opts)
 		if err != nil {
+			if len(report.Entries) > 0 {
+				if encErr := json.NewEncoder(stdout).Encode(report); encErr != nil {
+					return outputFailure(stderr)
+				}
+			}
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
 		if err := json.NewEncoder(stdout).Encode(report); err != nil {
 			return outputFailure(stderr)
+		}
+		if report.Incomplete {
+			return 1
 		}
 		for _, entry := range report.Entries {
 			if entry.Capability == profile.Rejected || entry.Capability == profile.PolicyDisabled {

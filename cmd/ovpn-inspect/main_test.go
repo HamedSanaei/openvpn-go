@@ -92,7 +92,18 @@ func TestInspectCapabilitiesReportsIncompleteUnsupportedInline(t *testing.T) {
 	code := run([]string{"-capabilities", "-"}, strings.NewReader("client\n<secret>\nprivate-marker\n</wrong>\n"),
 		&stdout, &stderr)
 	if code != 1 || stderr.Len() != 0 || !strings.Contains(stdout.String(), "invalid_syntax") ||
-		!strings.Contains(stdout.String(), "unsupported_directive") || strings.Contains(stdout.String(), "private-marker") {
+		!strings.Contains(stdout.String(), "unsupported_directive") ||
+		!strings.Contains(stdout.String(), `"incomplete":true`) ||
+		strings.Contains(stdout.String(), "private-marker") {
 		t.Fatalf("unexpected exit %d and report %q, diagnostics %q", code, &stdout, &stderr)
+	}
+}
+
+func TestInspectCapabilitiesEmitsBoundedReportOnEntryLimit(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-capabilities", "-"}, strings.NewReader(strings.Repeat("verb 3\n", 4100)), &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "limit_exceeded") ||
+		!strings.Contains(stdout.String(), `"incomplete":true`) {
+		t.Fatalf("unexpected exit %d, stdout len=%d, stderr %q", code, stdout.Len(), &stderr)
 	}
 }

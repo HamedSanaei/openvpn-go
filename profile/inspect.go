@@ -28,19 +28,29 @@ type CapabilityEntry struct {
 	Code       Code       `json:"code,omitempty"`
 }
 
+const maxInspectEntries = 4096
+
+// Report is a redacted, line-ordered directive capability summary.
+// Incomplete is true when an unterminated section or the entry limit stopped
+// independent inspection of remaining lines.
 type Report struct {
-	Entries []CapabilityEntry `json:"entries"`
+	Entries    []CapabilityEntry `json:"entries"`
+	Incomplete bool              `json:"incomplete,omitempty"`
 }
 
 // Inspect classifies all directive lines it can read within the normal profile
 // limits. It never opens references, interprets inline material or dials a
-// peer. Parse still validates required directives and referenced material.
+// peer. A Supported entry still requires Parse to validate required
+// directives, referenced files, credentials and certificate/key material.
 func Inspect(r io.Reader) (Report, error) {
 	return InspectWithOptions(r, Options{})
 }
 
 // InspectWithOptions classifies a profile under the configured import policy.
 // It uses the profile syntax options and does not load files or credentials.
+// Entries are returned in deterministic ascending line order and bounded to
+// 4096 entries; exceeding that cap sets Report.Incomplete and returns a
+// redacted CodeLimit diagnostic alongside the collected entries.
 func InspectWithOptions(r io.Reader, opts Options) (Report, error) {
 	if err := opts.ValidateImportPolicy(); err != nil {
 		return Report{}, err
@@ -69,6 +79,10 @@ func InspectWithOptions(r io.Reader, opts Options) (Report, error) {
 func (r *Report) record(loc location, err error, ignored bool) error {
 	if r == nil {
 		return err
+	}
+	if len(r.Entries) >= maxInspectEntries {
+		r.Incomplete = true
+		return loc.diagnostic(CodeLimit)
 	}
 	entry := CapabilityEntry{Line: loc.line, Directive: loc.name, Capability: Supported}
 	if err != nil {

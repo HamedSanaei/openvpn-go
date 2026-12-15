@@ -48,6 +48,9 @@ func (p *parser) setMaterial(m *material) error {
 	case "key":
 		target = &p.key
 	case "auth-user-pass":
+		if (p.opts.ExpressVPNManual || p.opts.protonImportEnabled()) && (m.inline || m.path != "") {
+			return m.loc.diagnostic(CodeUnsupported)
+		}
 		target = &p.auth
 	case "crl-verify":
 		target = &p.crl
