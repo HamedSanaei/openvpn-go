@@ -35,14 +35,25 @@ go run ./cmd/ovpn-inspect -root ./materials client.ovpn
 go run ./cmd/ovpn-inspect -capabilities client.ovpn
 ~~~
 
-`profile.Inspect` and `ovpn-inspect -capabilities` enumerate directive
-capabilities before parsing material. The report uses stable
-`supported`, `ignored`, `rejected` and `policy-disabled` values and
-one-based line numbers. Unknown names and all raw arguments stay out
-of the report. A rejected inline block is skipped as material. A block
-without a matching close consumes its remaining body. The JSON command
-returns a failing exit status for rejected or disabled entries. Use
-`Parse` to check required directives and load authorized material afterward.
+`profile.Inspect`, `profile.InspectWithOptions`, and
+`ovpn-inspect -capabilities` enumerate directive capabilities before parsing
+material. The report uses stable `supported`, `ignored`, `rejected` and
+`policy-disabled` values in deterministic ascending one-based line order,
+bounded to 4,096 entries. Unknown names and all raw arguments stay out of the
+report. A rejected inline block is skipped as material. When an inline block,
+skipped section, or `<connection>` block is unterminated, or when the entry
+limit is reached, `Report.Incomplete` is set to `true` alongside the terminal
+structural diagnostic (`invalid_syntax` or `limit_exceeded`) so callers know
+later lines were not independently validated. The JSON command returns a
+failing exit status for rejected or disabled entries.
+
+Inspection does not load referenced files, decode PEM/key material, verify
+required directives, or enforce transport-level endpoint rules: a directive
+classified `supported` can still fail strict `Parse`. Embedders that want a
+multi-diagnostic preflight should pass the same `profile.Options` to
+`InspectWithOptions` (for line-ordered directive findings) and then call strict
+`Parse` (for final validation and `client.Config` construction), displaying
+only the redacted `Report` entries and `Diagnostic` values.
 
 ## Directive registry
 
@@ -291,27 +302,43 @@ Use `Options.ExpressVPNManual` or pass `-expressvpn` to `ovpn-inspect`
 or `ovpn-xray` when importing an original trusted Manual Configuration
 export. Use the separate two-line OpenVPN credential file through
 `-auth-file`, supply `Options.Credentials`, or use the application's
-credential callback.
+credential callback. `Options.ExpressVPNManual` cannot be combined with
+`Options.AllowPasswordOnly` or any other provider import mode
+(`ValidateImportPolicy` returns `conflicting_directive`).
 
 ~~~sh
 ovpn-inspect -expressvpn -auth-file "$VPN_AUTH_FILE" "$VPN_PROFILE"
 ~~~
+
+~~~go
+opts := profile.Options{
+    ExpressVPNManual: true,
+    Credentials:      &client.Credentials{Username: user, Password: pass},
+}
+report, err := profile.InspectWithOptions(bytes.NewReader(ovpn), opts)
+// Display rejected/policy-disabled entries from report.Entries (and report.Incomplete).
+cfg, warnings, err := profile.Parse(bytes.NewReader(ovpn), opts)
+if err != nil {
+    return nil, err
+}
+return client.New(cfg)
+~~~
+
+| ExpressVPN directive | Policy under `Options.ExpressVPNManual` | Policy under generic `Options{}` |
+|---|---|---|
+| `comp-lzo no` | **Implemented**: required; enables uncompressed LZO stub framing only (never compression). Duplicate is `conflicting_directive`. | **Rejected** (`unsupported_directive`) |
+| `fragment <256..65507>` | **Implemented**: required; bounds outer UDP payload and enables authenticated AEAD fragmentation. Duplicate is `conflicting_directive`. | **Rejected** (`unsupported_directive`) |
+| `ns-cert-type server` | **Implemented**: maps to TLS server key usage / EKU verification (`RequireServerUsage`). | **Rejected** (`unsupported_directive`) |
+| `verify-x509-name <prefix> name-prefix` | **Implemented**: required; checks certificate chain against export CA and CN prefix (`X509CommonNamePrefix`) without requiring a SAN. | **Implemented** (requires matching SAN alongside `name-prefix`) |
+| `auth-user-pass` (bare), `<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `key-direction`, `auth`, `tls-client`, `pull`, `dev tun`, `remote` (UDP) | **Implemented**: required (`auth-user-pass` must be bare with external credentials; TCP remotes and file/inline credentials are rejected). | **Implemented** (strict generic rules apply) |
+| `fast-io`, `route-method exe`, `route-delay <n>`, `mssfix <n>`, `sndbuf <n>`, `rcvbuf <n>`, `cipher <AEAD>`, `persist-key`, `persist-tun`, `verb <0..11>` | **Advisory ignored** (`ignored_directive` warning); application owns routes, socket buffers, and MSS clamping (`-mss-mtu` in `ovpn-xray`). | `fast-io`, `route-method`, `route-delay`, `mssfix`, `sndbuf`, `rcvbuf` **Rejected** (`unsupported_directive`) |
+| `comp-lzo yes/adaptive`, `compress`, CBC ciphers, `compat-fixed-aead`, `ignore-unknown-option`, `script-security`, `up`/`down`/`route-up`, `plugin`, file/inline `auth-user-pass` | **Rejected** | **Rejected** |
 
 The tested export shape uses UDP, a client certificate and key,
 `tls-auth`, `fragment`, and `comp-lzo no`. The client sends and
 reassembles OpenVPN fragments inside the authenticated AEAD data channel.
 It accepts only uncompressed LZO framing in this import mode. The
 numeric fragment limit is the maximum OpenVPN UDP payload in bytes.
-
-The importer maps `ns-cert-type server` to explicit server key usage
-and extended key usage checks. It verifies the certificate chain with
-the export's CA and checks the declared `verify-x509-name … name-prefix`
-against the server certificate common name before sending credentials.
-This policy supports provider certificates without SANs.
-
-`fast-io`, `route-method exe`, `route-delay`, `sndbuf`, `rcvbuf`
-and `mssfix` produce advisory warnings. The embedding application owns
-route installation and socket settings. Use `-mss-mtu` if the Xray
-service needs TCP MSS clamping. The general importer still requires a
-SAN alongside a `name-prefix`, and it rejects the legacy framing.
+Explicit-exit-notify defaults to enabled when omitted, with explicit zero
+honored in global and connection settings.
 [Live results](EXTERNAL_INTEROP.md#expressvpn)

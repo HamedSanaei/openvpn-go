@@ -235,17 +235,28 @@ func (p *parser) read(remaining []byte, report *Report) error {
 		}
 	}
 	if inline != nil {
+		if report != nil {
+			report.Incomplete = true
+		}
 		if err := report.record(inline.loc, inline.loc.diagnostic(CodeSyntax), false); err != nil {
 			return err
 		}
 	}
 	if skipTag != "" {
+		if report != nil {
+			report.Incomplete = true
+		}
 		if err := report.record(skipped, skipped.diagnostic(CodeSyntax), false); err != nil {
 			return err
 		}
 	}
 	if p.block != nil {
-		return report.record(p.blockLoc, p.blockLoc.diagnostic(CodeSyntax), false)
+		if report != nil {
+			report.Incomplete = true
+		}
+		if err := report.record(p.blockLoc, p.blockLoc.diagnostic(CodeSyntax), false); err != nil {
+			return err
+		}
 	}
 	return p.checkProtonDNSHooks(report)
 }
