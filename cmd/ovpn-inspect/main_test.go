@@ -98,3 +98,12 @@ func TestInspectCapabilitiesReportsIncompleteUnsupportedInline(t *testing.T) {
 		t.Fatalf("unexpected exit %d and report %q, diagnostics %q", code, &stdout, &stderr)
 	}
 }
+
+func TestInspectCapabilitiesEmitsBoundedReportOnEntryLimit(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"-capabilities", "-"}, strings.NewReader(strings.Repeat("verb 3\n", 4100)), &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "limit_exceeded") ||
+		!strings.Contains(stdout.String(), `"incomplete":true`) {
+		t.Fatalf("unexpected exit %d, stdout len=%d, stderr %q", code, stdout.Len(), &stderr)
+	}
+}

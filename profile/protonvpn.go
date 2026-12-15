@@ -111,9 +111,6 @@ func (p *parser) setProtonServerIdentity() error {
 	if p.auth == nil {
 		return (location{name: "auth-user-pass"}).diagnostic(CodeRequired)
 	}
-	if p.auth.path != "" || p.auth.inline {
-		return p.auth.loc.diagnostic(CodeUnsupported)
-	}
 	if p.cert != nil || p.key != nil || p.opts.Identity.Signer != nil || p.opts.Identity.Provider != nil {
 		return (location{name: "cert"}).diagnostic(CodeConflict)
 	}

@@ -82,9 +82,6 @@ func (p *parser) finishExpress() error {
 			return (location{name: requirement.name}).diagnostic(CodeRequired)
 		}
 	}
-	if p.auth.inline || p.auth.path != "" {
-		return p.auth.loc.diagnostic(CodeUnsupported)
-	}
 	p.identity.Mode = client.X509CommonNamePrefix
 	return nil
 }

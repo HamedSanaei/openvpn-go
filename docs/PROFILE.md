@@ -41,11 +41,15 @@ material. The report uses stable `supported`, `ignored`, `rejected` and
 `policy-disabled` values in deterministic ascending one-based line order,
 bounded to 4,096 entries. Unknown names and all raw arguments stay out of the
 report. A rejected inline block is skipped as material. When an inline block,
-skipped section, or `<connection>` block is unterminated, or when the entry
-limit is reached, `Report.Incomplete` is set to `true` alongside the terminal
-structural diagnostic (`invalid_syntax` or `limit_exceeded`) so callers know
-later lines were not independently validated. The JSON command returns a
-failing exit status for rejected or disabled entries.
+skipped section, or `<connection>` block is unterminated, `InspectWithOptions`
+sets `Report.Incomplete = true`, records a `rejected` (`invalid_syntax`) entry
+in `Report.Entries`, and returns `err == nil`. When the 4,096-entry limit is
+exceeded, `InspectWithOptions` sets `Report.Incomplete = true` and returns a
+redacted `limit_exceeded` `Diagnostic` as `err` alongside the 4,096 collected
+entries (`ovpn-inspect -capabilities` writes that bounded JSON report to
+`stdout`, prints the diagnostic to `stderr`, and exits `1`). The JSON command
+also returns a failing exit status for rejected, disabled, or incomplete
+reports.
 
 Inspection does not load referenced files, decode PEM/key material, verify
 required directives, or enforce transport-level endpoint rules: a directive
@@ -315,8 +319,12 @@ opts := profile.Options{
     ExpressVPNManual: true,
     Credentials:      &client.Credentials{Username: user, Password: pass},
 }
-report, err := profile.InspectWithOptions(bytes.NewReader(ovpn), opts)
-// Display rejected/policy-disabled entries from report.Entries (and report.Incomplete).
+report, inspectErr := profile.InspectWithOptions(bytes.NewReader(ovpn), opts)
+// Display rejected/policy-disabled entries from report.Entries, report.Incomplete,
+// and any inspectErr (such as limit_exceeded or policy conflict).
+if inspectErr != nil {
+    return nil, inspectErr
+}
 cfg, warnings, err := profile.Parse(bytes.NewReader(ovpn), opts)
 if err != nil {
     return nil, err
