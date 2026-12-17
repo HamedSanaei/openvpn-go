@@ -219,8 +219,8 @@ func TestDirectiveRegistry(t *testing.T) {
 			}
 		})
 	}
-	for name := range directives {
-		if !covered[name] {
+	for name, rule := range directives {
+		if rule.enabled(importPolicy{}) && !covered[name] {
 			t.Errorf("directive %s needs valid and invalid fixtures", name)
 		}
 	}

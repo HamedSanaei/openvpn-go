@@ -39,6 +39,9 @@ type material struct {
 }
 
 func (p *parser) setMaterial(m *material) error {
+	if p.opts.generic() && m.path != "" && p.opts.Root == nil && p.opts.Resolver == nil {
+		return m.loc.diagnostic(CodeFile)
+	}
 	var target **material
 	switch m.loc.name {
 	case "ca":
@@ -48,7 +51,7 @@ func (p *parser) setMaterial(m *material) error {
 	case "key":
 		target = &p.key
 	case "auth-user-pass":
-		if (p.opts.ExpressVPNManual || p.opts.protonImportEnabled()) && (m.inline || m.path != "") {
+		if (p.opts.legacy == legacyExpress || p.opts.legacy == legacyProton) && (m.inline || m.path != "") {
 			return m.loc.diagnostic(CodeUnsupported)
 		}
 		target = &p.auth

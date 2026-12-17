@@ -8,7 +8,6 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/control"
-	"github.com/hamedsanaei/openvpn-go/internal/crypt"
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 )
 
@@ -19,6 +18,32 @@ type directive struct {
 	min, max   int
 	connection bool
 	inline     bool
+	class      directiveClass
+	legacy     legacyImport
+	apply      func(*parser, location, []string) error
+}
+
+type directiveClass uint8
+
+const (
+	core directiveClass = iota
+	compatHint
+	inertDNSHook
+	compatCore
+	legacyFragment
+	blocked
+)
+
+func (d directive) enabled(policy importPolicy) bool {
+	switch d.class {
+	case compatHint, inertDNSHook, compatCore:
+		return policy.AllowCompatHints && (policy.legacy == 0 || d.legacy&policy.legacy != 0) ||
+			d.class == compatCore && policy.AllowLegacyUDPFragmentation
+	case legacyFragment:
+		return policy.AllowLegacyUDPFragmentation
+	default:
+		return d.class != blocked
+	}
 }
 
 // The registry is also the allow-list for directive names in diagnostics.
@@ -26,57 +51,71 @@ var directives = map[string]directive{
 	"client": {}, "tls-client": {}, "pull": {},
 	"dev": {min: 1, max: 1}, "dev-type": {min: 1, max: 1},
 	"connection": {}, "remote-random": {},
-	"remote": {1, 3, true, false},
-	"proto":  {1, 1, true, false}, "port": {1, 1, true, false}, "rport": {1, 1, true, false},
-	"ca": {1, 1, false, true}, "cert": {1, 1, false, true}, "key": {1, 1, false, true},
-	"peer-fingerprint": {1, 1, false, true}, "crl-verify": {1, 1, false, true},
-	"auth-user-pass": {0, 1, false, true},
-	"key-direction":  {1, 1, true, false},
-	"tls-auth":       {1, 2, true, true},
-	"tls-crypt":      {1, 1, true, true},
-	"tls-crypt-v2":   {1, 1, true, true},
+	"remote": {min: 1, max: 3, connection: true},
+	"proto":  {min: 1, max: 1, connection: true}, "port": {min: 1, max: 1, connection: true}, "rport": {min: 1, max: 1, connection: true},
+	"ca": {min: 1, max: 1, inline: true}, "cert": {min: 1, max: 1, inline: true}, "key": {min: 1, max: 1, inline: true},
+	"peer-fingerprint": {min: 1, max: 1, inline: true}, "crl-verify": {min: 1, max: 1, inline: true},
+	"auth-user-pass": {min: 0, max: 1, inline: true},
+	"key-direction":  {min: 1, max: 1, connection: true},
+	"tls-auth":       {min: 1, max: 2, connection: true, inline: true},
+	"tls-crypt":      {min: 1, max: 1, connection: true, inline: true},
+	"tls-crypt-v2":   {min: 1, max: 1, connection: true, inline: true},
 	"auth":           {min: 1, max: 1},
 	"data-ciphers":   {min: 1, max: 1}, "cipher": {min: 1, max: 1},
 	"remote-cert-tls": {min: 1, max: 1}, "verify-x509-name": {min: 1, max: 2},
 	"tls-version-min": {min: 1, max: 2}, "tls-version-max": {min: 1, max: 1},
 	"allow-compression": {min: 1, max: 1},
 	"nobind":            {connection: true}, "disable-dco": {},
-	"bind": {connection: true}, "local": {1, 1, true, false}, "lport": {1, 1, true, false},
-	"connect-timeout": {1, 1, true, false}, "tun-mtu": {1, 1, true, false},
-	"server-poll-timeout":  {1, 1, true, false},
-	"explicit-exit-notify": {0, 1, true, false},
-	"compat-fixed-aead":    {1, 1, true, false}, "compat-fixed-aead-v1": {1, 1, true, false},
+	"bind": {connection: true}, "local": {min: 1, max: 1, connection: true}, "lport": {min: 1, max: 1, connection: true},
+	"connect-timeout": {min: 1, max: 1, connection: true}, "tun-mtu": {min: 1, max: 1, connection: true},
+	"server-poll-timeout":  {min: 1, max: 1, connection: true},
+	"explicit-exit-notify": {min: 0, max: 1, connection: true},
+	"compat-fixed-aead":    {min: 1, max: 1, connection: true}, "compat-fixed-aead-v1": {min: 1, max: 1, connection: true},
 	"connect-retry": {min: 1, max: 2}, "connect-retry-max": {min: 1, max: 1},
 	"hand-window": {min: 1, max: 1}, "reneg-sec": {min: 1, max: 1},
-	"auth-nocache": {},
-	"persist-key":  {}, "persist-tun": {}, "resolv-retry": {min: 1, max: 1}, "verb": {min: 1, max: 1},
-}
+	"auth-nocache": {}, "resolv-retry": {min: 1, max: 1},
+	// These advisory directives have historically also been accepted in strict mode.
+	"persist-key": {apply: (*parser).applyHint}, "persist-tun": {apply: (*parser).applyHint},
+	"verb": {min: 1, max: 1, apply: (*parser).applyHint},
 
-// Recognized unsupported names get a specific diagnostic. Unknown names
-// also fail closed and are omitted from diagnostics.
-var unsupported = map[string]bool{
-	"allow-pull-fqdn": true, "askpass": true, "auth-gen-token": true,
-	"auth-retry": true, "auth-token": true, "auth-user-pass-verify": true,
-	"capath": true, "cd": true, "compat-mode": true, "comp-lzo": true, "compress": true,
-	"config": true, "data-ciphers-fallback": true, "dh": true,
-	"engine": true, "extra-certs": true, "float": true, "fragment": true,
-	"http-proxy": true, "ignore-unknown-option": true, "key-method": true,
-	"management": true, "mode": true, "ncp-ciphers": true, "ncp-disable": true,
-	"no-replay": true, "ns-cert-type": true, "pkcs12": true,
-	"plugin": true, "proto-force": true, "pull-filter": true, "remote-cert-eku": true,
-	"remote-cert-ku": true, "remote-random-hostname": true, "route-up": true,
-	"secret": true, "server": true, "server-bridge": true,
-	"setenv-safe": true, "socks-proxy": true, "tls-cert-profile": true,
-	"tls-cipher": true, "tls-ciphersuites": true, "tls-server": true, "tls-verify": true,
-	"verify-client-cert": true, "verify-hash": true, "x509-username-field": true,
+	"mute":                  {min: 1, max: 1, class: compatHint, legacy: legacyPritunl, apply: (*parser).applyHint},
+	"push-peer-info":        {class: compatHint, legacy: legacyAccess | legacyPritunl, apply: (*parser).applyHint},
+	"fast-io":               {class: compatHint, legacy: legacyExpress, apply: (*parser).applyHint},
+	"mssfix":                {min: 1, max: 1, class: compatHint, legacy: legacyProton | legacyExpress, apply: (*parser).applyHint},
+	"sndbuf":                {min: 1, max: 1, class: compatHint, legacy: legacyExpress | legacyPritunl, apply: (*parser).applyHint},
+	"rcvbuf":                {min: 1, max: 1, class: compatHint, legacy: legacyExpress | legacyPritunl, apply: (*parser).applyHint},
+	"route-delay":           {min: 1, max: 1, class: compatHint, legacy: legacyExpress, apply: (*parser).applyHint},
+	"route-method":          {min: 1, max: 1, class: compatHint, legacy: legacyExpress, apply: (*parser).applyHint},
+	"block-outside-dns":     {class: compatHint, legacy: legacyProton | legacyPritunl, apply: (*parser).applyHint},
+	"ping":                  {min: 1, max: 1, class: compatHint, legacy: legacyPritunl, apply: (*parser).applyHint},
+	"ping-restart":          {min: 1, max: 1, class: compatHint, legacy: legacyPritunl, apply: (*parser).applyHint},
+	"setenv":                {min: 2, max: 2, class: compatHint, legacy: legacyProton | legacyPritunl | legacyAccess, apply: (*parser).applyHint},
+	"ignore-unknown-option": {min: 1, max: 1, class: compatHint, legacy: legacyPritunl, apply: (*parser).applyHint},
+	"script-security":       {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
+	"up":                    {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
+	"down":                  {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
+	"comp-lzo":              {min: 1, max: 1, class: compatCore, legacy: legacyExpress, apply: (*parser).applyFraming},
+	"ns-cert-type":          {min: 1, max: 1, class: compatCore, legacy: legacyExpress},
+	"fragment":              {min: 1, max: 1, class: legacyFragment, apply: (*parser).applyFraming},
+
+	"allow-pull-fqdn": {class: blocked}, "askpass": {class: blocked}, "auth-gen-token": {class: blocked},
+	"auth-retry": {class: blocked}, "auth-token": {class: blocked}, "auth-user-pass-verify": {class: blocked},
+	"capath": {class: blocked}, "cd": {class: blocked}, "compat-mode": {class: blocked}, "compress": {class: blocked},
+	"config": {class: blocked}, "data-ciphers-fallback": {class: blocked}, "dh": {class: blocked},
+	"engine": {class: blocked}, "extra-certs": {class: blocked}, "float": {class: blocked},
+	"http-proxy": {class: blocked}, "key-method": {class: blocked},
+	"management": {class: blocked}, "mode": {class: blocked}, "ncp-ciphers": {class: blocked}, "ncp-disable": {class: blocked},
+	"no-replay": {class: blocked}, "pkcs12": {class: blocked},
+	"plugin": {class: blocked}, "proto-force": {class: blocked}, "pull-filter": {class: blocked}, "remote-cert-eku": {class: blocked},
+	"remote-cert-ku": {class: blocked}, "remote-random-hostname": {class: blocked}, "route-up": {class: blocked},
+	"secret": {class: blocked}, "server": {class: blocked}, "server-bridge": {class: blocked},
+	"setenv-safe": {class: blocked}, "socks-proxy": {class: blocked}, "tls-cert-profile": {class: blocked},
+	"tls-cipher": {class: blocked}, "tls-ciphersuites": {class: blocked}, "tls-server": {class: blocked}, "tls-verify": {class: blocked},
+	"verify-client-cert": {class: blocked}, "verify-hash": {class: blocked}, "x509-username-field": {class: blocked},
 }
 
 func knownLocation(name string, line int) location {
-	_, standard := directives[name]
-	_, proton := protonDirectives[name]
-	_, express := expressDirectives[name]
-	_, pritunl := pritunlDirectives[name]
-	if !standard && !proton && !express && !pritunl && name != "push-peer-info" && !unsupported[name] {
+	if _, known := directives[name]; !known {
 		name = ""
 	}
 	return location{line: line, name: name}
@@ -101,23 +140,8 @@ func (p *parser) apply(loc location, args []string) error {
 		}
 	case "remote-random":
 		p.cfg.RemoteRandom = true
-	case "setenv":
-		if p.opts.AccessServerName != "" {
-			if !p.opts.AllowPasswordOnly || len(args) != 2 || args[0] != "CLIENT_CERT" || args[1] != "0" {
-				return loc.diagnostic(CodeUnsupported)
-			}
-			if p.accessNoCert {
-				return loc.diagnostic(CodeConflict)
-			}
-			p.accessNoCert = true
-			p.warn(loc)
-			return nil
-		}
-		return p.applyProtonHint(loc, args)
-	case "mssfix", "script-security", "up", "down", "block-outside-dns":
-		return p.applyProtonHint(loc, args)
 	case "compat-fixed-aead", "compat-fixed-aead-v1":
-		if p.opts.protonImportEnabled() || p.opts.ExpressVPNManual || p.opts.AccessServerName != "" || p.opts.PritunlServerName != "" {
+		if p.opts.legacy != 0 {
 			return loc.diagnostic(CodeUnsupported)
 		}
 		return p.applyConnection(loc, args)
@@ -155,30 +179,9 @@ func (p *parser) apply(loc location, args []string) error {
 			return loc.diagnostic(CodeUnsupported)
 		}
 		p.cfg.AuthDigest = digest
-	case "push-peer-info":
-		// The core already emits its supported IV_PROTO/IV_CIPHERS.
-		// Do not invent platform/device identifiers or unsupported capabilities.
-		p.warn(loc)
 	case "data-ciphers", "cipher":
-		if p.opts.AccessServerName != "" && loc.name == "cipher" && args[0] == "AES-256-CBC" {
-			// Compatibility hint only. The negotiated data cipher is still AEAD-only.
-			p.warn(loc)
-			return nil
-		}
-		names := strings.SplitN(args[0], ":", 4)
-		if loc.name == "cipher" && len(names) != 1 {
-			return loc.diagnostic(CodeValue)
-		}
-		ciphers, err := crypt.DataCiphers(names)
-		if err != nil {
-			return loc.diagnostic(CodeUnsupported)
-		}
-		if loc.name == "cipher" {
-			p.warn(loc)
-		} else {
-			p.cfg.DataCiphers = ciphers
-		}
-	case "remote-cert-tls":
+		return p.applyCiphers(loc, args[0])
+	case "remote-cert-tls", "ns-cert-type":
 		if args[0] != "server" {
 			return loc.diagnostic(CodeUnsupported)
 		}
@@ -194,7 +197,7 @@ func (p *parser) apply(loc location, args []string) error {
 		if name.Mode == "" || name.Mode == client.X509CommonNamePrefix || name.Validate() != nil {
 			return loc.diagnostic(CodeValue)
 		}
-		p.identity = name
+		p.identity, p.identityLoc = name, loc
 	case "tls-version-min", "tls-version-max":
 		return p.applyTLSVersion(loc, args)
 	case "allow-compression":
@@ -242,21 +245,26 @@ func (p *parser) apply(loc location, args []string) error {
 		p.cfg.HandshakeTimeout = value
 	case "reneg-sec":
 		maximum := 86400
-		if p.opts.AccessServerName != "" {
+		switch {
+		case p.opts.legacy == legacyPritunl:
+			maximum = 2592000
+		case p.opts.legacy == legacyAccess || p.opts.legacy == 0 && p.opts.AllowCompatHints:
 			maximum = 604800
 		}
 		value, ok := seconds(args[0], 0, maximum)
 		if !ok {
 			return loc.diagnostic(CodeValue)
 		}
-		p.cfg.RekeyInterval, p.cfg.DisableTimedRekey = value, value == 0
-	case "verb":
-		if level, ok := uintValue(args[0], 8); !ok || level > 11 {
-			return loc.diagnostic(CodeValue)
+		if p.opts.legacy == legacyPritunl {
+			if err := p.rememberCompat(loc, loc.name); err != nil {
+				return err
+			}
+			if value > 7*24*time.Hour {
+				value = 7 * 24 * time.Hour
+				p.warn(loc)
+			}
 		}
-		p.warn(loc)
-	case "persist-key", "persist-tun":
-		p.warn(loc)
+		p.cfg.RekeyInterval, p.cfg.DisableTimedRekey = value, value == 0
 	}
 	return nil
 }

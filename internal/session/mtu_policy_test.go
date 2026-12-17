@@ -110,6 +110,43 @@ func TestPacketBudgetAndApplyTunnelMTUComposition(t *testing.T) {
 	}
 }
 
+func TestUncompressedLZOWithoutFragmentation(t *testing.T) {
+	const frameLimit = 1400
+	opts := Options{MaxPacketSize: frameLimit, TLS: tlscontrol.Options{AllowLZOStub: true}}
+	_, mtu, fragments, err := packetBudget(nil, opts, false)
+	if err != nil || mtu != frameLimit-data.Overhead-1 || fragments != nil {
+		t.Fatalf("stub framing budget = %d, fragments present = %v, error = %v", mtu, fragments != nil, err)
+	}
+	s, peer, wirePeer, _ := newMTUSession(t, mtu, frameLimit, false, false, 0, false)
+	s.opts = opts
+	packet := validIPPacket(mtu, false, 1)
+	if err := s.WritePacket(t.Context(), packet); err != nil {
+		t.Fatal(err)
+	}
+	framed := append([]byte{uncompressedLZO}, packet...)
+	if got := readOutboundFromPeer(t, wirePeer, peer, nil, mtu); !bytes.Equal(got, framed) {
+		t.Fatal("outbound AEAD payload has incorrect stub framing")
+	}
+
+	badMarker := bytes.Clone(framed)
+	badMarker[0] = 0x66 // Compressed LZO marker.
+	for _, plain := range [][]byte{badMarker, packet, framed} {
+		wire, err := peer.Seal(plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.receive(wire); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(s.inbound) != 1 || s.DropStats().InvalidPayloadDrops != 2 {
+		t.Fatalf("inbound stub framing accepted invalid payloads: queued=%d, drops=%+v", len(s.inbound), s.DropStats())
+	}
+	if got := <-s.inbound; !bytes.Equal(got, packet) {
+		t.Fatal("inbound stub marker was not stripped")
+	}
+}
+
 func TestTunnelMTUPacketBoundary(t *testing.T) {
 	for _, test := range []struct {
 		name         string

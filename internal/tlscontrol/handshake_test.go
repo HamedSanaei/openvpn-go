@@ -175,6 +175,36 @@ func TestLegacyLZOStubPush(t *testing.T) {
 	}
 }
 
+func TestKeyMethodAdvertisesConfiguredLegacyFraming(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		opts                  Options
+		wantLZO, wantFragment bool
+	}{
+		{"default", Options{}, false, false},
+		{"stub-only", Options{AllowLZOStub: true}, true, false},
+		{"fragmentation", Options{AllowLZOStub: true, AdvertiseFragment: true}, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire bytes.Buffer
+			if err := writeKeyMethodOptions(&wire, "udp", "", []string{"AES-256-GCM"}, Credentials{}, tc.opts, nil); err != nil {
+				t.Fatal(err)
+			}
+			written := wire.Bytes()[5+48+32+32:]
+			n := int(binary.BigEndian.Uint16(written))
+			options := strings.Split(string(written[2:2+n-1]), ",")
+			var advertisesLZO, advertisesFragment bool
+			for _, option := range options {
+				advertisesLZO = advertisesLZO || option == "comp-lzo"
+				advertisesFragment = advertisesFragment || option == "fragment"
+			}
+			if advertisesLZO != tc.wantLZO || advertisesFragment != tc.wantFragment {
+				t.Fatalf("advertised framing = %t, %t; want %t, %t", advertisesLZO, advertisesFragment, tc.wantLZO, tc.wantFragment)
+			}
+		})
+	}
+}
+
 func TestKeyMethodAdvertisesConsistentTunnelMTU(t *testing.T) {
 	for _, network := range []string{"udp", "tcp"} {
 		for _, tc := range []struct {

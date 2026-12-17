@@ -211,7 +211,7 @@ func (p *parser) addRemote(loc location, args []string, c *connection) error {
 	return nil
 }
 
-func (p *parser) endpoints() error {
+func (p *parser) endpoints(loadMaterial bool) error {
 	if p.defaults.fixedAEAD != "" && (len(p.remotes) != 1 || len(p.blocks) != 0) {
 		return p.defaults.fixedLoc.diagnostic(CodeScope)
 	}
@@ -228,6 +228,9 @@ func (p *parser) endpoints() error {
 				return err
 			}
 		}
+		if !loadMaterial {
+			return nil
+		}
 		protection, err := p.loadProtection(p.defaults)
 		p.cfg.Control = protection
 		return err
@@ -238,6 +241,9 @@ func (p *parser) endpoints() error {
 		e.Port, e.Network = c.port, c.network
 		if err := p.appendEndpoint(e, c.remote.loc, c); err != nil {
 			return err
+		}
+		if !loadMaterial {
+			continue
 		}
 		protection, err := p.loadProtection(c)
 		if err != nil {
@@ -259,22 +265,30 @@ func (p *parser) appendEndpoint(e client.Endpoint, loc location, c connection) e
 		return c.fixedLoc.diagnostic(CodeConflict)
 	}
 	e.FixedAEAD, e.FixedAEADDataV1 = c.fixedAEAD, c.fixedDataV1
-	if p.opts.ProtonVPNVerifyIP {
+	if p.opts.ServerTrustMode == ServerTrustRemoteIPSAN {
 		ip, err := netip.ParseAddr(e.Host)
 		if err != nil || ip.Zone() != "" || ip.Is4In6() {
 			return loc.diagnostic(CodeValue)
 		}
 	}
 	e.VerifyX509Name = p.identity
-	if p.opts.ExpressVPNManual {
-		e.ExpressVPNFragmentSize = p.express.fragment
+	if p.fragment != 0 {
+		e.ExpressVPNFragmentSize = p.fragment
 		if c.protection == nil || c.protection.loc.name != "tls-auth" {
+			if p.opts.legacy == 0 {
+				return p.fragmentLoc.diagnostic(CodeConflict)
+			}
 			return (location{name: "tls-auth"}).diagnostic(CodeRequired)
 		}
+	} else if p.lzoStub.line != 0 {
+		if c.fixedAEAD != "" {
+			return p.lzoStub.diagnostic(CodeConflict)
+		}
+		e.UncompressedLZO = true
 	}
 	e.LocalAddress, e.LocalPort = c.localAddress, c.localPort
 	e.TunnelMTU = c.mtu
-	e.ExplicitExitNotify = c.exit || p.opts.ExpressVPNManual && !c.exitSet
+	e.ExplicitExitNotify = c.exit || p.fragment != 0 && !c.exitSet
 	e.ServerPollTimeout = c.pollTimeout
 	if c.bindMode == "bind" && e.LocalPort == 0 {
 		e.LocalPort = c.portLocal
