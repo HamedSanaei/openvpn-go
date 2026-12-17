@@ -245,10 +245,11 @@ func (p *parser) apply(loc location, args []string) error {
 		p.cfg.HandshakeTimeout = value
 	case "reneg-sec":
 		maximum := 86400
+		clampToWeek := p.opts.legacy == legacyPritunl || p.opts.legacy == 0 && p.opts.AllowCompatHints
 		switch {
-		case p.opts.legacy == legacyPritunl:
+		case clampToWeek:
 			maximum = 2592000
-		case p.opts.legacy == legacyAccess || p.opts.legacy == 0 && p.opts.AllowCompatHints:
+		case p.opts.legacy == legacyAccess:
 			maximum = 604800
 		}
 		value, ok := seconds(args[0], 0, maximum)
@@ -259,10 +260,10 @@ func (p *parser) apply(loc location, args []string) error {
 			if err := p.rememberCompat(loc, loc.name); err != nil {
 				return err
 			}
-			if value > 7*24*time.Hour {
-				value = 7 * 24 * time.Hour
-				p.warn(loc)
-			}
+		}
+		if clampToWeek && value > 7*24*time.Hour {
+			value = 7 * 24 * time.Hour
+			p.warn(loc)
 		}
 		p.cfg.RekeyInterval, p.cfg.DisableTimedRekey = value, value == 0
 	}

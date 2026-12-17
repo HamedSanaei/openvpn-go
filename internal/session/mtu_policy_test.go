@@ -123,6 +123,11 @@ func TestUncompressedLZOWithoutFragmentation(t *testing.T) {
 	if err := s.WritePacket(t.Context(), packet); err != nil {
 		t.Fatal(err)
 	}
+	for _, b := range s.plainBuffer[:len(packet)+1] {
+		if b != 0 {
+			t.Fatal("LZO scratch buffer retained plaintext after sealing")
+		}
+	}
 	framed := append([]byte{uncompressedLZO}, packet...)
 	if got := readOutboundFromPeer(t, wirePeer, peer, nil, mtu); !bytes.Equal(got, framed) {
 		t.Fatal("outbound AEAD payload has incorrect stub framing")

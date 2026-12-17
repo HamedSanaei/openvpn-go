@@ -22,7 +22,7 @@ func TestCapabilityProfileImports(t *testing.T) {
 		"fragment 1300\ncomp-lzo no\nfast-io\nroute-method exe\nroute-delay 2\nmssfix 1200\nsndbuf 524288\nrcvbuf 524288\n"
 	const pritunl = "ignore-unknown-option data-ciphers\nignore-unknown-option block-outside-dns\n" +
 		"setenv UV_ID test-id\nsetenv UV_NAME test-name\nmute 3\nping 10\nping-restart 60\nsndbuf 0\nrcvbuf 0\n" +
-		"cipher AES-128-CBC\ndata-ciphers AES-128-GCM:AES-128-CBC:CHACHA20-POLY1305:AES-256-CBC\nreneg-sec 604800\n"
+		"cipher AES-128-CBC\ndata-ciphers AES-128-GCM:AES-128-CBC:CHACHA20-POLY1305:AES-256-CBC\nreneg-sec 2592000\n"
 	const proton = "setenv CLIENT_CERT 0\nblock-outside-dns\nmssfix 0\n"
 	creds := &client.Credentials{Username: "fixture", Password: "generated-only"}
 	for _, tc := range []struct {
@@ -45,7 +45,7 @@ func TestCapabilityProfileImports(t *testing.T) {
 		{"Express UDP with exit disabled", "remote vpn.example.test\nexplicit-exit-notify 0\n" + express + mutualTLS + section("tls-auth", staticFixture()),
 			"vpn.example.test", "udp", ServerTrustAuto, client.X509CommonNamePrefix, false, false, false, 1300, 6, nil, 0},
 		{"Pritunl", "remote vpn.example.test\nremote-cert-tls server\n" + pritunl + mutualTLS,
-			"vpn.example.test", "udp", ServerTrustCommonName, client.X509CommonName, false, false, false, 0, 11,
+			"vpn.example.test", "udp", ServerTrustCommonName, client.X509CommonName, false, false, false, 0, 12,
 			[]string{"AES-128-GCM", "CHACHA20-POLY1305"}, 7 * 24 * time.Hour},
 		{"Access Server", "remote vpn.example.test\n" + login + "push-peer-info\nsetenv CLIENT_CERT 0\ncipher AES-256-CBC\n" + ca,
 			"vpn.example.test", "udp", ServerTrustCommonName, client.X509CommonName, true, false, false, 0, 3, nil, 0},
@@ -95,6 +95,11 @@ func TestCapabilityProfileImports(t *testing.T) {
 			if len(warnings) != tc.warnings || !slices.Equal(ignored, warnings) {
 				t.Fatalf("Parse warnings %v and Inspect warnings %v, want %d matching warnings", warnings, ignored, tc.warnings)
 			}
+			if tc.rekey == 7*24*time.Hour && !slices.ContainsFunc(warnings, func(d Diagnostic) bool {
+				return d.Directive == "reneg-sec" && d.Code == CodeIgnored
+			}) {
+				t.Fatal("missing ignored_directive warning for capped reneg-sec")
+			}
 		})
 	}
 }
@@ -126,7 +131,7 @@ func TestCapabilityPolicyRejectsUnsafeProfiles(t *testing.T) {
 		{"unknown cipher", "data-ciphers AES-128-GCM:BF-CBC\n", "data-ciphers", compat, CodeUnsupported},
 		{"unknown directive", "sensitive-unknown secret-value\n", "", compat, CodeUnsupported},
 		{"strict hint", "fast-io\n", "fast-io", Options{}, CodeUnsupported},
-		{"timer ceiling", "reneg-sec 604801\n", "reneg-sec", compat, CodeValue},
+		{"timer ceiling", "reneg-sec 2592001\n", "reneg-sec", compat, CodeValue},
 		{"strict timer ceiling", "reneg-sec 86401\n", "reneg-sec", Options{}, CodeValue},
 		{"DNS remote under IP policy", "remote vpn.example.test\n" + pki, "remote", remoteIP, CodeValue},
 		{"mapped IPv4", "remote ::ffff:192.0.2.1\n" + pki, "remote", remoteIP, CodeValue},
@@ -169,6 +174,25 @@ func TestCapabilityPolicyRejectsUnsafeProfiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReportRetainsUnmatchedPolicyDiagnostic(t *testing.T) {
+	// Final policy checks can produce profile-wide diagnostics without a directive line.
+	diag := (location{name: "verify-x509-name"}).diagnostic(CodeConflict)
+	report := Report{Entries: []CapabilityEntry{{Line: 1, Directive: "verify-x509-name", Capability: Supported}}}
+	if err := report.reject(diag); err != nil {
+		t.Fatal(err)
+	}
+	want := CapabilityEntry{Directive: "verify-x509-name", Capability: Rejected, Code: CodeConflict}
+	if len(report.Entries) != 2 || report.Entries[1] != want || report.Entries[0].Capability != Supported {
+		t.Fatalf("report lost the unmatched diagnostic: %+v", report)
+	}
+	report = Report{Entries: make([]CapabilityEntry, maxInspectEntries)}
+	err := report.reject(diag)
+	if !errors.As(err, &diag) || diag.Code != CodeLimit || !report.Incomplete || len(report.Entries) != maxInspectEntries {
+		t.Fatalf("unmatched diagnostic exceeded the report limit: len=%d, incomplete=%v, error=%v",
+			len(report.Entries), report.Incomplete, err)
 	}
 }
 

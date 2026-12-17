@@ -106,6 +106,7 @@ type Session struct {
 	fragmentOverflowDrops atomic.Uint64
 	writeGate             chan struct{}
 	writeBuffer           []byte // Accessed only by the write gate owner.
+	plainBuffer           []byte // Accessed only by the write gate owner.
 	rotate                chan struct{}
 	notify                sync.Once
 	packetMTU             int
@@ -393,18 +394,26 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 	if s.fragments != nil {
 		packets, err = s.fragments.seal(s.channel, plain)
 	} else {
+		payload := plain
+		extra := 0
 		if s.opts.TLS.AllowLZOStub {
-			plain = append([]byte{uncompressedLZO}, plain...)
+			extra = 1
+			if cap(s.plainBuffer) < len(plain)+1 {
+				s.plainBuffer = make([]byte, len(plain)+1)
+			}
+			framed := s.plainBuffer[:len(plain)+1]
+			framed[0] = uncompressedLZO
+			copy(framed[1:], plain)
+			payload = framed
 		}
 		if s.writeBuffer == nil {
-			extra := 0
-			if s.opts.TLS.AllowLZOStub {
-				extra = 1
-			}
 			s.writeBuffer = make([]byte, 0, s.packetMTU+data.Overhead+extra)
 		}
 		var packet []byte
-		packet, err = s.channel.SealInto(s.writeBuffer, plain)
+		packet, err = s.channel.SealInto(s.writeBuffer, payload)
+		if s.opts.TLS.AllowLZOStub {
+			clear(payload)
+		}
 		packets = [][]byte{packet}
 	}
 	due := s.rekeyDueLocked()

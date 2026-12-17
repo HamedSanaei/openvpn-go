@@ -146,7 +146,7 @@ opts := profile.Options{
 | `ServerTrustCommonName` | Pins the exact `ServerName` and rejects conflicting profile name directives. CA and any fingerprint checks still apply. |
 | `ServerTrustRemoteIPSAN` | Requires numeric remotes without a zone or IPv4-mapped IPv6 and verifies each remote's IP SAN. Profile name overrides are rejected. |
 | `AllowPasswordOnly` | Authorizes profiles with `auth-user-pass` that omit both client certificate and key. |
-| `AllowCompatHints` | Ignores curated export hints, permits `ns-cert-type server` and uncompressed `comp-lzo no` framing, and permits `reneg-sec` up to 604800 seconds. |
+| `AllowCompatHints` | Ignores curated export hints and permits `ns-cert-type server` and uncompressed `comp-lzo no` framing. Accepts `reneg-sec` up to 2592000 seconds and caps values above 604800 seconds (7 days) with an `ignored_directive` warning. |
 | `AllowCNPrefixFallback` | For `verify-x509-name ... name-prefix`, checks the leaf common-name prefix with a custom CA and required server certificate usage. |
 | `AllowLegacyUDPFragmentation` | Permits `fragment 256..65507` with explicit `comp-lzo no`, UDP, `tls-auth`, client certificate and key, a verified CN prefix, and bare `auth-user-pass` with caller credentials. |
 

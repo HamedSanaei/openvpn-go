@@ -85,26 +85,27 @@ func (r *Report) reject(diag *Diagnostic) error {
 	if r == nil {
 		return diag
 	}
-	r.replace(location{line: diag.Line, name: diag.Directive}, Rejected, diag.Code)
-	return nil
+	if r.replace(location{line: diag.Line, name: diag.Directive}, Rejected, diag.Code) {
+		return nil
+	}
+	return r.appendEntry(CapabilityEntry{
+		Line: diag.Line, Directive: diag.Directive, Capability: Rejected, Code: diag.Code,
+	})
 }
 
-func (r *Report) replace(loc location, capability Capability, code Code) {
+func (r *Report) replace(loc location, capability Capability, code Code) bool {
 	for i, entry := range r.Entries {
 		if entry.Line == loc.line && entry.Directive == loc.name {
 			r.Entries[i].Capability, r.Entries[i].Code = capability, code
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (r *Report) record(loc location, err error, ignored bool) error {
 	if r == nil {
 		return err
-	}
-	if len(r.Entries) >= maxInspectEntries {
-		r.Incomplete = true
-		return loc.diagnostic(CodeLimit)
 	}
 	entry := CapabilityEntry{Line: loc.line, Directive: loc.name, Capability: Supported}
 	if err != nil {
@@ -116,6 +117,14 @@ func (r *Report) record(loc location, err error, ignored bool) error {
 		}
 	} else if ignored {
 		entry.Capability, entry.Code = Ignored, CodeIgnored
+	}
+	return r.appendEntry(entry)
+}
+
+func (r *Report) appendEntry(entry CapabilityEntry) error {
+	if len(r.Entries) >= maxInspectEntries {
+		r.Incomplete = true
+		return (location{line: entry.Line, name: entry.Directive}).diagnostic(CodeLimit)
 	}
 	r.Entries = append(r.Entries, entry)
 	return nil
