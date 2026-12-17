@@ -106,6 +106,7 @@ type Session struct {
 	fragmentOverflowDrops atomic.Uint64
 	writeGate             chan struct{}
 	writeBuffer           []byte // Accessed only by the write gate owner.
+	plainBuffer           []byte // Accessed only by the write gate owner.
 	rotate                chan struct{}
 	notify                sync.Once
 	packetMTU             int
@@ -137,6 +138,7 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 		return nil, err
 	}
 	configuredMTU := opts.TunnelMTU != 0
+	opts.TLS.AdvertiseFragment = fragments != nil
 	if configuredMTU || mtu < defaultTunnelMTU {
 		opts.TLS.TunnelMTU = mtu
 	} else {
@@ -223,6 +225,8 @@ func packetBudget(raw transport.PacketConn, opts Options, udp bool) (int, int, *
 		}
 		fragments = &fragmenter{chunkSize: (limit - fragmentHeaderSize - data.Overhead) &^ 3}
 		mtu = min(opts.MaxPacketSize, fragments.chunkSize*maxFragments-1)
+	} else if opts.TLS.AllowLZOStub {
+		mtu-- // Uncompressed LZO marker.
 	}
 	if opts.TunnelMTU != 0 {
 		mtu = min(mtu, opts.TunnelMTU)
@@ -390,11 +394,26 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 	if s.fragments != nil {
 		packets, err = s.fragments.seal(s.channel, plain)
 	} else {
+		payload := plain
+		extra := 0
+		if s.opts.TLS.AllowLZOStub {
+			extra = 1
+			if cap(s.plainBuffer) < len(plain)+1 {
+				s.plainBuffer = make([]byte, len(plain)+1)
+			}
+			framed := s.plainBuffer[:len(plain)+1]
+			framed[0] = uncompressedLZO
+			copy(framed[1:], plain)
+			payload = framed
+		}
 		if s.writeBuffer == nil {
-			s.writeBuffer = make([]byte, 0, s.packetMTU+data.Overhead)
+			s.writeBuffer = make([]byte, 0, s.packetMTU+data.Overhead+extra)
 		}
 		var packet []byte
-		packet, err = s.channel.SealInto(s.writeBuffer, plain)
+		packet, err = s.channel.SealInto(s.writeBuffer, payload)
+		if s.opts.TLS.AllowLZOStub {
+			clear(payload)
+		}
 		packets = [][]byte{packet}
 	}
 	due := s.rekeyDueLocked()
@@ -458,6 +477,9 @@ func (s *Session) receive(wrapped []byte) error {
 			case fragmentOverflow:
 				s.fragmentOverflowDrops.Add(1)
 			}
+			keepalive = data.IsKeepalive(packet)
+		} else if !keepalive && s.opts.TLS.AllowLZOStub {
+			packet = stripLZO(packet)
 			keepalive = data.IsKeepalive(packet)
 		}
 		if keepalive {

@@ -267,6 +267,9 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 				cfg.Credentials == nil && auth.Credentials == nil) {
 			return nil, configError("ExpressVPN data framing policy")
 		}
+		if endpoint.UncompressedLZO && (settings == nil || endpoint.FixedAEAD != "") {
+			return nil, configError("uncompressed LZO framing policy")
+		}
 		offer := ciphers
 		if fixed := endpoint.FixedAEAD; fixed != "" {
 			if settings == nil || (!endpoint.FixedAEADDataV1 && len(cfg.TLS.Certificate) == 0) || mode != ControlPlain || fips140.Enabled() ||
@@ -296,7 +299,7 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		opts.TLS = tlscontrol.Options{TLS: peer, Digest: wireDigest, Ciphers: offer, PushPolicy: cfg.PushPolicy,
 			Interaction: auth, ExitNotify: (cfg.ExplicitExitNotify || endpoint.ExplicitExitNotify) && strings.HasPrefix(endpoint.Network, "udp"),
 			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD, FixedDataV1: endpoint.FixedAEADDataV1,
-			AllowLZOStub: endpoint.ExpressVPNFragmentSize != 0, AdvertiseDNS: cfg.AdvertiseDNS}
+			AllowLZOStub: endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO, AdvertiseDNS: cfg.AdvertiseDNS}
 		opts.Protection = protection
 		opts.FragmentSize = endpoint.ExpressVPNFragmentSize
 		if err := session.ValidatePacketBudget(opts, strings.HasPrefix(endpoint.Network, "udp")); err != nil {

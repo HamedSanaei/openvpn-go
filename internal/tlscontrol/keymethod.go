@@ -69,7 +69,10 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 		",cipher " + ciphers[0] + ",auth " + digest + ",keysize " + keySize + ",key-method 2,tls-client"
 
 	if cfg.AllowLZOStub {
-		options += ",comp-lzo,fragment"
+		options += ",comp-lzo"
+	}
+	if cfg.AdvertiseFragment {
+		options += ",fragment"
 	}
 	// Bit 1 advertises DATA_V2. Bit 3 selects the TLS exporter when both
 	// peers support it. Address floating and dynamic wrapping are omitted.

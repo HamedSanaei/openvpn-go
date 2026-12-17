@@ -47,12 +47,13 @@ func Inspect(r io.Reader) (Report, error) {
 }
 
 // InspectWithOptions classifies a profile under the configured import policy.
-// It uses the profile syntax options and does not load files or credentials.
+// It uses the same directive policy as Parse without loading files or credentials.
 // Entries are returned in deterministic ascending line order and bounded to
 // 4096 entries; exceeding that cap sets Report.Incomplete and returns a
 // redacted CodeLimit diagnostic alongside the collected entries.
 func InspectWithOptions(r io.Reader, opts Options) (Report, error) {
-	if err := opts.ValidateImportPolicy(); err != nil {
+	policy, err := opts.normalizedOptions()
+	if err != nil {
 		return Report{}, err
 	}
 	if r == nil {
@@ -66,23 +67,45 @@ func InspectWithOptions(r io.Reader, opts Options) (Report, error) {
 	if len(raw) > maxProfile {
 		return Report{}, (location{}).diagnostic(CodeLimit)
 	}
-	p := parser{opts: Options{
-		ProtonVPNServerName: opts.ProtonVPNServerName, ProtonVPNVerifyIP: opts.ProtonVPNVerifyIP,
-		ExpressVPNManual: opts.ExpressVPNManual, AccessServerName: opts.AccessServerName, PritunlServerName: opts.PritunlServerName, AllowPasswordOnly: opts.AllowPasswordOnly,
-	}, cfg: client.Config{TLS: &client.TLSConfig{}}}
+	p := parser{opts: policy, cfg: client.Config{TLS: &client.TLSConfig{}}}
 	report := Report{Entries: []CapabilityEntry{}}
 	err = p.read(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf")), &report)
+	if err == nil && policy.generic() && !report.Incomplete && !slices.ContainsFunc(report.Entries, func(e CapabilityEntry) bool {
+		return e.Capability == Rejected || e.Capability == PolicyDisabled
+	}) {
+		if check := p.finishPolicy(false); check != nil {
+			err = report.reject(check.(*Diagnostic))
+		}
+	}
 	slices.SortStableFunc(report.Entries, func(a, b CapabilityEntry) int { return cmp.Compare(a.Line, b.Line) })
 	return report, err
+}
+
+func (r *Report) reject(diag *Diagnostic) error {
+	if r == nil {
+		return diag
+	}
+	if r.replace(location{line: diag.Line, name: diag.Directive}, Rejected, diag.Code) {
+		return nil
+	}
+	return r.appendEntry(CapabilityEntry{
+		Line: diag.Line, Directive: diag.Directive, Capability: Rejected, Code: diag.Code,
+	})
+}
+
+func (r *Report) replace(loc location, capability Capability, code Code) bool {
+	for i, entry := range r.Entries {
+		if entry.Line == loc.line && entry.Directive == loc.name {
+			r.Entries[i].Capability, r.Entries[i].Code = capability, code
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Report) record(loc location, err error, ignored bool) error {
 	if r == nil {
 		return err
-	}
-	if len(r.Entries) >= maxInspectEntries {
-		r.Incomplete = true
-		return loc.diagnostic(CodeLimit)
 	}
 	entry := CapabilityEntry{Line: loc.line, Directive: loc.name, Capability: Supported}
 	if err != nil {
@@ -94,6 +117,14 @@ func (r *Report) record(loc location, err error, ignored bool) error {
 		}
 	} else if ignored {
 		entry.Capability, entry.Code = Ignored, CodeIgnored
+	}
+	return r.appendEntry(entry)
+}
+
+func (r *Report) appendEntry(entry CapabilityEntry) error {
+	if len(r.Entries) >= maxInspectEntries {
+		r.Incomplete = true
+		return (location{line: entry.Line, name: entry.Directive}).diagnostic(CodeLimit)
 	}
 	r.Entries = append(r.Entries, entry)
 	return nil

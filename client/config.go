@@ -51,6 +51,9 @@ type Endpoint struct {
 	// LZO framing for this endpoint. It bounds the outer OpenVPN UDP payload;
 	// zero selects the standard data channel framing.
 	ExpressVPNFragmentSize int
+	// UncompressedLZO enables legacy LZO framing without compression or
+	// fragmentation. ExpressVPNFragmentSize already enables this framing.
+	UncompressedLZO bool
 }
 
 // Validated returns an endpoint with defaults applied and its identity checked.

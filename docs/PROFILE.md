@@ -51,9 +51,10 @@ entries (`ovpn-inspect -capabilities` writes that bounded JSON report to
 also returns a failing exit status for rejected, disabled, or incomplete
 reports.
 
-Inspection does not load referenced files, decode PEM/key material, verify
-required directives, or enforce transport-level endpoint rules: a directive
-classified `supported` can still fail strict `Parse`. Embedders that want a
+Inspection shares the directive policy with `Parse`. With generic capability
+or trust options, it also checks unauthorized references and endpoint policy
+without opening files. `Parse` checks required material, credentials and
+PEM/key contents. Embedders that want a
 multi-diagnostic preflight should pass the same `profile.Options` to
 `InspectWithOptions` (for line-ordered directive findings) and then call strict
 `Parse` (for final validation and `client.Config` construction), displaying
@@ -109,7 +110,7 @@ their own lines.
 | `connect-retry-max` | Number of visits per remote in rotating order. The total per sequence must be at most 1024. Omission allows retries until canceled or a terminal failure occurs. |
 | `hand-window` | Initial TLS/control deadline and rekey deadline in seconds, 1–300. |
 | `reneg-sec` | Client timer-driven rekey interval in seconds, 1–86400. Zero disables the timer. The key usage limit and peer resets still trigger rekey. |
-| `explicit-exit-notify` | Optional count from 0–255, default 1. A positive value enables authenticated exit on a capable UDP peer when the application calls `Close`. The count applies to legacy OpenVPN data-channel retransmissions. This client uses the reliable control channel. ExpressVPN imports default to enabled when omitted, with explicit zero honored in global and connection settings. |
+| `explicit-exit-notify` | Optional count from 0–255, default 1. A positive value enables authenticated exit on a capable UDP peer when the application calls `Close`. The count applies to legacy OpenVPN data-channel retransmissions. This client uses the reliable control channel. Authorized legacy UDP fragmentation enables exit notification when omitted, with explicit zero honored in global and connection settings. |
 | `tun-mtu` | Inner IP packet ceiling, 68–65535 bytes. See the packet size policy. |
 | `verb` | Levels 0 through 11. Reports `ignored_directive`. |
 
@@ -117,12 +118,57 @@ Certificate-only imports without `auth-user-pass` leave both caller credential
 sources unused. Applications that previously relied on the callback in such
 profiles can add a bare `auth-user-pass` directive to authorize it.
 
-Every other directive is a fatal error. This includes server mode, static-key
-mode, compression, legacy framing outside an authorized provider import, cipher fallback, executable
+Directives outside the registry and the opt-in capabilities below are fatal
+errors. This includes server mode, static-key mode, compression, cipher fallback, executable
 hooks, includes, external verification mechanisms and options that alter
 the security policy. Known directive names, such as `compress` and
 `data-ciphers-fallback`, appear in the diagnostic. An unknown token is
 represented by its line and the `unsupported_directive` code.
+
+## Import capabilities
+
+Use the same `profile.Options` for profiles exported by different servers.
+Choose capabilities according to the deployment. For example, the
+following options accept compatibility hints and pin an exact common
+name supplied by an administrator through a trusted channel.
+
+~~~go
+opts := profile.Options{
+    AllowCompatHints: true,
+    ServerTrustMode:   profile.ServerTrustCommonName,
+    ServerName:        verifiedCommonName,
+}
+~~~
+
+| Option | Effect |
+|---|---|
+| `ServerTrustAuto` (default) | Applies the profile's name and fingerprint policy. The remote DNS name or numeric IP supplies the default SAN identity. |
+| `ServerTrustCommonName` | Pins the exact `ServerName` and rejects conflicting profile name directives. CA and any fingerprint checks still apply. |
+| `ServerTrustRemoteIPSAN` | Requires numeric remotes without a zone or IPv4-mapped IPv6 and verifies each remote's IP SAN. Profile name overrides are rejected. |
+| `AllowPasswordOnly` | Authorizes profiles with `auth-user-pass` that omit both client certificate and key. |
+| `AllowCompatHints` | Ignores curated export hints and permits `ns-cert-type server` and uncompressed `comp-lzo no` framing. Accepts `reneg-sec` up to 2592000 seconds and caps values above 604800 seconds (7 days) with an `ignored_directive` warning. |
+| `AllowCNPrefixFallback` | For `verify-x509-name ... name-prefix`, checks the leaf common-name prefix with a custom CA and required server certificate usage. |
+| `AllowLegacyUDPFragmentation` | Permits `fragment 256..65507` with explicit `comp-lzo no`, UDP, `tls-auth`, client certificate and key, a verified CN prefix, and bare `auth-user-pass` with caller credentials. |
+
+Compatibility hints include `fast-io`, `mute`, `push-peer-info`,
+`mssfix`, `sndbuf`, `rcvbuf`, `route-delay`, `route-method exe`,
+`block-outside-dns`, `ping`, `ping-restart`, `setenv CLIENT_CERT 0`,
+printable `setenv UV_ID` and `setenv UV_NAME`, and
+`ignore-unknown-option` for `data-ciphers` or `block-outside-dns`.
+The exact Linux DNS-hook triplet (`script-security 2`, `up /etc/openvpn/update-resolv-conf`,
+`down /etc/openvpn/update-resolv-conf`) is recorded as ignored only
+when all three directives are present. The parser rejects partial or
+modified triplets. The library never runs the hooks.
+
+`cipher AES-128-CBC` and `cipher AES-256-CBC` are advisory with
+`AllowCompatHints`. The same CBC entries are skipped with a warning
+in a `data-ciphers` offer that retains a valid AEAD cipher. The data
+channel uses AEAD, and active compression remains prohibited.
+
+The vendor-specific `Options` fields are deprecated. Existing callers can
+keep using them with their original restrictions. For new imports, use
+the options above. Supply at most one legacy mode and use generic policy
+options independently of legacy selections.
 
 ## Representative exports
 

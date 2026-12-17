@@ -29,22 +29,44 @@ type Options struct {
 	// AllowPasswordOnly authorizes a verified TLS profile with auth-user-pass
 	// and no client certificate or key.
 	AllowPasswordOnly bool
+	// AllowCompatHints accepts curated client hints and limited legacy
+	// directives without enabling scripts, compression or CBC ciphers.
+	AllowCompatHints bool
+	// AllowLegacyUDPFragmentation permits explicit fragment with comp-lzo no.
+	AllowLegacyUDPFragmentation bool
+	// AllowCNPrefixFallback uses the certificate common name for name-prefix
+	// verification with a custom CA and required server certificate usage.
+	AllowCNPrefixFallback bool
+	// ServerTrustMode selects an optional out-of-band identity policy.
+	ServerTrustMode ServerTrustMode
+	// ServerName is the exact certificate common name for ServerTrustCommonName.
+	ServerName string
 	// ProtonVPNServerName enables the Proton VPN manual import policy.
 	// Supply the exact certificate common name from a trusted provider
 	// source. The profile cannot set or override this value.
+	//
+	// Deprecated: Use ServerTrustCommonName and the applicable capabilities.
 	ProtonVPNServerName string
 	// ProtonVPNVerifyIP enables Proton VPN manual import and verifies
 	// each numeric remote against the server certificate's IP SAN.
 	// This mode excludes ProtonVPNServerName and profile name overrides.
+	//
+	// Deprecated: Use ServerTrustRemoteIPSAN and the applicable capabilities.
 	ProtonVPNVerifyIP bool
 	// ExpressVPNManual imports trusted ExpressVPN Manual Configuration exports.
+	//
+	// Deprecated: Use AllowCompatHints, AllowLegacyUDPFragmentation and AllowCNPrefixFallback.
 	ExpressVPNManual bool
 	// AccessServerName authorizes modern Access Server exports under the
 	// exact VPN server certificate common name supplied by the administrator.
 	// Legacy cipher hints never enable non-AEAD data negotiation.
+	//
+	// Deprecated: Use ServerTrustCommonName and the applicable capabilities.
 	AccessServerName string
 	// PritunlServerName authorizes trusted Pritunl exports with an exact
 	// administrator-confirmed VPN server certificate common name.
+	//
+	// Deprecated: Use ServerTrustCommonName and the applicable capabilities.
 	PritunlServerName string
 	// Authentication authorizes interaction and supplies credentials for bare
 	// auth-user-pass. Without that directive, the credential callback is unused.
@@ -53,33 +75,20 @@ type Options struct {
 	Identity KeyIdentity
 }
 
-// ValidateImportPolicy checks provider selections without reading profile
+// ValidateImportPolicy checks import options without reading profile
 // material, credentials or referenced files.
 func (opts Options) ValidateImportPolicy() error {
-	modes := 0
-	for _, selected := range []bool{
-		opts.ProtonVPNServerName != "", opts.ProtonVPNVerifyIP, opts.ExpressVPNManual,
-		opts.AccessServerName != "", opts.PritunlServerName != "",
-	} {
-		if selected {
-			modes++
-		}
-	}
-	if modes > 1 || opts.AllowPasswordOnly && (opts.ExpressVPNManual || opts.PritunlServerName != "") {
-		return (location{name: "verify-x509-name"}).diagnostic(CodeConflict)
-	}
-	return nil
+	_, err := opts.normalizedOptions()
+	return err
 }
 
 // Parse reads a bounded profile and returns a validated configuration in
 // declared remote order. A fatal error returns a zero Config and any warnings
 // collected beforehand. The caller retains ownership of the reader.
 func Parse(r io.Reader, opts Options) (client.Config, []Diagnostic, error) {
-	if err := opts.ValidateImportPolicy(); err != nil {
+	policy, err := opts.normalizedOptions()
+	if err != nil {
 		return client.Config{}, nil, err
-	}
-	if opts.Root != nil && opts.Resolver != nil {
-		return client.Config{}, nil, (location{}).diagnostic(CodeConflict)
 	}
 	if r == nil {
 		return client.Config{}, nil, (location{}).diagnostic(CodeRead)
@@ -93,7 +102,7 @@ func Parse(r io.Reader, opts Options) (client.Config, []Diagnostic, error) {
 		return client.Config{}, nil, (location{}).diagnostic(CodeLimit)
 	}
 	p := parser{
-		opts: opts,
+		opts: policy,
 		cfg: client.Config{
 			TLS: &client.TLSConfig{}, Authentication: opts.Authentication,
 			ResolveRetry: client.ResolveUntilDialDeadline,
@@ -115,7 +124,7 @@ func Parse(r io.Reader, opts Options) (client.Config, []Diagnostic, error) {
 }
 
 type parser struct {
-	opts              Options
+	opts              importPolicy
 	cfg               client.Config
 	identity          client.X509Name
 	versionLocation   location
@@ -126,12 +135,13 @@ type parser struct {
 	noCache           location
 	attemptsPerRemote int
 	attemptsLocation  location
-	protonHints       map[string]location
-	express           expressOptions
-	accessNoCert      bool
-	pritunlSeen       map[string]location
-	pritunlHint       string
-	pritunlCBC        string
+	compatSeen        map[string]location
+	fragment          int
+	fragmentLoc       location
+	lzoStub           location
+	identityLoc       location
+	cipherHint        string
+	legacyCBC         string
 
 	defaults connection
 	remotes  []remote
@@ -258,7 +268,7 @@ func (p *parser) read(remaining []byte, report *Report) error {
 			return err
 		}
 	}
-	return p.checkProtonDNSHooks(report)
+	return p.checkDNSHooks(report)
 }
 
 func (p *parser) readDirective(line string, number int) (location, error) {
@@ -274,24 +284,7 @@ func (p *parser) readDirective(line string, number int) (location, error) {
 		return location{}, nil
 	}
 	rule, supported := directives[loc.name]
-	if !supported && p.opts.protonImportEnabled() {
-		rule, supported = protonDirectives[loc.name]
-	}
-	if !supported && p.opts.AccessServerName != "" {
-		switch loc.name {
-		case "push-peer-info":
-			rule, supported = directive{}, true
-		case "setenv":
-			rule, supported = directive{min: 2, max: 2}, true
-		}
-	}
-	if !supported && p.opts.PritunlServerName != "" {
-		rule, supported = pritunlDirectives[loc.name]
-	}
-	if !supported && p.opts.ExpressVPNManual {
-		rule, supported = expressDirectives[loc.name]
-	}
-	if !supported {
+	if !supported || !rule.enabled(p.opts) {
 		return loc, loc.diagnostic(CodeUnsupported)
 	}
 	args := fields[1:]
@@ -301,13 +294,8 @@ func (p *parser) readDirective(line string, number int) (location, error) {
 	if p.block != nil && !rule.connection {
 		return loc, loc.diagnostic(CodeScope)
 	}
-	if _, express := expressDirectives[loc.name]; p.opts.ExpressVPNManual && express {
-		return loc, p.applyExpress(loc, args)
-	}
-	if p.opts.PritunlServerName != "" {
-		if _, ok := pritunlDirectives[loc.name]; ok {
-			return loc, p.applyPritunl(loc, args)
-		}
+	if rule.apply != nil {
+		return loc, rule.apply(p, loc, args)
 	}
 	return loc, p.apply(loc, args)
 }
@@ -322,22 +310,7 @@ func (p *parser) finish() error {
 	if len(p.remotes) == 0 && len(p.blocks) == 0 {
 		return (location{name: "remote"}).diagnostic(CodeRequired)
 	}
-	if !tlscontrol.ValidVersions(p.cfg.TLS.MinVersion, p.cfg.TLS.MaxVersion) {
-		return p.versionLocation.diagnostic(CodeConflict)
-	}
-	if err := p.setProtonServerIdentity(); err != nil {
-		return err
-	}
-	if err := p.finishPritunl(); err != nil {
-		return err
-	}
-	if err := p.finishAccessServer(); err != nil {
-		return err
-	}
-	if err := p.finishExpress(); err != nil {
-		return err
-	}
-	if err := p.endpoints(); err != nil {
+	if err := p.finishPolicy(true); err != nil {
 		return err
 	}
 	if p.attemptsPerRemote != 0 {
@@ -350,4 +323,17 @@ func (p *parser) finish() error {
 		return p.noCache.diagnostic(CodeConflict)
 	}
 	return p.loadTLS()
+}
+
+func (p *parser) finishPolicy(loadMaterial bool) error {
+	if !tlscontrol.ValidVersions(p.cfg.TLS.MinVersion, p.cfg.TLS.MaxVersion) {
+		return p.versionLocation.diagnostic(CodeConflict)
+	}
+	if err := p.setServerIdentity(); err != nil {
+		return err
+	}
+	if err := p.finishFraming(); err != nil {
+		return err
+	}
+	return p.endpoints(loadMaterial)
 }

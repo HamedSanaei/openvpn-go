@@ -44,7 +44,10 @@ func TestInspectEnumeratesAndRedacts(t *testing.T) {
 }
 
 func TestInspectDisabledRegistry(t *testing.T) {
-	for name := range unsupported {
+	for name, rule := range directives {
+		if rule.enabled(importPolicy{}) {
+			continue
+		}
 		report, err := Inspect(strings.NewReader(name + " REDACTED_VALUE\n"))
 		if err != nil || len(report.Entries) != 1 ||
 			report.Entries[0] != (CapabilityEntry{1, name, PolicyDisabled, CodeUnsupported}) {

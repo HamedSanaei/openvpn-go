@@ -46,6 +46,7 @@ type Options struct {
 	FixedAEAD         string
 	FixedDataV1       bool
 	AllowLZOStub      bool
+	AdvertiseFragment bool
 	AdvertiseDNS      bool
 	ServerPollTimeout time.Duration
 }
