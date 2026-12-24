@@ -10,7 +10,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = (("linux", "amd64"), ("linux", "arm64"), ("windows", "amd64"), ("darwin", "arm64"))
-PACKAGES = ("./client", "./profile", "./transport", "./tunnel", "./cmd/ovpn-inspect", "./cmd/ovpn-xray")
+PACKAGES = ("./client", "./server", "./profile", "./transport", "./tunnel", "./cmd/ovpn-inspect", "./cmd/ovpn-xray")
 
 
 def go(*args, **overrides):

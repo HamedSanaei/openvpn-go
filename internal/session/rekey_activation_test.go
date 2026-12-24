@@ -24,18 +24,13 @@ func activationKeys(t *testing.T, seed byte) crypt.DataKeys {
 	return keys
 }
 
-func senderKeys(keys crypt.DataKeys) crypt.DataKeys {
-	keys.Send, keys.Receive = keys.Receive, keys.Send
-	return keys
-}
-
 func TestAuthenticatedPeerKeyActivationOnDroppedPayload(t *testing.T) {
 	keys := activationKeys(t, 1)
 	receiver, err := data.NewChannel(0, true, keys)
 	if err != nil {
 		t.Fatal(err)
 	}
-	sender, err := data.NewChannel(0, true, senderKeys(keys))
+	sender, err := data.NewChannel(0, true, keys.Peer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +67,7 @@ func TestPromotedCurrentInvalidPayloadActivatesReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sender, err := data.NewChannel(0, true, senderKeys(old))
+	sender, err := data.NewChannel(0, true, old.Peer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -80,7 +75,7 @@ func TestPromotedCurrentInvalidPayloadActivatesReplacement(t *testing.T) {
 	if err := receiver.Promote(1, next, expiry); err != nil {
 		t.Fatal(err)
 	}
-	if err := sender.Promote(1, senderKeys(next), expiry); err != nil {
+	if err := sender.Promote(1, next.Peer(), expiry); err != nil {
 		t.Fatal(err)
 	}
 	s := &Session{
@@ -112,7 +107,7 @@ func TestRetiringKeyAndUnauthenticatedPayloadDoNotActivateCurrentKey(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	sender, err := data.NewChannel(0, true, senderKeys(old))
+	sender, err := data.NewChannel(0, true, old.Peer())
 	if err != nil {
 		t.Fatal(err)
 	}

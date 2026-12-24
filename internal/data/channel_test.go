@@ -44,18 +44,33 @@ func TestIndependentExporterAndDataVectors(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			channel, err := NewChannel(vector.PeerID, true, keys)
-			if err != nil {
-				t.Fatal(err)
-			}
 			plain := decodeHex(t, vector.Plaintext)
-			got, err := channel.Seal(plain)
-			if want := decodeHex(t, vector.C2S); err != nil || !bytes.Equal(got, want) {
-				t.Fatalf("sealed = %x, %v; want %x", got, err, want)
-			}
-			got, err = channel.Open(decodeHex(t, vector.S2C), time.Now())
-			if err != nil || !bytes.Equal(got, plain) {
-				t.Fatalf("opened = %x, %v; want %x", got, err, plain)
+			for _, role := range []struct {
+				name       string
+				keys       crypt.DataKeys
+				send, recv string
+			}{
+				{"client", keys, vector.C2S, vector.S2C},
+				{"server", keys.Peer(), vector.S2C, vector.C2S},
+			} {
+				t.Run(role.name, func(t *testing.T) {
+					channel, err := NewChannel(vector.PeerID, true, role.keys)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := channel.Seal(plain)
+					if err != nil || !bytes.Equal(got, decodeHex(t, role.send)) {
+						t.Fatalf("outbound vector mismatch: %v", err)
+					}
+					now := time.Now()
+					reject(t, channel, got, now) // Reflected traffic must not consume receive ID 1.
+					inbound := decodeHex(t, role.recv)
+					got, err = channel.Open(inbound, now)
+					if err != nil || !bytes.Equal(got, plain) {
+						t.Fatalf("inbound vector mismatch: %v", err)
+					}
+					reject(t, channel, inbound, now)
+				})
 			}
 		})
 	}
@@ -149,8 +164,7 @@ func TestFixedAEADAuthenticatesDataV2AndRejectsReplay(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			keys.Send, keys.Receive = keys.Receive, keys.Send
-			receiver, err := NewChannel(7, true, keys)
+			receiver, err := NewChannel(7, true, keys.Peer())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -277,8 +291,7 @@ func pair(t *testing.T, udp bool, cipher string, seed byte) (*Channel, *Channel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	keys.Send, keys.Receive = keys.Receive, keys.Send
-	rx, err := NewChannel(7, udp, keys)
+	rx, err := NewChannel(7, udp, keys.Peer())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,8 +304,7 @@ func rotate(t *testing.T, tx, rx *Channel, generation, seed byte, expiry time.Ti
 	if err := tx.Promote(generation, keys, expiry); err != nil {
 		t.Fatal(err)
 	}
-	keys.Send, keys.Receive = keys.Receive, keys.Send
-	if err := rx.Promote(generation, keys, expiry); err != nil {
+	if err := rx.Promote(generation, keys.Peer(), expiry); err != nil {
 		t.Fatal(err)
 	}
 }

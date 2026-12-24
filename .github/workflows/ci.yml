@@ -34,6 +34,7 @@ jobs:
       - name: Verify platform and run tests
         run: |
           go env GOOS GOARCH GOVERSION
+          go test -count=1 ./tests/architecture
           go build ./...
           go test -timeout 5m ./...
 

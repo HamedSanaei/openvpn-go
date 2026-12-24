@@ -82,6 +82,14 @@ type DataKeys struct {
 	PacketLimit   uint32
 }
 
+// Peer returns the opposite endpoint's view of this generation. Each
+// direction includes both its AEAD and its implicit IV. This copies key
+// references only. Each endpoint owns its own counters and replay windows.
+func (keys DataKeys) Peer() DataKeys {
+	keys.Send, keys.Receive = keys.Receive, keys.Send
+	return keys
+}
+
 type Derivation string
 
 const (
@@ -89,8 +97,8 @@ const (
 	ClassicKM2  Derivation = "classic_km2"
 )
 
-// ExportDataKeys derives the two directional AEAD keys and nonce suffixes
-// from the verified control TLS connection's key material exporter.
+// ExportDataKeys derives client-oriented keys from the verified control TLS
+// exporter. Send is client-to-server. The TLS server takes Peer once.
 func ExportDataKeys(export func(string, []byte, int) ([]byte, error), name string) (DataKeys, error) {
 	material, err := export(ExporterLabel, nil, ExporterSize)
 	defer clear(material)

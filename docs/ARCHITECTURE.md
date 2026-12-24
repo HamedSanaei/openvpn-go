@@ -9,16 +9,17 @@ Use a layered, ports-and-adapters design. The public API describes client behavi
 ```text
 openvpn-go/
   client/                 Public client lifecycle and configuration
+  server/                 Single-session server configuration contract (A01)
   profile/                Public OVPN parser and validation
   transport/              Public packet transport contract; UDP/TCP adapters
   tunnel/                 Public packet I/O contract for the embedding app
   internal/
-    wire/                 Packet headers, opcodes, TCP framing, codecs
-    control/              Control packet reliability, ACK and replay windows
-    tlscontrol/           TLS handshake, peer identity, tls-auth/crypt modes
+    wire/                 Packet headers, opcodes and control codecs
+    control/              Control protection, reliability, ACK and replay windows
+    tlscontrol/           TLS handshake, peer identity, key method and push
     data/                  Data packet formats, AEAD and replay checks
     crypt/                  Key derivation and cipher adapters
-    session/               Session state machine, keepalive and rekey
+    session/               Client session state machine, keepalive and rekey
     failover/              Endpoint ordering, retry and backoff policy
     observability/         Redacted events, counters and timing
     testkit/               Fake transports and deterministic test fixtures
@@ -30,6 +31,10 @@ openvpn-go/
 ```
 
 ## Dependency direction
+
+[ADR 0011](adr/0011-server-boundaries.md) defines the client and server
+import graph, resource ownership and the single-session implementation plan.
+The SDK build checks these boundaries with `go test -count=1 ./tests/architecture`.
 
 - client depends on transport, tunnel and internal packages.
 - profile returns client configuration and shares validators with the

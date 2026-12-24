@@ -10,7 +10,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 
 | ID | Requirement | Initial priority |
 |---|---|---|
-| FR-001 | Implement OpenVPN TLS-mode client behavior; server mode is out of scope. | MUST |
+| FR-001 | Implement OpenVPN TLS-mode client behavior. The original client release scope excludes server operation. | MUST |
 | FR-002 | Support UDP datagram transport. | MUST |
 | FR-003 | Support TCP transport with OpenVPN's 16-bit length-prefixed packet framing. | MUST |
 | FR-004 | Multiplex control and data packets and parse opcode/key-id safely. | MUST |
@@ -61,10 +61,12 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 - NFR-008: Third-party dependencies must be minimized and have reviewed licenses, security posture and maintenance activity.
 - NFR-009: CI runs formatting, unit tests, race detector and go vet; release CI adds fuzz, vulnerability and license checks.
 - NFR-010: Compatibility claims must name tested OpenVPN versions and configurations.
+- NFR-015: Keep client and server entry points independent. Shared protocol code must build without either public role, profile imports, test fixtures or optional adapters. Preserve client wire behavior when sharing primitives. [ADR 0011](adr/0011-server-boundaries.md)
 
 ## Explicitly deferred or unsupported in v0.x
 
-- Server mode, TAP, bridging and L2 Ethernet.
+- Server mode was deferred in the original client release. The [SDK roadmap](https://github.com/HamedSanaei/openvpn-go/issues/229) tracks native server development.
+- TAP, bridging and L2 Ethernet.
 - Data compression. Explicit provider import may support its uncompressed framing.
 - Legacy non-AEAD data ciphers and obsolete key method 1 unless a real compatibility case is approved.
 - Scripts, plugins and arbitrary external command execution from profiles.
@@ -84,7 +86,7 @@ evidence before its stated delivery gate.
 
 ### Server-side production and performance requirements
 
-- **NFR-011 — Server-side operating model:** The package is a client engine intended to be embedded in long-lived Linux server processes (for example 3x-ui/Xray gateways). It is not an OpenVPN server. The implementation must support many concurrent outbound tunnels and sustained traffic without unbounded resource growth.
+- **NFR-011 — Outbound operating model:** The original client release covers embedding the client engine in long-lived Linux server processes such as 3x-ui/Xray gateways. The client must support many concurrent outbound tunnels and sustained traffic without unbounded resource growth. Native server requirements are tracked in the [SDK roadmap](https://github.com/HamedSanaei/openvpn-go/issues/229).
 - **NFR-012 — Bounded resources:** Under steady-state and churn, memory, goroutines, file descriptors, queues, and retry state must remain bounded. Measurements must include RSS/PSS, Go heap/GC, goroutines, FDs, CPU, packet/byte rates, queue drops, and connection/rekey counts.
 - **NFR-013 — Performance qualification:** Release capacity claims require independent client and peer hosts, representative server hardware, controlled 64/128/256/512/1,000-session workloads where supported, packet-size mixes, and multi-hour/day runs. Same-host loopback and single-session interop are not capacity evidence.
 - **NFR-014 — Soak and recovery:** Long-duration qualification must include at least 24h and 72h soak profiles, periodic rekey, reconnect/cancellation, packet loss/reordering, and post-cleanup resource checks. Every run must record the exact commit, Go version, peer version, workload parameters, and raw per-window metrics.

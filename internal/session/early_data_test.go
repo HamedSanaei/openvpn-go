@@ -21,23 +21,19 @@ func TestEarlyRekeyDataIsAuthenticatedAfterPromotion(t *testing.T) {
 		}
 		return out
 	}
-	senderKeys := func(key crypt.DataKeys) crypt.DataKeys {
-		key.Send, key.Receive = key.Receive, key.Send
-		return key
-	}
 	for _, udp := range []bool{false, true} {
 		old, next := keys(1), keys(2)
 		local, err := data.NewChannel(0, udp, old)
 		if err != nil {
 			t.Fatal(err)
 		}
-		remote, err := data.NewChannel(0, udp, senderKeys(old))
+		remote, err := data.NewChannel(0, udp, old.Peer())
 		if err != nil {
 			t.Fatal(err)
 		}
 		s := &Session{channel: local, inbound: make(chan []byte, 4), packetMTU: 1400}
 		expiry := time.Now().Add(time.Minute)
-		if err := remote.Promote(1, senderKeys(next), expiry); err != nil {
+		if err := remote.Promote(1, next.Peer(), expiry); err != nil {
 			t.Fatal(err)
 		}
 		plain := make([]byte, 40)
