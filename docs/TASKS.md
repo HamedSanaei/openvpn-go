@@ -110,6 +110,11 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [ ] M7-007 Tag and publish v0.1.0-beta after approval. Candidate packaging, changelog and workflow are implemented. [Changelog](../CHANGELOG.md) · [Workflow](../.github/workflows/release.yml)
 - [x] M7-008 Document upgrade and compatibility policy. [Release policy](RELEASE.md#upgrades-and-scope)
 
+## Client and server SDK
+
+- [x] [A01](https://github.com/HamedSanaei/openvpn-go/issues/230) Define the server contract, inventory role-specific logic and enforce build dependencies. Verify both directions of shared data keys. [Decision and evidence](adr/0011-server-boundaries.md)
+- [ ] [A02](https://github.com/HamedSanaei/openvpn-go/issues/231) Implement the single-session TCP and UDP server slice in [ADR 0011](adr/0011-server-boundaries.md).
+
 ## Requirement mapping
 
 The IDs below refer to the [requirements](REQUIREMENTS.md) and their
@@ -118,6 +123,7 @@ recording test evidence for a task.
 
 | Tasks | Requirement IDs |
 |---|---|
+| A01 | NFR-001, NFR-002, NFR-004, NFR-015, FR-011–FR-013, SEC-004 |
 | M1-001–M1-002, M1-010 | NFR-002, NFR-009 |
 | M1-003–M1-005 | FR-017, FR-019, FR-020, NFR-001, NFR-004 |
 | M1-006–M1-009 | FR-002, FR-003, FR-017, SEC-003, SEC-005, SEC-010 |

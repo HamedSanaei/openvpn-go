@@ -33,6 +33,13 @@ references beside the affected requirement or behavior.
 | GitHub artifact actions | Upload v4 at `ea165f8d65b6e75b540449e92b4886f43607fa02` and download v4 at `d3f86a106a0bac45b974a628896c90dbdf5c8093` | MIT, CI evidence and prerelease package transport | [Upload license](https://github.com/actions/upload-artifact/blob/ea165f8d65b6e75b540449e92b4886f43607fa02/LICENSE) · [Download license](https://github.com/actions/download-artifact/blob/d3f86a106a0bac45b974a628896c90dbdf5c8093/LICENSE) |
 | GitHub artifact attestation | Attest v4 at `1e69f48acb82d1966a394da916b4c1698aa569d6` | MIT, release build and SPDX attestation in CI | [Attestation action license](https://github.com/actions/attest/blob/1e69f48acb82d1966a394da916b4c1698aa569d6/LICENSE) |
 
+The [A01 boundary review](adr/0011-server-boundaries.md) uses this
+repository's production imports, the public wire draft and manual, existing
+project-generated exporter vectors and black-box Community peers. The
+role inventory and guard are project-authored. The prior-exposure
+disclosure in [CLEAN_ROOM.md](CLEAN_ROOM.md) applies. A01 adds no
+third-party source, fixtures or runtime dependencies.
+
 Protocol citations identify interoperable behavior. Keep upstream code,
 expressive text, and tests out of project code and fixtures unless a
 separate compatibility and rights review explicitly authorizes reuse.

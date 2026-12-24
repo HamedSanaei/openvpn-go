@@ -10,7 +10,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 
 | ID | Requirement | Initial priority |
 |---|---|---|
-| FR-001 | Implement OpenVPN TLS-mode client behavior; server mode is out of scope. | MUST |
+| FR-001 | Implement OpenVPN TLS-mode client behavior. The original client release scope excludes server operation. | MUST |
 | FR-002 | Support UDP datagram transport. | MUST |
 | FR-003 | Support TCP transport with OpenVPN's 16-bit length-prefixed packet framing. | MUST |
 | FR-004 | Multiplex control and data packets and parse opcode/key-id safely. | MUST |
@@ -61,6 +61,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 - NFR-008: Third-party dependencies must be minimized and have reviewed licenses, security posture and maintenance activity.
 - NFR-009: CI runs formatting, unit tests, race detector and go vet; release CI adds fuzz, vulnerability and license checks.
 - NFR-010: Compatibility claims must name tested OpenVPN versions and configurations.
+- NFR-015: Keep client and server entry points independent. Shared protocol code must build without either public role, profile imports, test fixtures or optional adapters. Preserve client wire behavior when sharing primitives. [ADR 0011](adr/0011-server-boundaries.md)
 
 ## Explicitly deferred or unsupported in v0.x
 

@@ -62,6 +62,7 @@ work to these requirements.
 | NFR-008 | M6 | Compare module, tooling and fixture inventory to the provenance ledger. All external versions, notices, scopes and review decisions are recorded. |
 | NFR-009 | M1, M6 | Verify formatting, unit tests, race and vet on pull requests. Retain release fuzz, vulnerability and license/SBOM evidence. |
 | NFR-010 | M6, M7 | Reconcile all published claims against observed server version, transport, TLS/authentication, cipher and packet format records. Claim only cases with reproducible passing evidence. |
+| NFR-015 | A01 | Check the production import graph before building. Reject forbidden edges in synthetic graphs. Verify client and server packet directions against independent vectors and rerun the client interoperability matrix. |
 
 ## Execution and evidence
 
