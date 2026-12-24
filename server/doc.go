@@ -1,5 +1,5 @@
-// Package server defines the input contract for the planned single-session
-// OpenVPN server. Listener and session execution are tracked in issue #231.
+// Package server defines the experimental A01/A02 configuration contract.
+// Listener and session execution are tracked in issue #231.
 // See docs/adr/0011-server-boundaries.md for lifecycle and ownership.
 package server
 
@@ -13,7 +13,8 @@ import (
 // The caller supplies an immutable certificate chain with its private key
 // and an explicit trust pool for client certificates. Gateway is the server
 // address with its subnet length. ClientIP is a distinct host in that subnet.
-// Address assignment does not configure the host network.
+// Fixed ClientIP is an A02 constraint. Address assignment will evolve before
+// the multi-client API stabilizes. Host network setup belongs to the caller.
 type Config struct {
 	Certificate tls.Certificate
 	ClientCAs   *x509.CertPool

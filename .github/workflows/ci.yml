@@ -57,7 +57,6 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: |
-          go test -count=1 ./tests/architecture
           go build ./...
           go test ./...
       - name: Race detector

@@ -19,7 +19,7 @@ omitted. Braces group alternatives. Server edges beyond the standard
 library are reserved for A02.
 
 ```text
-profile -> client
+profile -> {client, control, crypt, tlscontrol, pemutil, tunnel}
 client  -> {session, failover, hostname, cleanup, control, tlscontrol,
             crypt, data, observability, transport, tunnel}
 server  -> {cleanup, control, tlscontrol, crypt, data, wire,
@@ -34,10 +34,11 @@ observability, pemutil -> standard library
 ```
 
 The [build guard](../../tests/architecture/imports_test.go) runs
-`go test -count=1 ./tests/architecture` before the CI build. It walks
-Go's target-specific production graph with `go list -deps`, checks each
-direct edge and rejects unclassified dependencies, including intermediate
-helpers. Test code may import fixtures and both roles. Changes to the
+`go test -count=1 ./tests/architecture` before each CI platform build. It walks
+Go's target-specific production graph with `go list -mod=readonly -deps`
+and `GOWORK=off`. It checks each direct edge and rejects unclassified
+dependencies, including intermediate helpers. Test code may import
+fixtures and both roles. Changes to the
 graph require review alongside this decision. The release audit includes
 both SDK roots. Host networking, optional adapters, persistence and panel
 policy stay with consumers.
@@ -73,10 +74,13 @@ explicit client trust pool, usable certificate/key pair and distinct usable
 IPv4 host addresses within one subnet. Reject missing inputs, network and
 broadcast addresses and incompatible socket types. The transport-specific
 constructors avoid ambiguous combinations of two sockets. Start blocks
-for the lifetime of one session and may be called once. Concurrent starts
-and starts after Close fail. Cancellation returns the context error after
-cleanup. Close before Start, during admission or during forwarding is
-idempotent and waits for the same shutdown result.
+for the lifetime of one session and may be called once. This lifecycle
+and fixed client address are A02 constraints. Later milestones will
+define address assignment and multiple-session lifecycles before the
+server API stabilizes. Concurrent starts and starts after Close fail.
+Cancellation returns the context error after cleanup. Close before
+Start, during admission or during forwarding is idempotent and waits
+for the same shutdown result.
 
 | Resource | Owner and release rule |
 |---|---|

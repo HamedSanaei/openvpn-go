@@ -25,6 +25,9 @@ var imports = map[string][]string{
 		"internal/cleanup", "internal/control", "internal/crypt", "internal/data",
 		"internal/observability", "internal/tlscontrol", "internal/wire", "transport", "tunnel",
 	},
+	"profile": {
+		"client", "internal/control", "internal/crypt", "internal/tlscontrol", "internal/pemutil", "tunnel",
+	},
 	"internal/session": {
 		"internal/control", "internal/crypt", "internal/data", "internal/observability",
 		"internal/tlscontrol", "transport", "tunnel",
@@ -54,10 +57,11 @@ func allowed(from, to string) bool {
 func TestProductionImports(t *testing.T) {
 	// Let the Go build system resolve platform constraints, aliases and
 	// transitive dependencies. Omit -test so only linked SDK code counts.
-	cmd := exec.CommandContext(t.Context(), "go", "list", "-deps", "-json=ImportPath,Imports,Standard,Module",
-		"./client", "./server", "./transport", "./tunnel", "./internal/session",
+	cmd := exec.CommandContext(t.Context(), "go", "list", "-mod=readonly", "-deps", "-json=ImportPath,Imports,Standard,Module",
+		"./client", "./server", "./profile", "./transport", "./tunnel", "./internal/session",
 		"./internal/tlscontrol", "./internal/control", "./internal/data", "./internal/crypt", "./internal/wire")
 	cmd.Dir = "../.."
+	cmd.Env = append(cmd.Environ(), "GOWORK=off")
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
@@ -106,9 +110,18 @@ func TestForbiddenImports(t *testing.T) {
 		{"internal/crypt", "internal/data"}, {"internal/wire", "transport"},
 		{"internal/data", "internal/testkit"}, {"transport", "integrations/xray"},
 		{"server", "profile"}, {"client", "integrations/netstack"}, {"server", "example.org/panel"},
+		{"profile", "server"}, {"profile", "internal/session"},
 	} {
 		if allowed(edge[0], edge[1]) {
 			t.Errorf("accepted forbidden import %s -> %s", edge[0], edge[1])
+		}
+	}
+}
+
+func TestAllowedProfileImports(t *testing.T) {
+	for _, dependency := range []string{"client", "internal/control", "internal/tlscontrol", "tunnel"} {
+		if !allowed("profile", dependency) {
+			t.Errorf("rejected reviewed profile dependency %s", dependency)
 		}
 	}
 }
