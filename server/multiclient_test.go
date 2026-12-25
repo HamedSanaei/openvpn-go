@@ -714,15 +714,14 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 				cancelObserved: make(chan struct{}),
 				releaseGate:    make(chan struct{}),
 			}
-			gateReleased := false
-			t.Cleanup(func() {
-				if !gateReleased {
-					close(gated.releaseGate)
-				}
-			})
 			exits := make(chan sessionExit, 2)
 			srv.sessionDone = func(exit sessionExit) { exits <- exit }
 			running := startAuthTestServer(t, srv, gated)
+			var releaseOnce sync.Once
+			releaseGate := func() { releaseOnce.Do(func() { close(gated.releaseGate) }) }
+			// Registered after the server cleanup so LIFO cleanup releases the
+			// blocked worker before server shutdown joins it.
+			t.Cleanup(releaseGate)
 
 			alice := startRunningClient(t, passwordClientConfig(pki, tc.network, port, "alice", "pw", true))
 			aliceIP := alice.info.Tunnel.IPv4.Addr()
@@ -744,8 +743,14 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 				t.Fatal("old session worker did not observe cancellation")
 			}
 
-			// While the old worker is still blocked before returning, routes must be
-			// unpublished, but capacity, activeUsers, peerID and IP lease MUST stay held.
+			// While the old worker is still blocked before returning, wait for
+			// routing unpublication, then verify capacity, activeUsers, peerID
+			// and IP lease remain reserved until actual worker completion.
+			waitForTestCondition(t, 3*time.Second, "old session routes unpublished while worker remains gated", func() bool {
+				srv.sessionsMu.RLock()
+				defer srv.sessionsMu.RUnlock()
+				return len(srv.sessions) == 0 && len(srv.byIP) == 0 && len(srv.byPeerID) == 0
+			})
 			if srv.activeSessionCount() != 0 {
 				t.Fatalf("activeSessionCount while draining = %d, want 0", srv.activeSessionCount())
 			}
@@ -776,8 +781,7 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 			}
 
 			// Release the blocked worker; sessionDone fires ONLY after full release.
-			gateReleased = true
-			close(gated.releaseGate)
+			releaseGate()
 			select {
 			case exit := <-exits:
 				if exit.UserID != "user:alice" {
@@ -840,49 +844,126 @@ func TestSupervisorMaintenanceIndependentUnderBlockedTunnelWriter(t *testing.T) 
 		cancelObserved: make(chan struct{}),
 		releaseGate:    make(chan struct{}),
 	}
-	close(gated.releaseGate) // unblock immediately once ctx.Done() fires
+	// The gate is already open so session cancellation unblocks the worker
+	// without requiring a second test-owned release.
+	close(gated.releaseGate)
 	exits := make(chan sessionExit, 4)
 	srv.sessionDone = func(exit sessionExit) { exits <- exit }
+	var s2SessionID atomic.Uint64
 	var s2Rekeys atomic.Int32
-	srv.rekeyDone = func(sessionID uint64, keyID uint8) { s2Rekeys.Add(1) }
+	srv.rekeyDone = func(sessionID uint64, keyID uint8) {
+		if id := s2SessionID.Load(); id != 0 && sessionID == id {
+			s2Rekeys.Add(1)
+		}
+	}
 	running := startAuthTestServer(t, srv, gated)
 
-	s1 := startRunningClient(t, passwordClientConfig(pki, "udp", port, "s1", "pw", true))
+	raw := dialRawClient(t, "udp", port, pki)
+	var rawCloseOnce sync.Once
+	closeRaw := func() { rawCloseOnce.Do(raw.close) }
+	t.Cleanup(closeRaw)
+	raw.sendKeyMethodAndPushWithCredentials(t, "udp", "s1", "pw")
+	if raw.clientIP == "" || raw.gatewayIP == "" {
+		t.Fatalf("raw client did not parse PUSH_REPLY: ip=%q gateway=%q", raw.clientIP, raw.gatewayIP)
+	}
 	s2 := startRunningClient(t, passwordClientConfig(pki, "udp", port, "s2", "pw", true))
 	checkBidirectional(t, s2, serverApp, "s2-before-s1-stall")
 
-	// Block s1's inbound worker inside WritePacket and stop s1 so no further
-	// packets arrive from s1. s1's supervisor must still fire ErrPeerTimeout
-	// independently, cancel s1's WritePacket, and leave s2 healthy and rekeying.
-	if err := s1.app.WritePacket(t.Context(), ipv4Packet(s1.info.Tunnel.IPv4.Addr().String(), "10.49.0.1", []byte("stall-s1"))); err != nil {
+	srv.sessionsMu.RLock()
+	s2Session := srv.byPeerID[s2.info.PeerID]
+	var s2ID uint64
+	if s2Session != nil {
+		s2ID = s2Session.id
+	}
+	srv.sessionsMu.RUnlock()
+	if s2ID == 0 {
+		t.Fatalf("s2 session for peer %d is not registered", s2.info.PeerID)
+	}
+	s2SessionID.Store(s2ID)
+
+	// Record the s2-only counter before the blocked-write phase.
+	rekeysBeforeBlock := s2Rekeys.Load()
+
+	// Start a client rekey, derive the next data generation, and buffer its
+	// first frame before the server promotes the key. The old-generation
+	// sentinel read below proves the next-generation frame was processed into
+	// the server's early buffer while pending.
+	rekeyStream, rekeyTLS, rekeyReader := raw.startRekey(t, "udp")
+	t.Cleanup(rekeyStream.Close)
+	nextKeys := raw.nextGenerationKeys(t, rekeyTLS)
+	oldSentinelFrame, err := raw.channel.Seal(ipv4Packet(raw.clientIP, raw.gatewayIP, []byte("early-buffered-s1")))
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := raw.channel.Promote(1, nextKeys, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	earlyFrame, err := raw.channel.Seal(ipv4Packet(raw.clientIP, raw.gatewayIP, []byte("stall-s1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.raw.WritePacket(t.Context(), earlyFrame); err != nil {
+		t.Fatal(err)
+	}
+	if err := raw.raw.WritePacket(t.Context(), oldSentinelFrame); err != nil {
+		t.Fatal(err)
+	}
+	readCtx, cancelRead := context.WithTimeout(t.Context(), 3*time.Second)
+	buf := make([]byte, 2048)
+	n, err := serverApp.ReadPacket(readCtx, buf)
+	cancelRead()
+	if err != nil || n < 20 || string(buf[20:n]) != "early-buffered-s1" {
+		t.Fatalf("old-generation sentinel after early frame = %d %v", n, err)
+	}
+
+	// Complete the rekey key-method exchange. Promotion then publishes and
+	// opens the buffered "stall-s1" early frame, which blocks in WritePacket.
+	writeRawKeyMethodRequest(t, rekeyTLS, "udp", "s1", "pw")
+	readRawKeyMethodReply(t, rekeyReader)
+	drainCtx, cancelDrain := context.WithTimeout(t.Context(), 3*time.Second)
+	if err := rekeyStream.Drain(drainCtx); err != nil {
+		cancelDrain()
+		t.Fatalf("client rekey stream drain: %v", err)
+	}
+	cancelDrain()
+
 	select {
 	case <-gated.entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("s1 did not reach gated WritePacket")
+		t.Fatal("promoted early s1 frame did not enter gated WritePacket")
 	}
-	s1.stop()
 
+	// Record the counter once the blocked phase has begun; only a promotion
+	// strictly after this point proves s2 maintenance remained independent.
+	rekeysAtBlockStart := s2Rekeys.Load()
+	if rekeysAtBlockStart < rekeysBeforeBlock {
+		t.Fatalf("s2 rekey counter regressed: before=%d at-block=%d", rekeysBeforeBlock, rekeysAtBlockStart)
+	}
+	waitForTestCondition(t, 3*time.Second, "s2 independent rekey during s1 blocked promoted-frame write", func() bool {
+		return s2Rekeys.Load() > rekeysAtBlockStart
+	})
+
+	// Stop s1's transport so no further traffic arrives. Its supervisor must
+	// still fire ErrPeerTimeout, cancel the blocked promoted-frame write, and
+	// release the shared tunnel writer for s2.
+	closeRaw()
 	select {
 	case exit := <-exits:
 		if exit.UserID != "user:s1" || !errors.Is(exit.Err, ErrPeerTimeout) {
 			t.Fatalf("s1 exit = %+v, want user:s1 ErrPeerTimeout", exit)
 		}
 	case <-time.After(5 * time.Second):
-		t.Fatal("s1 supervisor did not expire dead peer while WritePacket was blocked")
+		t.Fatal("s1 supervisor did not expire dead peer while promoted-frame WritePacket was blocked")
+	}
+	select {
+	case <-gated.cancelObserved:
+	default:
+		t.Fatal("blocked promoted-frame write did not observe session cancellation")
 	}
 
-	// s2 continues forwarding and completes rekeys cleanly after s1's timeout.
+	// Control-channel maintenance completed while the shared tunnel write was
+	// blocked; payload forwarding succeeds once that write is available again.
 	checkBidirectional(t, s2, serverApp, "s2-after-s1-timeout")
-	rekeyDeadline := time.Now().Add(3 * time.Second)
-	for s2Rekeys.Load() == 0 {
-		if time.Now().After(rekeyDeadline) {
-			t.Fatal("s2 did not complete independent rekey")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
 	running.stop(t, context.Canceled)
 	s2.stop()
 	if gated.closes.Load() != 0 {

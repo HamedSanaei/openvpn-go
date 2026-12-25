@@ -202,6 +202,10 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 
 	active := session.link
 	var pending *control.Stream
+	// A typed rekey denial can race with peer transport teardown. Preserve it
+	// so shutdown prefers the authenticated rejection over the teardown's
+	// control.ErrTransport while the parent context remains live.
+	var rekeyDenial error
 	controlEnds := make(chan serverControlEnd, 2)
 	rekeyResults := make(chan serverRekeyResult, 1)
 	var workers sync.WaitGroup
@@ -313,6 +317,9 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 			}
 		case res := <-rekeyResults:
 			if res.err != nil {
+				if errors.Is(res.err, tlscontrol.ErrAuth) || errors.Is(res.err, tlscontrol.ErrCertificate) {
+					rekeyDenial = res.err
+				}
 				if res.stream != nil {
 					res.stream.Close()
 				}
@@ -321,38 +328,21 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 				continue
 			}
 			promoteNow := time.Now()
-			plane.mu.Lock()
-			err := plane.channel.Promote(res.keyID, res.keys, promoteNow.Add(serverRekeyOverlap))
-			if err == nil {
-				if !res.peerInitiated && !session.udp {
-					plane.channel.HoldPreviousTransmit(promoteNow.Add(min(timedTCPTransmitHandoff, s.candidateLimit())))
-				}
-				plane.info = res.link.Info
-				plane.pendingKeyID = 0
+			var holdPreviousUntil time.Time
+			if !res.peerInitiated && !session.udp {
+				holdPreviousUntil = promoteNow.Add(min(timedTCPTransmitHandoff, s.candidateLimit()))
 			}
-			plane.early.expire(promoteNow)
-			earlyFrames := plane.early.frames
-			plane.early = serverEarlyData{}
+			plane.mu.Lock()
+			err := plane.promoteLocked(
+				res.keyID, res.keys, promoteNow.Add(serverRekeyOverlap),
+				holdPreviousUntil, res.link.Info, sessionCtx.Done(), promoteNow,
+			)
 			plane.mu.Unlock()
 			if err != nil {
-				for _, f := range earlyFrames {
-					clear(f.packet)
-				}
 				res.link.Close()
 				pending = nil
 				fail(err)
 				continue
-			}
-			// Hand promoted early frames to the inbound worker without blocking
-			// the supervisor on borrowed tunnel I/O.
-			for _, f := range earlyFrames {
-				select {
-				case plane.promoted <- f.packet:
-				case <-sessionCtx.Done():
-					clear(f.packet)
-				default:
-					clear(f.packet)
-				}
 			}
 			session.mux.Expect(res.stream, data.NextKeyID(res.keyID))
 			active, pending = res.link, nil
@@ -429,9 +419,12 @@ shutdown:
 				res.link.Close()
 			}
 			if errors.Is(res.err, tlscontrol.ErrAuth) || errors.Is(res.err, tlscontrol.ErrCertificate) {
-				terminal = res.err
+				rekeyDenial = res.err
 			}
 		default:
+		}
+		if rekeyDenial != nil {
+			terminal = rekeyDenial
 		}
 	} else {
 		select {
@@ -463,78 +456,172 @@ shutdown:
 	}
 }
 
-func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, packets tunnel.PacketConn, fail func(error)) {
-	inbound := session.mux.Data()
-	for {
-		// Drain promoted early-rekey frames ahead of newer mux packets to
-		// preserve generation and replay ordering without blocking supervisor.
+// promoteLocked promotes one data generation and publishes its bounded batch
+// of early frames atomically with respect to the inbound worker. The caller
+// holds d.mu; channel publication is nonblocking and excess or canceled frames
+// are cleared.
+func (d *dataPlane) promoteLocked(keyID uint8, keys crypt.DataKeys, expires, holdPreviousUntil time.Time, info tlscontrol.Negotiation, canceled <-chan struct{}, now time.Time) error {
+	err := d.channel.Promote(keyID, keys, expires)
+	if err == nil {
+		if !holdPreviousUntil.IsZero() {
+			d.channel.HoldPreviousTransmit(holdPreviousUntil)
+		}
+		d.info = info
+		d.pendingKeyID = 0
+	}
+	d.early.expire(now)
+	earlyFrames := d.early.frames
+	d.early = serverEarlyData{}
+	if err != nil {
+		for i := range earlyFrames {
+			clear(earlyFrames[i].packet)
+		}
+		return err
+	}
+	for i := range earlyFrames {
+		packet := earlyFrames[i].packet
 		select {
-		case <-ctx.Done():
-			return
-		case packet := <-d.promoted:
-			if packet != nil {
-				d.processInbound(ctx, session, packets, packet, fail)
-			}
+		case <-canceled:
+			clear(packet)
 			continue
 		default:
 		}
 		select {
-		case <-ctx.Done():
-			return
+		case d.promoted <- packet:
+		default:
+			clear(packet)
+		}
+	}
+	return nil
+}
+
+type inboundOpenResult struct {
+	plain     []byte
+	keepalive bool
+	deliver   bool
+	due       bool
+	err       error
+	buffered  bool
+}
+
+// openInboundLocked authenticates and decodes packet while holding d.mu so
+// key promotion/publication cannot interleave with a normal frame opening.
+func (d *dataPlane) openInboundLocked(packet []byte, now time.Time) inboundOpenResult {
+	plain, _, err := d.channel.OpenOwned(packet, now)
+	if errors.Is(err, data.ErrKeyID) && d.pendingKeyID != 0 && len(packet) > 0 && packet[0]&7 == d.pendingKeyID {
+		if !d.early.add(packet, now) {
+			clear(packet)
+		}
+		return inboundOpenResult{buffered: true}
+	}
+	if err != nil {
+		return inboundOpenResult{err: err}
+	}
+	keepalive := data.IsKeepalive(plain)
+	deliver := !keepalive && validServerInbound(plain, d.mtu, d.lease)
+	if keepalive || deliver {
+		d.lastRecv = now
+	}
+	return inboundOpenResult{
+		plain:     plain,
+		keepalive: keepalive,
+		deliver:   deliver,
+		due:       d.channel.RekeyDue(),
+	}
+}
+
+func (d *dataPlane) popPromotedLocked() ([]byte, bool) {
+	for {
+		select {
 		case packet := <-d.promoted:
-			if packet != nil {
-				d.processInbound(ctx, session, packets, packet, fail)
+			if packet == nil {
+				continue
 			}
-		case packet := <-inbound:
-			if packet != nil {
-				d.processInbound(ctx, session, packets, packet, fail)
-			}
+			return packet, true
+		default:
+			return nil, false
 		}
 	}
 }
 
-func (d *dataPlane) processInbound(ctx context.Context, session *serverSession, packets tunnel.PacketConn, packet []byte, fail func(error)) {
-	now := time.Now()
-	d.mu.Lock()
-	plain, _, err := d.channel.OpenOwned(packet, now)
-	if errors.Is(err, data.ErrKeyID) && d.pendingKeyID != 0 && len(packet) > 0 && packet[0]&7 == d.pendingKeyID {
-		buffered := d.early.add(packet, now)
-		d.mu.Unlock()
-		if !buffered {
-			clear(packet)
-		}
+func (d *dataPlane) finishInbound(ctx context.Context, session *serverSession, packets tunnel.PacketConn, packet []byte, result inboundOpenResult, fail func(error)) {
+	if result.buffered {
 		return
 	}
-	keepalive, deliver, due := false, false, false
-	if err == nil {
-		keepalive = data.IsKeepalive(plain)
-		deliver = !keepalive && validServerInbound(plain, d.mtu, d.lease)
-		if keepalive || deliver {
-			d.lastRecv = now
-		}
-		due = d.channel.RekeyDue()
-	}
-	d.mu.Unlock()
-	if err != nil {
+	if result.err != nil {
 		clear(packet)
 		return // packet-local data drop; transport/control failures are terminal
 	}
-	if due {
+	if result.due {
 		session.requestRekey()
 	}
-	if keepalive || !deliver {
+	if result.keepalive || !result.deliver {
 		clear(packet)
 		return
 	}
-	if err := d.server.writeToTunnel(ctx, packets, plain); err != nil {
+	if err := d.server.writeToTunnel(ctx, packets, result.plain); err != nil {
 		clear(packet)
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() == nil {
+			fail(err)
 		}
-		fail(err)
 		return
 	}
 	clear(packet)
+}
+
+func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, packets tunnel.PacketConn, fail func(error)) {
+	inbound := session.mux.Data()
+	var retained []byte
+	defer func() {
+		if retained != nil {
+			clear(retained)
+		}
+	}()
+	for {
+		if retained != nil {
+			if ctx.Err() != nil {
+				clear(retained)
+				retained = nil
+				return
+			}
+			// Re-check promoted frames under the same lock used for
+			// promotion/publication before opening the retained normal frame.
+			d.mu.Lock()
+			if promoted, ok := d.popPromotedLocked(); ok {
+				result := d.openInboundLocked(promoted, time.Now())
+				d.mu.Unlock()
+				d.finishInbound(ctx, session, packets, promoted, result, fail)
+				continue
+			}
+			packet := retained
+			result := d.openInboundLocked(packet, time.Now())
+			retained = nil
+			d.mu.Unlock()
+			d.finishInbound(ctx, session, packets, packet, result, fail)
+			continue
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case packet := <-d.promoted:
+			if packet == nil {
+				continue
+			}
+			if ctx.Err() != nil {
+				clear(packet)
+				return
+			}
+			d.mu.Lock()
+			result := d.openInboundLocked(packet, time.Now())
+			d.mu.Unlock()
+			d.finishInbound(ctx, session, packets, packet, result, fail)
+		case packet := <-inbound:
+			if packet == nil {
+				continue
+			}
+			retained = packet
+		}
+	}
 }
 
 func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, writeDeadline time.Duration, fail func(error)) {
