@@ -16,6 +16,27 @@ import (
 	"github.com/hamedsanaei/openvpn-go/internal/wire"
 )
 
+func TestParseDataV2Header(t *testing.T) {
+	valid := make([]byte, Overhead+1)
+	binary.BigEndian.PutUint32(valid, uint32(wire.DataV2)<<27|0x123456)
+	valid[0] = valid[0]&^7 | 5
+	binary.BigEndian.PutUint32(valid[4:], 0xdeadbeef)
+	peerID, keyID, packetID, ok := ParseDataV2Header(valid)
+	if !ok || peerID != 0x123456 || keyID != 5 || packetID != 0xdeadbeef {
+		t.Fatalf("ParseDataV2Header(valid) = %x, %d, %d, %t", peerID, keyID, packetID, ok)
+	}
+	for _, packet := range [][]byte{
+		nil,
+		valid[:Overhead],
+		append([]byte{byte(wire.DataV1) << 3}, valid[1:]...),
+		append([]byte{byte(wire.ClientReset) << 3}, valid[1:]...),
+	} {
+		if _, _, _, ok := ParseDataV2Header(packet); ok {
+			t.Fatalf("ParseDataV2Header(%x) unexpectedly accepted", packet)
+		}
+	}
+}
+
 func TestIndependentExporterAndDataVectors(t *testing.T) {
 	raw, err := os.ReadFile("testdata/vectors.json")
 	if err != nil {
