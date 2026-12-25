@@ -129,6 +129,7 @@ type admissionLimiter struct {
 	perIPBurst   float64
 	global       tokenBucket
 	preAuth      tokenBucket
+	udpFloat     tokenBucket
 	ipIndex      map[netip.Addr]int
 	ipRing       []ipBucketEntry
 	evictCursor  int
@@ -206,6 +207,16 @@ func (a *admissionLimiter) allowPreAuth(now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+// allowUDPFloat bounds unbound DATA_V2 migration-candidate admission with an
+// independent server-wide token bucket using the configured admission rate and
+// burst. It does not touch the verified per-IP table or initial admission
+// budgets.
+func (a *admissionLimiter) allowUDPFloat(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.udpFloat.allow(now, a.globalRate, a.globalBurst)
 }
 
 // allowVerifiedIP enforces the per-IP admission limit after a protected UDP

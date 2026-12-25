@@ -37,8 +37,12 @@ type udpPeer struct {
 	remote     net.Addr
 	queue      chan []byte
 	closed     chan struct{}
-	stopOnce   sync.Once
-	once       sync.Once
+	// stopped is protected by dispatcher.mu together with key, remote and
+	// dispatcher.peers. It synchronizes stop with endpoint enqueue and
+	// migration so no producer can enqueue after final queue drain.
+	stopped  bool
+	stopOnce sync.Once
+	once     sync.Once
 }
 
 func newUDPDispatcher(ctx context.Context, socket net.PacketConn, limit int) *udpDispatcher {
@@ -99,11 +103,12 @@ func (d *udpDispatcher) readLoop() {
 		key := addrKey(remote)
 		d.mu.Lock()
 		peer := d.peers[key]
-		d.mu.Unlock()
 		if peer != nil {
-			peer.enqueue(buffer[:n])
+			peer.enqueueLocked(buffer[:n])
+			d.mu.Unlock()
 			continue
 		}
+		d.mu.Unlock()
 		if d.onUnbound != nil {
 			d.onUnbound(buffer[:n], remote)
 		}
@@ -130,6 +135,99 @@ func (d *udpDispatcher) release(peer *udpPeer) {
 		delete(d.peers, peer.key)
 	}
 	d.mu.Unlock()
+}
+
+// floatEndpointAvailable checks that peer still owns its current endpoint and
+// that key is a different, unowned endpoint. All endpoint state is read under
+// dispatcher.mu; the caller may hold sessionsMu (documented lock order
+// dataPlane.mu -> sessionsMu -> dispatcher.mu).
+func (d *udpDispatcher) floatEndpointAvailable(peer *udpPeer, remote net.Addr) bool {
+	target, ok := validateUDPFloatRemote(remote)
+	if !ok {
+		return false
+	}
+	return d.floatEndpointAvailableKey(peer, addrKey(target))
+}
+
+func (d *udpDispatcher) floatEndpointAvailableKey(peer *udpPeer, key string) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ctx.Err() != nil || peer == nil || peer.dispatcher != d || peer.stopped ||
+		d.peers[peer.key] != peer || key == peer.key {
+		return false
+	}
+	return d.peers[key] == nil
+}
+
+// floatEndpointAllowed permits a target owned by the same peer (a queued
+// candidate that observed an endpoint change before the first candidate
+// completed) while still rejecting stopped peers, stale mappings and
+// collisions with another owner.
+func (d *udpDispatcher) floatEndpointAllowed(peer *udpPeer, remote net.Addr) bool {
+	target, ok := validateUDPFloatRemote(remote)
+	if !ok {
+		return false
+	}
+	key := addrKey(target)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ctx.Err() != nil || peer == nil || peer.dispatcher != d || peer.stopped ||
+		d.peers[peer.key] != peer {
+		return false
+	}
+	if key == peer.key {
+		return true
+	}
+	return d.peers[key] == nil
+}
+
+// tryEnqueueFloatCandidateLocked serializes the final endpoint/ownership
+// recheck with the bounded candidate enqueue. The caller holds Server.sessionsMu
+// for reading; lock order is Server.sessionsMu -> dispatcher.mu. It is never
+// called from the UDP read loop while dispatcher.mu is already held.
+func (d *udpDispatcher) tryEnqueueFloatCandidateLocked(session *serverSession, peer *udpPeer, key string, candidate udpFloatCandidate) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ctx.Err() != nil || peer == nil || peer.dispatcher != d || peer.stopped ||
+		d.peers[peer.key] != peer || key == peer.key || d.peers[key] != nil {
+		return false
+	}
+	select {
+	case session.floatCandidates <- candidate:
+		return true
+	default:
+		return false
+	}
+}
+
+// migratePeer atomically replaces this peer's endpoint mapping with a detached
+// target endpoint, or commits an already-current endpoint as a no-op. It never
+// replaces the peer, queue, mux or transport. The caller holds dataPlane.mu
+// and sessionsMu; lock order is dataPlane.mu -> sessionsMu -> dispatcher.mu.
+func (d *udpDispatcher) migratePeer(peer *udpPeer, remote net.Addr, sessionCtx context.Context) (changed bool, committed bool) {
+	target, ok := validateUDPFloatRemote(remote)
+	if !ok {
+		return false, false
+	}
+	key := addrKey(target)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.ctx.Err() != nil || contextCancellationCause(sessionCtx) != nil ||
+		peer == nil || peer.dispatcher != d || peer.stopped ||
+		d.peers[peer.key] != peer {
+		return false, false
+	}
+	if key == peer.key {
+		return false, true
+	}
+	if owner := d.peers[key]; owner != nil && owner != peer {
+		return false, false
+	}
+	delete(d.peers, peer.key)
+	peer.key = key
+	peer.remote = target
+	d.peers[key] = peer
+	return true, true
 }
 
 func (d *udpDispatcher) peerCount() int {
@@ -170,17 +268,24 @@ func newUDPPeerWithQueue(dispatcher *udpDispatcher, remote net.Addr, key string,
 	return &udpPeer{
 		dispatcher: dispatcher,
 		key:        key,
-		remote:     remote,
+		remote:     cloneAddr(remote),
 		queue:      make(chan []byte, queueSize),
 		closed:     make(chan struct{}),
 	}
 }
 
 func (p *udpPeer) enqueue(packet []byte) {
-	select {
-	case <-p.closed:
+	p.dispatcher.mu.Lock()
+	p.enqueueLocked(packet)
+	p.dispatcher.mu.Unlock()
+}
+
+// enqueueLocked requires dispatcher.mu to be held. It checks stopped under the
+// same lock used by stop and migration so no producer can enqueue after the
+// final queue drain.
+func (p *udpPeer) enqueueLocked(packet []byte) {
+	if p.stopped {
 		return
-	default:
 	}
 	if len(p.queue) == cap(p.queue) {
 		return // bounded nonblocking enqueue
@@ -188,11 +293,18 @@ func (p *udpPeer) enqueue(packet []byte) {
 	owned := bytes.Clone(packet)
 	select {
 	case p.queue <- owned:
-	case <-p.closed:
-		clear(owned)
 	default:
 		clear(owned)
 	}
+}
+
+func (p *udpPeer) remoteString() string {
+	p.dispatcher.mu.Lock()
+	defer p.dispatcher.mu.Unlock()
+	if p.remote == nil {
+		return ""
+	}
+	return p.remote.String()
 }
 
 func (p *udpPeer) ReadPacket(ctx context.Context, dst []byte) (int, error) {
@@ -247,12 +359,30 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 	} else if err := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err != nil {
 		return err
 	}
+	p.dispatcher.mu.Lock()
+	if p.stopped {
+		p.dispatcher.mu.Unlock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := p.dispatcher.ctx.Err(); err != nil {
+			return err
+		}
+		return net.ErrClosed
+	}
+	// Endpoint replacements publish a new immutable address pointer under
+	// dispatcher.mu; an in-flight write may finish with the old snapshot.
+	remote := p.remote
+	p.dispatcher.mu.Unlock()
+	if remote == nil {
+		return net.ErrClosed
+	}
 	done := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(done)
 		_ = p.dispatcher.socket.SetWriteDeadline(time.Now())
 	})
-	n, err := p.dispatcher.socket.WriteTo(packet, p.remote)
+	n, err := p.dispatcher.socket.WriteTo(packet, remote)
 	if !stop() {
 		<-done
 	}
@@ -288,8 +418,13 @@ func (p *udpPeer) ready(ctx context.Context) error {
 
 // stop wakes active peer reads/writes and discards buffered datagrams while
 // retaining the dispatcher endpoint entry until Close runs after workers exit.
+// Enqueue and stop synchronize under dispatcher.mu so no producer can enqueue
+// after the final queue drain.
 func (p *udpPeer) stop() {
 	p.stopOnce.Do(func() {
+		p.dispatcher.mu.Lock()
+		defer p.dispatcher.mu.Unlock()
+		p.stopped = true
 		close(p.closed)
 		for {
 			select {
@@ -337,6 +472,10 @@ func (s *Server) serveUDP(runCtx context.Context, packets tunnel.PacketConn) err
 	dispatcher := newUDPDispatcher(dispatcherCtx, s.socket, transport.DefaultPacketSize)
 	dispatcher.queueSize = s.sessionQueue
 	dispatcher.onUnbound = func(packet []byte, remote net.Addr) {
+		if s.allowUDPFloat && isUDPFloatPacket(packet) {
+			s.handleUDPFloatCandidate(packet, remote)
+			return
+		}
 		s.handleUDPUnbound(runCtx, packets, dispatcher, packet, remote)
 	}
 	dispatcher.start()
@@ -491,7 +630,7 @@ func (s *Server) handleUDPUnbound(runCtx context.Context, packets tunnel.PacketC
 func (s *Server) handleUDPCandidate(runCtx context.Context, packets tunnel.PacketConn, peer *udpPeer, prebound *control.ServerPrebound, udpErr <-chan error) {
 	sessionCtx, cancelSession := context.WithCancelCause(runCtx)
 	candidateCtx, cancelCandidate := s.candidateContext(sessionCtx)
-	session, err := s.handshake(candidateCtx, sessionCtx, cancelSession, peer, "udp", peer.remote.String(), true, prebound, udpErr)
+	session, err := s.handshake(candidateCtx, sessionCtx, cancelSession, peer, "udp", peer.remoteString(), true, prebound, udpErr)
 	cancelCandidate()
 	s.admission.releasePending()
 	if err != nil {

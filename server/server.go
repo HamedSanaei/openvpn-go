@@ -83,6 +83,7 @@ type Server struct {
 	dns             tunnel.DNSConfig
 	redirectIPv4    bool
 	redirectIPv6    bool
+	allowUDPFloat   bool
 	maxSessions     int
 	network         string
 	mtu             int
@@ -108,6 +109,9 @@ type Server struct {
 	invalidTunnelInputDrops atomic.Uint64
 	routeMissDrops          atomic.Uint64
 	sessionCallbackFailures atomic.Uint64
+	udpFloatChecks          atomic.Uint64
+	udpFloatMigrations      atomic.Uint64
+	udpFloatDrops           atomic.Uint64
 
 	// Timing parameters; package tests may override them without expanding
 	// the public API.
@@ -151,6 +155,9 @@ func NewUDP(cfg Config, socket net.PacketConn) (*Server, error) {
 }
 
 func newServer(cfg Config, network string) (*Server, error) {
+	if cfg.AllowUDPFloat && network != "udp" {
+		return nil, ErrConfig
+	}
 	hasIPv4 := cfg.Gateway.IsValid()
 	hasIPv6 := cfg.GatewayIPv6.IsValid()
 	if cfg.RedirectIPv4 && !hasIPv4 || cfg.RedirectIPv6 && !hasIPv6 {
@@ -261,6 +268,7 @@ func newServer(cfg Config, network string) (*Server, error) {
 		dns:              dns,
 		redirectIPv4:     cfg.RedirectIPv4,
 		redirectIPv6:     cfg.RedirectIPv6,
+		allowUDPFloat:    cfg.AllowUDPFloat,
 		maxSessions:      maxSessions,
 		network:          network,
 		mtu:              mtu,
