@@ -3,6 +3,7 @@ package tlscontrol
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -194,5 +195,81 @@ func TestServerTLSConfigSnapshotsCallerCertificateBytes(t *testing.T) {
 	if !bytes.Equal(cfg.Certificates[0].Certificate[0], original) ||
 		!bytes.Equal(cfg.Certificates[0].Leaf.Raw, original) {
 		t.Fatal("server TLS configuration retained caller-backed certificate bytes")
+	}
+}
+
+func serverKeyRequestFrame(t *testing.T, fields []string) []byte {
+	t.Helper()
+	frame := make([]byte, serverKeyHeaderSize)
+	frame[4] = keyMethod
+	for _, value := range fields {
+		if value == "" {
+			frame = binary.BigEndian.AppendUint16(frame, 0)
+			continue
+		}
+		frame = binary.BigEndian.AppendUint16(frame, uint16(len(value)+1))
+		frame = append(frame, value...)
+		frame = append(frame, 0)
+	}
+	return frame
+}
+
+func TestServerKeyMethodCredentialsAndBounds(t *testing.T) {
+	options := "V4,dev-type tun,key-method 2"
+	peer := "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM\n"
+	valid := serverKeyRequestFrame(t, []string{options, "alice", "secret-pass", peer})
+	request, err := readServerKeyRequest(t.Context(), bufio.NewReader(bytes.NewReader(valid)))
+	if err != nil || request.cipher != crypt.AES256GCM || request.username != "alice" ||
+		string(request.password) != "secret-pass" {
+		t.Fatalf("credentials parse = %+v, %v", request, err)
+	}
+	password := request.password
+	request.clear()
+	if len(password) == 0 || password[0] != 0 {
+		t.Fatal("password buffer was not cleared")
+	}
+	absent := serverKeyRequestFrame(t, []string{options, "", "", peer})
+	request, err = readServerKeyRequest(t.Context(), bufio.NewReader(bytes.NewReader(absent)))
+	if err != nil || request.username != "" || len(request.password) != 0 {
+		t.Fatalf("absent credentials parse = %+v, %v", request, err)
+	}
+	// Embedded NUL, missing terminator, invalid UTF-8 and oversized fields fail.
+	embedded := serverKeyRequestFrame(t, []string{options, "al", "x", peer})
+	embedded[len(embedded)-len(peer)-len("x")-1-4] = 0
+	for _, malformed := range [][]byte{
+		embedded,
+		valid[:len(valid)-1],
+		serverKeyRequestFrame(t, []string{options, "inv\xff", "pass", peer}),
+		serverKeyRequestFrame(t, []string{options, string(bytes.Repeat([]byte{'a'}, maxKeyString)), "pass", peer}),
+	} {
+		if _, err := readServerKeyRequest(t.Context(), bufio.NewReader(bytes.NewReader(malformed))); err == nil {
+			t.Fatal("malformed credentials accepted")
+		}
+	}
+}
+
+func TestServerAuthenticatorCancellationRedactionAndPanic(t *testing.T) {
+	request := ServerAuthRequest{Username: "alice", Password: []byte("secret-pass")}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := callServerAuthenticator(ctx, func(context.Context, ServerAuthRequest) (string, error) {
+		return "late-user", nil
+	}, request); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled success = %v", err)
+	}
+	if _, err := callServerAuthenticator(t.Context(), func(context.Context, ServerAuthRequest) (string, error) {
+		return "", errors.New("backend secret detail")
+	}, request); !errors.Is(err, ErrAuth) {
+		t.Fatalf("callback error = %v", err)
+	}
+	if _, err := callServerAuthenticator(t.Context(), func(context.Context, ServerAuthRequest) (string, error) {
+		panic("synthetic panic secret")
+	}, request); !errors.Is(err, ErrAuth) {
+		t.Fatalf("callback panic = %v", err)
+	}
+	for _, id := range []string{"", "   ", "bad\nid", string(bytes.Repeat([]byte{'a'}, 129))} {
+		if validUserID(id) {
+			t.Fatalf("invalid user ID accepted: %q", id)
+		}
 	}
 }

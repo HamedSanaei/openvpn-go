@@ -46,58 +46,57 @@ type ServerOptions struct {
 	TunnelMTU    int
 	PingInterval time.Duration
 	PingTimeout  time.Duration
+	AuthMode     ServerAuthMode
+	Authenticate ServerAuthenticator
 }
 
 // ServerTLSConfig validates and snapshots the server identity and explicit
 // client trust. The caller keeps the signer valid through Close.
 func ServerTLSConfig(certificate tls.Certificate, clientCAs *x509.CertPool) (*tls.Config, error) {
-	if clientCAs == nil || len(clientCAs.Subjects()) == 0 ||
-		len(certificate.Certificate) == 0 || len(certificate.Certificate) > 16 || certificate.PrivateKey == nil {
-		return nil, ErrConfig
+	return NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: certificate, ClientCAs: clientCAs, ClientAuth: tls.RequireAndVerifyClientCert,
+	})
+}
+
+func snapshotServerCertificate(certificate tls.Certificate) (tls.Certificate, error) {
+	if len(certificate.Certificate) == 0 || len(certificate.Certificate) > 16 || certificate.PrivateKey == nil {
+		return tls.Certificate{}, ErrConfig
 	}
 	chain := make([][]byte, len(certificate.Certificate))
 	parsed := make([]*x509.Certificate, len(certificate.Certificate))
 	for i, der := range certificate.Certificate {
 		if len(der) == 0 {
-			return nil, ErrConfig
+			return tls.Certificate{}, ErrConfig
 		}
 		owned := bytes.Clone(der)
 		cert, err := x509.ParseCertificate(owned)
 		if err != nil {
-			return nil, ErrConfig
+			return tls.Certificate{}, ErrConfig
 		}
 		parsed[i], chain[i] = cert, owned
 	}
 	leaf := parsed[0]
 	signer, ok := certificate.PrivateKey.(crypto.Signer)
 	if !ok {
-		return nil, ErrConfig
+		return tls.Certificate{}, ErrConfig
 	}
 	if value := reflect.ValueOf(signer); value.Kind() == reflect.Pointer && value.IsNil() {
-		return nil, ErrConfig
+		return tls.Certificate{}, ErrConfig
 	}
 	public, err := x509.MarshalPKIXPublicKey(signer.Public())
 	if err != nil || !bytes.Equal(public, leaf.RawSubjectPublicKeyInfo) {
-		return nil, ErrConfig
+		return tls.Certificate{}, ErrConfig
 	}
 	scts := make([][]byte, len(certificate.SignedCertificateTimestamps))
 	for i, entry := range certificate.SignedCertificateTimestamps {
 		scts[i] = bytes.Clone(entry)
 	}
-	snapshot := tls.Certificate{
+	return tls.Certificate{
 		Certificate:                 chain,
 		PrivateKey:                  certificate.PrivateKey,
 		OCSPStaple:                  bytes.Clone(certificate.OCSPStaple),
 		SignedCertificateTimestamps: scts,
 		Leaf:                        leaf,
-	}
-	return &tls.Config{
-		Certificates:           []tls.Certificate{snapshot},
-		ClientCAs:              clientCAs.Clone(),
-		ClientAuth:             tls.RequireAndVerifyClientCert,
-		MinVersion:             tls.VersionTLS12,
-		MaxVersion:             tls.VersionTLS13,
-		SessionTicketsDisabled: true,
 	}, nil
 }
 
@@ -105,6 +104,7 @@ func ServerTLSConfig(certificate tls.Certificate, clientCAs *x509.CertPool) (*tl
 // parameters. It does not expose client credential or retry paths.
 type ServerLink struct {
 	Info      Negotiation
+	Identity  ServerIdentity
 	stream    *control.Stream
 	reader    *bufio.Reader
 	conn      *tls.Conn
@@ -165,9 +165,30 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 
 	reader := bufio.NewReaderSize(conn, 4096)
 	observability.Enter(ctx, observability.PhaseKeyMethodRead)
-	cipher, err := readServerKeyMethod(ctx, reader)
+	request, err := readServerKeyRequest(ctx, reader)
 	if err != nil {
 		return nil, ctxError(ctx, err)
+	}
+	defer request.clear()
+	identity, authErr := authorizeServerRequest(ctx, conn, opts, request)
+	cipher := request.cipher
+	if authErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(authErr, ErrAuth) {
+			// OpenVPN peers expect the key-method response before a generic
+			// authenticated AUTH_FAILED control command. Never send PUSH or
+			// install data keys on this path.
+			observability.Enter(ctx, observability.PhaseKeyMethodWrite)
+			if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
+				return nil, ctxError(ctx, err)
+			}
+			if err := rejectServerAuth(ctx, conn, stream); err != nil {
+				return nil, err
+			}
+		}
+		return nil, authErr
 	}
 	observability.Enter(ctx, observability.PhaseKeyMethodWrite)
 	if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
@@ -205,13 +226,34 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 		PacketMTU: opts.TunnelMTU,
 	}
 	return &ServerLink{
-		Info: info, stream: stream, reader: reader, conn: conn, pushReply: pushReply,
+		Info: info, Identity: identity, stream: stream, reader: reader, conn: conn, pushReply: pushReply,
 	}, nil
 }
 
 func validateServerOptions(opts ServerOptions) error {
-	if opts.TLS == nil || len(opts.TLS.Certificates) == 0 || opts.TLS.ClientCAs == nil ||
-		opts.TLS.ClientAuth != tls.RequireAndVerifyClientCert {
+	if opts.TLS == nil || len(opts.TLS.Certificates) == 0 {
+		return ErrConfig
+	}
+	if opts.AuthMode > ServerPasswordOnly {
+		return ErrConfig
+	}
+	switch opts.AuthMode {
+	case ServerCertOnly, ServerCertAndPassword:
+		if opts.TLS.ClientAuth != tls.RequireAndVerifyClientCert ||
+			opts.TLS.ClientCAs == nil || len(opts.TLS.ClientCAs.Subjects()) == 0 {
+			return ErrConfig
+		}
+	case ServerOptionalCertAndPassword:
+		if opts.TLS.ClientAuth != tls.VerifyClientCertIfGiven ||
+			opts.TLS.ClientCAs == nil || len(opts.TLS.ClientCAs.Subjects()) == 0 {
+			return ErrConfig
+		}
+	case ServerPasswordOnly:
+		if opts.TLS.ClientAuth != tls.NoClientCert || opts.TLS.ClientCAs != nil {
+			return ErrConfig
+		}
+	}
+	if opts.AuthMode != ServerCertOnly && opts.Authenticate == nil {
 		return ErrConfig
 	}
 	if opts.Network != "udp" && opts.Network != "tcp" {
@@ -266,67 +308,108 @@ func classifyServerTLS(err error) error {
 }
 
 func readServerKeyMethod(ctx context.Context, r *bufio.Reader) (string, error) {
+	request, err := readServerKeyRequest(ctx, r)
+	if err != nil {
+		return "", err
+	}
+	defer request.clear()
+	if request.username != "" || len(request.password) != 0 {
+		return "", ErrNegotiation
+	}
+	return request.cipher, nil
+}
+
+type serverKeyRequest struct {
+	cipher   string
+	username string
+	password []byte
+}
+
+func (r *serverKeyRequest) clear() {
+	clear(r.password)
+	r.password = nil
+}
+
+func readServerKeyRequest(ctx context.Context, r *bufio.Reader) (serverKeyRequest, error) {
+	var result serverKeyRequest
 	var header [serverKeyHeaderSize]byte
 	defer clear(header[:])
 	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return "", err
+		return result, err
 	}
 	if !bytes.Equal(header[:5], []byte{0, 0, 0, 0, keyMethod}) {
-		return "", ErrNegotiation
+		return result, ErrNegotiation
 	}
 	observability.Enter(ctx, observability.PhaseKeyMethodFields)
 	var field [maxKeyString]byte
 	defer clear(field[:])
-	var cipher string
 	for i := range 4 {
 		var length [2]byte
 		if _, err := io.ReadFull(r, length[:]); err != nil {
-			return "", err
+			result.clear()
+			return result, err
 		}
 		n := int(binary.BigEndian.Uint16(length[:]))
 		if n > len(field) {
-			return "", ErrNegotiation
+			result.clear()
+			return result, ErrNegotiation
 		}
 		if n == 0 {
 			if i == 0 || i == 3 {
-				return "", ErrNegotiation
+				result.clear()
+				return result, ErrNegotiation
 			}
 			observability.Step(ctx)
 			continue
 		}
 		if _, err := io.ReadFull(r, field[:n]); err != nil {
-			return "", err
+			result.clear()
+			return result, err
 		}
 		if field[n-1] != 0 || bytes.IndexByte(field[:n-1], 0) != -1 {
-			return "", ErrNegotiation
+			result.clear()
+			return result, ErrNegotiation
 		}
 		value := field[:n-1]
 		switch i {
 		case 0:
 			if len(value) == 0 || !utf8.Valid(value) {
-				return "", ErrNegotiation
+				result.clear()
+				return result, ErrNegotiation
 			}
-		case 1, 2:
-			// Certificate-only A02 does not authorize credentials.
+		case 1:
+			if len(value) != 0 && (len(value) >= maxKeyString || !utf8.Valid(value)) {
+				result.clear()
+				return result, ErrNegotiation
+			}
+			result.username = string(value)
+		case 2:
+			if len(value) != 0 && (len(value) >= maxKeyString || !utf8.Valid(value)) {
+				result.clear()
+				return result, ErrNegotiation
+			}
 			if len(value) != 0 {
-				return "", ErrNegotiation
+				result.password = bytes.Clone(value)
 			}
 		case 3:
 			if len(value) == 0 {
-				return "", ErrNegotiation
+				result.clear()
+				return result, ErrNegotiation
 			}
-			var err error
-			cipher, err = selectServerCipher(value)
+			cipher, err := selectServerCipher(value)
 			if err != nil {
-				return "", err
+				result.clear()
+				return result, err
 			}
+			result.cipher = cipher
 		}
 		observability.Step(ctx)
 	}
-	if cipher == "" {
-		return "", ErrNegotiation
+	if result.cipher == "" {
+		result.clear()
+		return result, ErrNegotiation
 	}
-	return cipher, nil
+	return result, nil
 }
 
 func selectServerCipher(peerInfo []byte) (string, error) {

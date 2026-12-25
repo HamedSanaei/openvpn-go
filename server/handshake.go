@@ -46,9 +46,12 @@ func (s *Server) handshake(ctx context.Context, raw transport.PacketConn, networ
 		return nil, err
 	}
 	mux.Expect(stream, data.NextKeyID(channel.KeyID()))
+	if s.identityDone != nil {
+		s.identityDone(link.Identity)
+	}
 	opened = true
 	return &serverSession{
 		raw: raw, mux: mux, link: link, channel: channel,
-		info: link.Info, mtu: tunnelMTU, udpErr: udpErr, writeDeadline: s.writeDeadline,
+		info: link.Info, identity: link.Identity, mtu: tunnelMTU, udpErr: udpErr, writeDeadline: s.writeDeadline,
 	}, nil
 }

@@ -179,6 +179,20 @@ authenticate soft resets, this check only matches session IDs (experimental
 A02; broader protection belongs to #234/#235). No production or multi-client
 claim is made.
 
+A03 adds opt-in inbound authentication modes through `Config.AuthMode` and
+`Config.Authenticate`: certificate-only (zero value), certificate+password,
+optional certificate+password, and password-only. The callback receives a
+borrowed password slice, verified-certificate presence/fingerprint and the
+candidate context, and returns an opaque stable user ID; arbitrary backend
+errors and panics are redacted to generic `AUTH_FAILED` after the required
+key-method response. Certificate modes require explicit roots and support
+additive leaf pins, complete signed CRL snapshots and optional explicit
+client-purpose checks; policy is snapshotted at construction, checked at
+handshake time, and not hot-reloaded. Certificate-only without a callback
+derives a stable `cert:<leaf-der-sha256>` ID; callbacks can deliberately map
+renewed certificates to the same account. A single Server still admits one
+session; duplicate-session policy and accounting remain #235/#238.
+
 Local tests exercise constructor validation, exactly-once ownership, Close
 before/during Start, canceled admission, stalled TCP, pending UDP, failed TLS
 candidate retry (wrong client CA, no certificate, expired certificate and
@@ -201,6 +215,14 @@ available:
 |---|---|---|---|
 | Community 2.6.23 (OpenSSL 3.5.5) | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 16.02s (race detector): TCP and UDP, TLS 1.2/1.3, AES-256-GCM/AES-128-GCM/CHACHA20-POLY1305, bidirectional IPv4 payloads. Untrusted-client wrong-CA negative test passed on TCP and UDP. |
 | Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 15.84s (race detector): TCP and UDP, TLS 1.2/1.3, all three AEAD ciphers, bidirectional IPv4 payloads. Untrusted-client wrong-CA negative test passed on TCP and UDP. |
+
+On the same isolated Linux host, `TestNativeServerOpenVPNAuth` passed all 16
+positive combinations per pinned client (2.6.23 and 2.7.9): certificate+password,
+optional certificate+password with and without certificate, and password-only
+over TCP/UDP and TLS 1.2/1.3 with AES-256-GCM, with bidirectional IPv4 payloads.
+Wrong-password (generic `AUTH_FAILED` after key-method response) and
+missing-certificate rejection passed for TCP/UDP on both versions; explicit
+pin-mismatch and revoked-client CRL denial passed for TCP/UDP on both versions.
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with a manually configured disposable TUN address; epoch, rekey and production

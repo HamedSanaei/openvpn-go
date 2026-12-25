@@ -24,6 +24,7 @@ type serverSession struct {
 	link          *tlscontrol.ServerLink
 	channel       *data.Channel
 	info          tlscontrol.Negotiation
+	identity      tlscontrol.ServerIdentity
 	mtu           int
 	udpErr        <-chan error
 	writeDeadline time.Duration

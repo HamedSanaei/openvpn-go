@@ -414,3 +414,407 @@ func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
 		})
 	}
 }
+
+func nativeAuthProfile(trust, identity testkit.PKI, network string, port uint16, device, tlsVersion, cipher, userPassFile string, certificate bool) string {
+	proto := "tcp4-client"
+	if network == "udp" {
+		proto = "udp4"
+	}
+	profile := fmt.Sprintf("client\ndev %s\nproto %s\nremote 127.0.0.1 %d\n"+
+		"remote-cert-tls server\nverify-x509-name %s name\n"+
+		"tls-version-min %s\ntls-version-max %s\ndata-ciphers %s\nauth SHA1\nnobind\n",
+		device, proto, port, testkit.TestServerName, tlsVersion, tlsVersion, cipher)
+	if userPassFile != "" {
+		profile += "auth-user-pass " + userPassFile + "\n"
+	}
+	profile += profileSection("ca", trust.CA)
+	if certificate {
+		profile += profileSection("cert", identity.Client.Certificate) + profileSection("key", identity.Client.PrivateKey)
+	}
+	return profile
+}
+
+func launchNativeAuthClient(t *testing.T, peer, profile, device string) func() {
+	t.Helper()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.CreateTemp(dir, "client-log-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { log.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(ctx, peer, "--config", file,
+		"--disable-dco", "--ifconfig-noexec", "--route-noexec", "--verb", "4")
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				<-exited
+			}
+		})
+	}
+	t.Cleanup(func() {
+		stop()
+		if t.Failed() {
+			raw, _ := os.ReadFile(log.Name())
+			t.Logf("native auth client diagnostics:\n%s", raw)
+		}
+		_ = exec.Command("ip", "link", "del", "dev", device).Run()
+	})
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		raw, _ := os.ReadFile(log.Name())
+		if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
+			return stop
+		}
+		if bytes.Contains(raw, []byte("AUTH_FAILED")) || bytes.Contains(raw, []byte("auth-failure")) ||
+			bytes.Contains(raw, []byte("Exiting due to fatal error")) ||
+			bytes.Contains(raw, []byte("TLS Error")) {
+			t.Fatalf("native auth client failed to connect:\n%s", raw)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("native auth client did not connect:\n%s", raw)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func nativeAuthPayload(t *testing.T, device, payload string, serverApp transport.PacketConn) {
+	t.Helper()
+	configureLink(t, device, "10.49.0.2/24")
+	socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.49.0.2"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	const destinationPort = 26618
+	if _, err := socket.WriteToUDP([]byte(payload), &net.UDPAddr{IP: net.ParseIP("10.49.0.1"), Port: destinationPort}); err != nil {
+		t.Fatal(err)
+	}
+	readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer readCancel()
+	buffer := make([]byte, 2048)
+	n, err := serverApp.ReadPacket(readCtx, buffer)
+	if err != nil || n < 28 || !bytes.Equal(buffer[28:n], []byte(payload)) {
+		t.Fatalf("native auth tunnel read = %d %v", n, err)
+	}
+	port := binary.BigEndian.Uint16(buffer[20:22])
+	reply := ipv4UDP([]byte{10, 49, 0, 1}, []byte{10, 49, 0, 2}, destinationPort, port, []byte("reply:"+payload))
+	if err := serverApp.WritePacket(readCtx, reply); err != nil {
+		t.Fatal(err)
+	}
+	if err := socket.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err = socket.ReadFromUDP(buffer)
+	if err != nil || string(buffer[:n]) != "reply:"+payload {
+		t.Fatalf("native auth client response = %q %v", buffer[:n], err)
+	}
+}
+
+func TestNativeServerOpenVPNAuth(t *testing.T) {
+	peer := interopPeer(t)
+	version := os.Getenv("OPENVPN_INTEROP_VERSION")
+	if version == "" {
+		version = "2.6.23"
+	}
+	t.Logf("reference client %s", version)
+	pki := testkit.NewPKI(t)
+	verify := func(ctx context.Context, request openserver.AuthRequest) (string, error) {
+		if request.Username != "alice" || string(request.Password) != "synthetic-password" {
+			return "", errors.New("denied")
+		}
+		return "official-account", nil
+	}
+	cases := []struct {
+		name        string
+		mode        openserver.AuthMode
+		certificate bool
+	}{
+		{"cert_password", openserver.CertificateAndPassword, true},
+		{"optional_cert_password", openserver.OptionalCertificateAndPassword, true},
+		{"optional_password_no_cert", openserver.OptionalCertificateAndPassword, false},
+		{"password_only", openserver.PasswordOnly, false},
+	}
+	caseNum := 0
+	for _, network := range []string{"tcp", "udp"} {
+		for _, tlsVersion := range []string{"1.2", "1.3"} {
+			for _, tc := range cases {
+				caseNum++
+				t.Run(network+"/TLS"+tlsVersion+"/"+tc.name, func(t *testing.T) {
+					cfg := nativeServerConfig(t, pki)
+					cfg.AuthMode = tc.mode
+					cfg.Authenticate = verify
+					var server *openserver.Server
+					var port uint16
+					var err error
+					if cfg.AuthMode == openserver.PasswordOnly {
+						cfg.ClientCAs = nil
+					}
+					if network == "tcp" {
+						listener, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+						if listenErr != nil {
+							t.Fatal(listenErr)
+						}
+						port = uint16(listener.Addr().(*net.TCPAddr).Port)
+						server, err = openserver.NewTCP(cfg, listener)
+					} else {
+						socket, listenErr := net.ListenPacket("udp4", "127.0.0.1:0")
+						if listenErr != nil {
+							t.Fatal(listenErr)
+						}
+						port = uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+						server, err = openserver.NewUDP(cfg, socket)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { server.Close() })
+					serverDevice, serverApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
+					t.Cleanup(func() { serverDevice.Close() })
+					t.Cleanup(func() { serverApp.Close() })
+					go func() { _ = server.Start(t.Context(), serverDevice) }()
+					dir := t.TempDir()
+					userPass := filepath.Join(dir, "userpass")
+					if err := os.WriteFile(userPass, []byte("alice\nsynthetic-password\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					device := fmt.Sprintf("tunauth%02d", caseNum)
+					profile := nativeAuthProfile(pki, pki, network, port, device, tlsVersion, "AES-256-GCM", userPass, tc.certificate)
+					stop := launchNativeAuthClient(t, peer, profile, device)
+					nativeAuthPayload(t, device, "auth-"+tc.name, serverApp)
+					stop()
+				})
+			}
+		}
+	}
+
+	for _, network := range []string{"tcp", "udp"} {
+		for _, tc := range []struct {
+			name     string
+			mode     openserver.AuthMode
+			password string
+			cert     bool
+			wantAuth bool
+		}{
+			{"wrong_password", openserver.PasswordOnly, "wrong-synthetic", false, true},
+			{"cert_password_missing_cert", openserver.CertificateAndPassword, "synthetic-password", false, false},
+		} {
+			t.Run(network+"/"+tc.name, func(t *testing.T) {
+				cfg := nativeServerConfig(t, pki)
+				cfg.AuthMode = tc.mode
+				cfg.Authenticate = verify
+				if cfg.AuthMode == openserver.PasswordOnly {
+					cfg.ClientCAs = nil
+				}
+				port, _ := startNativeTestServer(t, network, cfg)
+				dir := t.TempDir()
+				userPass := filepath.Join(dir, "userpass")
+				if err := os.WriteFile(userPass, []byte("alice\n"+tc.password+"\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				device := "tunfail" + map[string]string{"tcp": "0", "udp": "1"}[network] + tc.name[:1]
+				if len(device) > 15 {
+					device = device[:15]
+				}
+				profile := nativeAuthProfile(pki, pki, network, port, device, "1.3", "AES-256-GCM", userPass, tc.cert)
+				expectNativeAuthFailure(t, peer, profile, device, tc.wantAuth)
+			})
+		}
+	}
+}
+
+func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) (uint16, transport.PacketConn) {
+	t.Helper()
+	var server *openserver.Server
+	var port uint16
+	var err error
+	if network == "tcp" {
+		listener, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		port = uint16(listener.Addr().(*net.TCPAddr).Port)
+		server, err = openserver.NewTCP(cfg, listener)
+	} else {
+		socket, listenErr := net.ListenPacket("udp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		port = uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+		server, err = openserver.NewUDP(cfg, socket)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	serverDevice, serverApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
+	t.Cleanup(func() { serverDevice.Close() })
+	t.Cleanup(func() { serverApp.Close() })
+	go func() { _ = server.Start(t.Context(), serverDevice) }()
+	return port, serverApp
+}
+
+func expectNativeAuthFailure(t *testing.T, peer, profile, device string, wantAuth bool) {
+	t.Helper()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.CreateTemp(dir, "client-log-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { log.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(ctx, peer, "--config", file,
+		"--disable-dco", "--ifconfig-noexec", "--route-noexec",
+		"--connect-retry-max", "1", "--connect-retry", "1", "1", "--verb", "4")
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(exited)
+	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			select {
+			case <-exited:
+			case <-time.After(2 * time.Second):
+				_ = cmd.Process.Kill()
+				<-exited
+			}
+		})
+	}
+	t.Cleanup(func() {
+		stop()
+		if t.Failed() {
+			raw, _ := os.ReadFile(log.Name())
+			t.Logf("native auth failure diagnostics:\n%s", raw)
+		}
+		_ = exec.Command("ip", "link", "del", "dev", device).Run()
+	})
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		raw, _ := os.ReadFile(log.Name())
+		if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
+			t.Fatalf("rejected native client connected:\n%s", raw)
+		}
+		authRejected := bytes.Contains(raw, []byte("AUTH_FAILED")) || bytes.Contains(raw, []byte("auth-failure"))
+		tlsRejected := bytes.Contains(raw, []byte("VERIFY OK: depth=0")) &&
+			(bytes.Contains(raw, []byte("Received fatal SSL alert")) ||
+				bytes.Contains(raw, []byte("TLS Error")) ||
+				bytes.Contains(raw, []byte("Connection reset")))
+		if wantAuth && authRejected || !wantAuth && tlsRejected {
+			stop()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected rejection not observed (wantAuth=%t):\n%s", wantAuth, raw)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestNativeServerOpenVPNClientPolicyDenial(t *testing.T) {
+	peer := interopPeer(t)
+	if version := os.Getenv("OPENVPN_INTEROP_VERSION"); version != "" {
+		t.Logf("reference client %s", version)
+	}
+	pki := testkit.NewPKI(t)
+	other := testkit.NewPKI(t)
+	for _, network := range []string{"tcp", "udp"} {
+		for _, tc := range []struct {
+			name string
+			edit func(*openserver.Config)
+		}{
+			{"pin_mismatch", func(c *openserver.Config) { c.ClientFingerprints = []string{testkit.Fingerprint(other.Client)} }},
+			{"revoked_client", func(c *openserver.Config) {
+				c.ClientCRL = pki.RevocationList(t, time.Now(), 3)
+			}},
+		} {
+			t.Run(network+"/"+tc.name, func(t *testing.T) {
+				cfg := nativeServerConfig(t, pki)
+				tc.edit(&cfg)
+				port, _ := startNativeTestServer(t, network, cfg)
+				dir := t.TempDir()
+				device := "tunpolicy"
+				profile := nativeClientProfile(pki, pki, network, port, device, "1.3", "AES-256-GCM")
+				file := filepath.Join(dir, "client.ovpn")
+				if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
+					t.Fatal(err)
+				}
+				log, err := os.CreateTemp(dir, "client-log-")
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { log.Close() })
+				ctx, cancel := context.WithCancel(t.Context())
+				cmd := exec.CommandContext(ctx, peer, "--config", file,
+					"--disable-dco", "--ifconfig-noexec", "--route-noexec",
+					"--connect-retry-max", "1", "--connect-retry", "1", "1", "--verb", "4")
+				cmd.Stdout, cmd.Stderr = log, log
+				if err := cmd.Start(); err != nil {
+					cancel()
+					t.Fatal(err)
+				}
+				exited := make(chan struct{})
+				go func() {
+					_ = cmd.Wait()
+					close(exited)
+				}()
+				var stopOnce sync.Once
+				stop := func() {
+					stopOnce.Do(func() {
+						cancel()
+						select {
+						case <-exited:
+						case <-time.After(2 * time.Second):
+							_ = cmd.Process.Kill()
+							<-exited
+						}
+					})
+				}
+				t.Cleanup(func() {
+					stop()
+					if t.Failed() {
+						raw, _ := os.ReadFile(log.Name())
+						t.Logf("policy denial diagnostics:\n%s", raw)
+					}
+					_ = exec.Command("ip", "link", "del", "dev", device).Run()
+				})
+				rejected, err := awaitTLSRejection(log.Name(), exited, 6*time.Second)
+				if err != nil || !rejected {
+					raw, _ := os.ReadFile(log.Name())
+					t.Fatalf("policy rejection = %t, %v\n%s", rejected, err, raw)
+				}
+				stop()
+			})
+		}
+	}
+}

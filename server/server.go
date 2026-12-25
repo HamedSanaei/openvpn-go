@@ -63,6 +63,8 @@ type Server struct {
 	terminal     error
 	closeErr     error
 	tlsConfig    *tls.Config
+	authMode     tlscontrol.ServerAuthMode
+	authenticate tlscontrol.ServerAuthenticator
 	network      string
 	gateway      netip.Addr
 	clientIP     netip.Addr
@@ -81,6 +83,9 @@ type Server struct {
 	// candidateDone is an optional package-private test synchronization point
 	// invoked after a failed candidate releases its reservation.
 	candidateDone func(error)
+	// identityDone is an optional package-private test synchronization point
+	// invoked after a candidate completes authentication and negotiation.
+	identityDone func(tlscontrol.ServerIdentity)
 }
 
 // NewTCP validates cfg and takes ownership of listener on success.
@@ -114,12 +119,21 @@ func newServer(cfg Config, network string) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	tlsConfig, err := tlscontrol.ServerTLSConfig(cfg.Certificate, cfg.ClientCAs)
+	authMode, clientAuth, authenticate, err := serverAuthConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	tlsConfig, err := tlscontrol.NewServerTLSConfig(tlscontrol.ServerTLSConfigParams{
+		Certificate: cfg.Certificate, ClientCAs: cloneCA(cfg.ClientCAs), ClientAuth: clientAuth,
+		ClientFingerprints: cfg.ClientFingerprints, ClientCRL: cfg.ClientCRL,
+		RequireClientPurpose: cfg.RequireClientPurpose,
+	})
 	if err != nil {
 		return nil, ErrConfig
 	}
 	return &Server{
 		state: stateIdle, done: make(chan struct{}), tlsConfig: tlsConfig,
+		authMode: authMode, authenticate: authenticate,
 		network: network, gateway: gateway, clientIP: clientIP, prefix: prefix,
 		pingInterval: defaultPingInterval, pingTimeout: defaultPingTimeout,
 		writeDeadline: defaultWriteDeadline, candidateTimeout: candidateHandshakeLimit,
@@ -255,6 +269,7 @@ func (s *Server) Start(ctx context.Context, packets tunnel.PacketConn) error {
 
 func (s *Server) clearConfigLocked() {
 	s.tlsConfig = nil
+	s.authenticate = nil
 	s.listener = nil
 	s.socket = nil
 	s.cancel = nil
@@ -335,6 +350,7 @@ func (s *Server) serverOptions(network string) tlscontrol.ServerOptions {
 		TLS: s.tlsConfig, Network: network, Gateway: s.gateway, ClientIP: s.clientIP,
 		Prefix: s.prefix, PeerID: 0, TunnelMTU: tunnelMTU,
 		PingInterval: s.pingInterval, PingTimeout: s.pingTimeout,
+		AuthMode: s.authMode, Authenticate: s.authenticate,
 	}
 }
 
