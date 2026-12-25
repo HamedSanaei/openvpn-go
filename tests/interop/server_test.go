@@ -227,18 +227,20 @@ func testNativeServerCase(t *testing.T, peer string, pki testkit.PKI, network, t
 func awaitTLSRejection(logPath string, exited <-chan struct{}, timeout time.Duration) (bool, error) {
 	deadline := time.Now().Add(timeout)
 	for {
+		// Sample completion before reading so an observed exit guarantees the
+		// subsequent read includes the child's final log output.
+		processExited := false
+		select {
+		case <-exited:
+			processExited = true
+		default:
+		}
 		raw, err := os.ReadFile(logPath)
 		if err != nil {
 			return false, err
 		}
 		if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
 			return false, errors.New("untrusted client connected")
-		}
-		processExited := false
-		select {
-		case <-exited:
-			processExited = true
-		default:
 		}
 		reachedHandshake := bytes.Contains(raw, []byte("VERIFY OK: depth=0"))
 		// A rejected client sees either the server's TLS alert or an immediate
@@ -281,6 +283,15 @@ func TestAwaitTLSRejectionHandlesPreExitedChild(t *testing.T) {
 	close(badExit)
 	if rejected, err := awaitTLSRejection(badFile, badExit, time.Second); err == nil || rejected {
 		t.Fatalf("unrelated startup error accepted as TLS rejection: %t, %v", rejected, err)
+	}
+	connectedFile := filepath.Join(t.TempDir(), "connected.log")
+	if err := os.WriteFile(connectedFile, []byte("Initialization Sequence Completed\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	connectedExit := make(chan struct{})
+	close(connectedExit)
+	if rejected, err := awaitTLSRejection(connectedFile, connectedExit, time.Second); err == nil || rejected {
+		t.Fatalf("unexpected successful connection accepted: %t, %v", rejected, err)
 	}
 }
 
@@ -347,10 +358,9 @@ func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
 				clientCancel()
 				t.Fatal(err)
 			}
-			var waitErr error
 			exited := make(chan struct{})
 			go func() {
-				waitErr = cmd.Wait()
+				_ = cmd.Wait()
 				close(exited)
 			}()
 			var reapOnce sync.Once
@@ -379,7 +389,7 @@ func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
 			rejected, err := awaitTLSRejection(log.Name(), exited, 6*time.Second)
 			if err != nil || !rejected {
 				raw, _ := os.ReadFile(log.Name())
-				t.Fatalf("untrusted client rejection = %t, %v; wait=%v\n%s", rejected, err, waitErr, raw)
+				t.Fatalf("untrusted client rejection = %t, %v\n%s", rejected, err, raw)
 			}
 			reap()
 			select {
