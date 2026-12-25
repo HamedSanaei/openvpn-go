@@ -69,7 +69,7 @@ external test tools. [Interop test guide](tests/interop/README.md)
 
 ## Production deployment target
 
-OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. An experimental bounded server package implements slices A02–A09 for evaluation only; production server qualification and the remaining optional network/panel adapter milestones (#239–#241 and release gates) remain separate. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
+OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. An experimental bounded server package implements slices A02–A10 for evaluation only; production server qualification and the remaining optional network/panel adapter milestones (#240–#241 and release gates) remain separate. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
 
 That makes performance and operational stability product requirements, not optional polish. The design and release gates prioritize bounded memory and queues, low allocation rates, predictable CPU cost, packet throughput and latency, session fairness, and safe cancellation, reconnect, and rekey behavior under sustained load. High-concurrency and long-duration readiness must be demonstrated on independent client/peer hosts; loopback or same-host benchmarks are development evidence only.
 
@@ -99,7 +99,7 @@ The project does **not** claim a production capacity number until the 24h/72h so
 
 ## Explicit non-goals for the first release
 
-- Production server release qualification. The `server` package currently implements the experimental bounded A02–A09 server slices: TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook and a panic-safe exactly-once final accounting callback. Classic key method 2, DATA_V1, compression, epoch, UDP peer address migration (floating), continuous CRL reloading, an embedded database/panel policy, host route/DNS application and production capacity qualification remain separate roadmap work (remaining server adapters #239–#241).
+- Production server release qualification. The `server` package currently implements the experimental bounded A02–A10 server slices: TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook, opt-in authenticated UDP outer source-endpoint migration (`AllowUDPFloat`, default disabled) for established DATA_V2 sessions, and a panic-safe exactly-once final accounting callback. Classic key method 2, DATA_V1, compression, epoch, client-side server-endpoint migration, TCP/multipath migration, continuous CRL reloading, an embedded database/panel policy, host route/DNS application and production capacity qualification remain separate roadmap work (remaining server adapters #240–#241).
 - TAP / layer-2 bridging.
 - Legacy compression.
 - Weak or obsolete non-AEAD data ciphers.
@@ -292,6 +292,45 @@ validation. `accounts.VerifyCredentials` is application-owned and is not
 implemented by this SDK: it must verify the supplied credentials, return a
 stable opaque account ID on success or an error on failure, and never retain
 the borrowed `req.Password` slice.
+
+Authenticated UDP outer source-endpoint migration (A10) is opt-in and disabled
+by default. Enable it only on UDP servers that want established DATA_V2 AEAD
+sessions to follow a client NAT/rebind source-port or source-address change:
+
+```go
+cfg.AllowUDPFloat = true // default false; NewTCP rejects true before ownership
+```
+
+This is authenticated OpenVPN-style floating for established UDP DATA_V2
+sessions (IPv4, IPv6 and dual-stack source endpoints where the caller's UDP
+socket supports them), not client-side server-endpoint migration. `NewTCP`
+rejects `AllowUDPFloat: true` with `ErrConfig` before taking listener ownership.
+Migration keeps the same session, local session ID, UserID, PeerID, inner
+leases, keys, control/replay state, rekey lifecycle, accounting,
+`ConnectedAt` and reservations; it changes only the existing `udpPeer`
+destinations after a fresh authenticated current-generation packet. Pending or
+retiring generations, replay/older unseen packet IDs, wrong or invalid
+remotes, spoofed/invalid/oversized inner plaintext and endpoint collisions
+(including same-user `DuplicateAllow` active, pending or closing peers) are
+rejected; exact OpenVPN keepalive may authorize migration without RX/TX payload
+accounting, while a valid assigned-source IP packet is forwarded once and
+counted RX only after a successful tunnel write. Rejected candidates do not
+refresh liveness or bill session counters. Candidate work is bounded by an
+independent server-wide token bucket using the configured admission rate/burst,
+a one-second candidate age limit, and at most one queued plus one in-flight
+candidate per eligible session; there is no instantaneous cryptographic cutoff
+claim. Closing/canceled sessions stop accepting candidates, drain queued work
+and account drops before the final snapshot/callback; current-generation traffic
+may migrate during a pending rekey while a later rekey continues over the new
+endpoint, and in-flight old-endpoint writes may finish. `Server.Stats()` exposes
+`UDPFloatChecks`, `UDPFloatMigrations` and `UDPFloatDrops`.
+
+Security limitation: DATA_V2 authenticates the packet/header, not the outer UDP
+source address. A fresh valid unseen packet proves the cryptographic session,
+not independent return-path reachability; there is no proprietary path
+challenge and no general protection claim against on-path relays. A later
+genuinely newer packet may legitimately migrate back to a previously used
+endpoint. Host TUN, routes, NAT and firewall policy remain caller-owned.
 
 `SessionSnapshot` values returned by `Server.Sessions()` are detached and
 sorted by stable local session ID (`O(N log N)`). Session IDs are unique

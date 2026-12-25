@@ -32,8 +32,11 @@ chooses a cookie under `allow-noncookie`.
 The 120-case matrix covers the listed certificate and password modes.
 Focused authentication tests cover pending text challenges and token expiry.
 The matrix excludes static-key mode, key method 1, legacy PRF fallback, compression, legacy data
-ciphers, TAP, DCO, address floating, dynamic control wrapping, epoch data
-formats, and Access Server or other OpenVPN releases without recorded results.
+ciphers, TAP, DCO, dynamic control wrapping, epoch data
+formats, client-side server-endpoint floating, and Access Server or other
+OpenVPN releases without recorded results. Opt-in server-side UDP source
+floating (A10) is covered by its own focused section and official-peer tests
+below rather than this IPv4 matrix.
 IPv6 transport and IPv6 tunnel traffic are focused tests, independent of the
 IPv4 matrix. [Project scope](REQUIREMENTS.md)
 
@@ -163,11 +166,11 @@ support; inner IPv6 was not qualified on this lab.
 This is scoped qualification, not full Access Server certification.
 [Detailed evidence, reproduction and remaining modes](ACCESS_SERVER.md).
 
-## Experimental native server slices (A02–A09)
+## Experimental native server slices (A02–A10)
 
 The `server` package provides a bounded, multi-client TLS-mode OpenVPN server
 over a caller-owned TCP listener or UDP socket (experimental; production
-qualification and the remaining optional adapter slices #239–#241 remain
+qualification and the remaining optional adapter slices #240–#241 remain
 separate).
 
 **Deliberate lifecycle evolution from A02/A03 to A04–A06:**
@@ -228,6 +231,74 @@ separate).
   production. Policy persistence, quota/expiry decisions and aggregation remain
   caller-owned.
 
+**A10 addition (opt-in UDP source-endpoint migration):**
+- `Config.AllowUDPFloat` defaults to `false`, preserving endpoint-pinned UDP
+  behavior; `NewTCP` rejects `true` with `ErrConfig` before taking listener
+  ownership. Only established active UDP DATA_V2 AEAD sessions on a UDP server
+  are eligible. Unbound DATA_V2 frames enable candidate handling only when
+  Float is enabled and never enter initial handshake admission, cookie or
+  pre-auth budgets. Support covers UDP source-port and source-IP changes for
+  IPv4, IPv6 and dual-stack sockets where supported by the caller-owned socket;
+  host networking remains caller-owned.
+- The Peer-ID header is only an O(1) `byPeerID` lookup hint, never
+  authentication. Cheap checks reject malformed/unsupported/oversized wire
+  frames, invalid remotes, unknown/unsupported Peer-IDs, inactive/closing/TCP
+  sessions and occupied endpoints before packet copy. Candidates pass an
+  independent server-wide token bucket using the configured admission rate and
+  burst, are copied into one private per-session candidate slot (at most one
+  queued plus one in-flight in the existing inbound worker; no new goroutine)
+  and expire after one second. The bound is token-bucket admitted candidates,
+  finite candidate age and the per-session queue/in-flight limit, not an
+  instantaneous global cryptographic cutoff.
+- The existing session worker, while holding `dataPlane.mu`, performs a single
+  `Channel.OpenOwned` and requires the actual current cryptographic generation,
+  a strictly newer packet ID than the current authenticated high-water mark,
+  within the key packet limit, and either exact OpenVPN keepalive or valid
+  assigned-source inner IP plaintext. Replayed or older unseen IDs, pending or
+  retiring generations, wrong cryptographic generations, malformed/spoofed or
+  oversized payloads and collisions are rejected without early-rekey buffering,
+  endpoint changes, liveness refresh or session-local counter mutation. A valid
+  current-generation packet may migrate while a rekey is pending; pending and
+  retiring generations cannot migrate. Authorizing IP plaintext migrates first,
+  then forwards once through the existing `finishInbound` path and counts RX
+  only after a successful tunnel write; exact keepalive authorizes migration
+  without RX/TX payload accounting. Rejected candidates increment
+  `UDPFloatDrops` once and never bill session payload counters.
+- Endpoint commit is serialized under the documented lock order
+  `dataPlane.mu -> Server.sessionsMu -> udpDispatcher.mu`, rechecks exact
+  session registry/byPeerID identity, active state, contexts, dispatcher
+  ownership, stopped peers and collisions, updates the existing `udpPeer`
+  object/queue/mux/control identity rather than replacing it, and never evicts
+  another active, pending or closing owner (including same-user
+  `DuplicateAllow`). Endpoint lookup and bounded enqueue are synchronized under
+  `dispatcher.mu`, outbound writes snapshot the synchronized destination before
+  socket I/O without holding `dispatcher.mu`, in-flight old-endpoint writes may
+  finish, and `stop`/`enqueue`/`release` prevent late enqueue/panic and remove
+  only a mapping still pointing to the exact peer with no tombstones/history.
+  Closing or canceled sessions stop accepting candidates, drain queued and
+  in-flight candidates and account cleanup before the immutable final snapshot
+  and callback; the endpoint remains reserved through the existing worker-join
+  and peer-close boundary.
+- Session identity, `ConnectedAt`, UserID, PeerID, inner leases, keys, replay
+  state, control state, rekey lifecycle, reservations and accounting are
+  preserved. Subsequent control/data/rekey writes use the new endpoint with no
+  control-only migration protocol. `ServerStats` adds `UDPFloatChecks`
+  (attempted migration AEAD openings), `UDPFloatMigrations` (successful
+  endpoint changes) and `UDPFloatDrops` (rejected candidates), all server-level
+  and never attributed from an unauthenticated Peer-ID.
+- Security limitation: DATA_V2 authenticates the packet/header, not the outer
+  UDP source address. A fresh valid unseen packet proves the cryptographic
+  session, not independent return-path reachability; there is no proprietary
+  path challenge and no general protection claim against on-path relays. A
+  legitimately newer packet may migrate back to a previously used endpoint.
+  Client-side server-endpoint migration, TCP migration, client transport
+  changes, multipath, simultaneous endpoints, NAT/firewall control, epoch,
+  persistent migration history, database/schema changes and new session
+  goroutines are out of scope. Go tests: `TestUDPFloat*` in
+  [server/float_test.go](../server/float_test.go); official test:
+  `TestNativeServerOpenVPNUDPFloat` in
+  [tests/interop/float_test.go](../tests/interop/float_test.go).
+
 **Historical A02/A03 baseline:** A02 introduced a single-session plain-control
 IPv4 subnet slice with 1500-byte MTU and matched-soft-reset disconnect. A03
 added opt-in inbound authentication modes (`CertificateOnly`,
@@ -238,10 +309,11 @@ client-purpose checks, and bounded `AUTH_FAILED` flush/peer-close handling
 IPv4/IPv6 pools (`subnet`, `net30`, `p2p`, dual-stack), `tls-auth`/`tls-crypt`/
 `tls-crypt-v2` + stateless cookies, duplicate-identity policy
 (`DuplicateReject`/`DuplicateAllow`), immutable rekey identity continuity, and
-independent multi-client keepalive/rekey/rollover. A07–A09 add authenticated
+independent multi-client keepalive/rekey/rollover. A07–A10 add authenticated
 routing/source-ownership validation, typed pushed configuration with bounded
-continuation, and session accounting/targeted disconnect/policy hooks. Classic
-key method 2, DATA_V1, compression, server epoch framing, UDP floating (#239),
+continuation, session accounting/targeted disconnect/policy hooks, and opt-in
+authenticated UDP source-endpoint migration. Classic key method 2, DATA_V1,
+compression, server epoch framing, client-side/TCP/multipath migration,
 continuous CRL reload, host route/DNS application, embedded panel/database
 policy and production capacity qualification remain excluded.
 
@@ -257,12 +329,24 @@ and implicit IPv6 gateway normalization) and duplicate requests, dual-stack
 accounting and rekey continuity, stale selected-owner rejection without
 post-final counter mutation, concurrent snapshots/disconnect, policy
 admission/rekey cancellation and disable races, canceled rekey promotion
-rejection, callback panic isolation and final snapshots.
+rejection, callback panic isolation and final snapshots. A10 tests cover
+IPv4/IPv6/dual-stack source-port and source-IP rebinding and rebind-back,
+stable session/UserID/PeerID/leases/`ConnectedAt` and cumulative accounting,
+disabled pinning and TCP rejection, fresh-IP/keepalive-only authorization,
+replay/older unseen IDs/packet-limit/zero-ID, pending/retiring/wrong
+cryptographic generation and rekey rollover, malformed/invalid/spoofed/
+oversized plaintext, active/same-user collisions, stale/reused Peer-ID,
+cancellation/shutdown candidate drain before final callback, endpoint
+reservation through worker join, outbound write destination snapshot and
+in-flight old writes, stop/enqueue races, independent token budget before
+copy, no pending/verified-IP pollution and active-session isolation.
 
 The official-client-to-Go-server harness is `TestNativeServerOpenVPN*`,
-including `TestNativeServerOpenVPNPushConfiguration` and
-`TestNativeServerOpenVPNAccountingAndDisconnect`, in
-[tests/interop/server_test.go](../tests/interop/server_test.go). Run them with
+including `TestNativeServerOpenVPNPushConfiguration`,
+`TestNativeServerOpenVPNAccountingAndDisconnect` and
+`TestNativeServerOpenVPNUDPFloat`, in
+[tests/interop/server_test.go](../tests/interop/server_test.go) and
+[tests/interop/float_test.go](../tests/interop/float_test.go). Run them with
 `OPENVPN_INTEROP_BIN` and `OPENVPN_INTEROP_VERSION` set to a verified
 Community 2.6.23 or 2.7.9 executable on Linux with TUN and network namespace
 support. Observed on 2026-12-25 against production code commit `9d71123`
@@ -360,10 +444,36 @@ without CGO and 20 times under `-race`; all passed.
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with disposable TUN addresses configured from parsed, verified `PUSH_REPLY`
-assignments; server epoch framing, UDP floating (#239), the optional network
-adapter/integration contract (#240), the server interoperability qualification
-matrix (#241) and production server qualification remain outside this slice.
-A skipped run is not evidence of interoperability.
+assignments; server epoch framing, client-side/TCP/multipath migration, the
+optional network adapter/integration contract (#240), the server
+interoperability qualification matrix (#241) and production server
+qualification remain outside this slice. A skipped run is not evidence of
+interoperability.
+
+`TestNativeServerOpenVPNUDPFloat` drives the same stock OpenVPN client process
+through an isolated UDP relay that switches only the relay's server-facing
+source port (fresh payload authorization) and then source address and port
+(OpenVPN keepalive authorization), followed by a later server-initiated
+in-session rekey, all over one connection/session. It verifies exact cumulative
+RX/TX accounting across before/after payloads, stable session ID/user/PeerID/
+leases/`ConnectedAt`, one `Initialization Sequence Completed`, no
+`SIGUSR1`/restart, no session replacement, and exactly-once final cleanup.
+Observed on 2026-12-26 against Go 1.26.11 with the isolated relay and forced
+cookies in the `unshare --net` Ubuntu x86_64 lab:
+
+| Peer | Executable SHA-256 | Modes | Result |
+|---|---|---|---|
+| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | Plain, `tls-crypt`, `tls-crypt-v2` (all `CookieForced`): fresh payload + keepalive migration + later rekey | 3/3 modes passed in 18.56s (fresh payload/cumulative accounting/identity, keepalive no payload billing, later rekey, final cleanup). |
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | Plain, `tls-crypt`, `tls-crypt-v2` (all `CookieForced`): fresh payload + keepalive migration + later rekey | 3/3 modes passed in 18.78s (fresh payload/cumulative accounting/identity, keepalive no payload billing, later rekey, final cleanup). |
+
+The full A10 combined inbound/outbound interop regression rerun with
+`TestNativeServerOpenVPNUDPFloat` included under `-race` passed against both
+pinned peers: 2.7.9 reached 17/17 top-level suites (66/66 inbound leaf cases
+across 9/9 suites plus 170/170 outbound leaf cases), 255 PASS log lines,
+0 FAIL, 0 SKIP, package 115.679s (123s wall); 2.6.23 reached 16 applicable
+top-level suites plus 1 version-gated `TestCommunity27EpochPolicy` SKIP
+(66/66 inbound leaf cases across 9/9 suites plus 168/168 applicable outbound
+leaf cases), 252 PASS log lines, 0 FAIL, 1 SKIP, package 122.082s (124s wall).
 
 ## Evidence records
 
