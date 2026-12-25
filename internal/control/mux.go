@@ -76,9 +76,21 @@ type Mux struct {
 	ackLane        *lane // Previous UDP lane can finish ACKs until the next reset is received.
 	readErr        error
 	server         bool
+	serverProt     ServerProtection
 	initial        chan *Stream
 	serverAccepted bool
 	serverStream   *Stream
+}
+
+// ServerPrebound carries state already verified by a stateless UDP cookie
+// exchange so lane 0 starts bound without an extra reset round-trip.
+type ServerPrebound struct {
+	Protection     Protection
+	Local          wire.SessionID
+	Peer           wire.SessionID
+	InitialCounter uint32
+	InitialTime    uint32
+	FirstPacket    []byte
 }
 
 type Reset struct {
@@ -112,14 +124,63 @@ func NewMuxForDataFormat(packets transport.PacketConn, protection Protection, li
 // NewServerMux prepares plain outer control framing for one inbound server
 // session. A validated client reset creates the sole initial lane.
 func NewServerMux(packets transport.PacketConn, limit int, udp bool, capacity int) (*Mux, error) {
-	m, err := newMux(packets, Protection{}, limit, udp, capacity, false)
+	return NewServerMuxWithProtection(packets, ServerProtection{}, limit, udp, capacity, nil)
+}
+
+// NewServerMuxWithProtection prepares server outer control framing with
+// optional tls-auth, tls-crypt, or tls-crypt-v2 protection and an optional
+// stateless-cookie prebound initial stream.
+func NewServerMuxWithProtection(packets transport.PacketConn, prot ServerProtection, limit int, udp bool, capacity int, prebound *ServerPrebound) (*Mux, error) {
+	if capacity < 0 || capacity > MaxDataQueueSize {
+		return nil, ErrProtection
+	}
+	if capacity == 0 {
+		capacity = DefaultDataQueueSize
+	}
+	chunkSize, err := prot.ControlChunkSize(limit)
 	if err != nil {
 		return nil, err
 	}
-	m.server, m.initial = true, make(chan *Stream, 1)
+	baseProt := prot.base
+	if prebound != nil {
+		if prebound.Local == (wire.SessionID{}) || prebound.Peer == (wire.SessionID{}) {
+			return nil, ErrReliable
+		}
+		baseProt = prebound.Protection
+	}
+	ts := uint32(time.Now().Unix())
+	c := newCodec(baseProt, ts)
+	if prebound != nil {
+		c.counter = prebound.InitialCounter
+		if prebound.InitialTime != 0 {
+			c.timestamp = prebound.InitialTime
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m := &Mux{
+		raw: rawOrNil(packets), limit: limit, chunkSize: chunkSize, udp: udp,
+		protection: &frameProtection{codec: c},
+		ctx:        ctx, cancel: cancel, done: make(chan struct{}), send: make(chan struct{}, 1),
+		data: make(chan []byte, capacity), resets: make(chan Reset, 1),
+		server: true, serverProt: prot, initial: make(chan *Stream, 1),
+	}
+	if prebound != nil {
+		m.serverAccepted = true
+		m.local, m.peer = prebound.Local, prebound.Peer
+		stream, err := m.startWithOptions(0, prebound.Local, prebound.Peer, bytes.Clone(prebound.FirstPacket), true, false, true)
+		if err != nil {
+			cancel()
+			close(m.done)
+			return nil, err
+		}
+		m.serverStream = stream
+		m.initial <- stream
+	}
 	go m.read()
 	return m, nil
 }
+
+func rawOrNil(p transport.PacketConn) transport.PacketConn { return p }
 
 func newMux(packets transport.PacketConn, protection Protection, limit int, udp bool, capacity int, dataV1 bool) (*Mux, error) {
 	if capacity < 0 || capacity > MaxDataQueueSize {
@@ -197,6 +258,22 @@ func (m *Mux) StartRekey(id uint8, first Reset) (*Stream, error) {
 	return m.start(id, local, peer, first.raw, false)
 }
 
+// StartServerRekey opens the next server control generation for either a
+// peer-initiated (first.KeyID == id) or server-initiated (first.KeyID == 0)
+// soft reset.
+func (m *Mux) StartServerRekey(id uint8, first Reset) (*Stream, error) {
+	if !m.server {
+		return nil, ErrReliable
+	}
+	m.mu.Lock()
+	local, peer, expect := m.local, m.peer, m.expect
+	m.mu.Unlock()
+	if id == 0 || id != expect || peer == (wire.SessionID{}) || (first.KeyID != 0 && first.KeyID != id) {
+		return nil, ErrReliable
+	}
+	return m.startWithOptions(id, local, peer, first.raw, true, first.KeyID == 0, false)
+}
+
 // RelayReset forwards a reset that was queued immediately before its lane was
 // opened by a local rekey. TCP cannot rely on receiving another copy.
 func (m *Mux) RelayReset(reset Reset) {
@@ -212,6 +289,10 @@ func (m *Mux) RelayReset(reset Reset) {
 }
 
 func (m *Mux) start(id uint8, local, peer wire.SessionID, prepend []byte, server bool) (*Stream, error) {
+	return m.startWithOptions(id, local, peer, prepend, server, false, false)
+}
+
+func (m *Mux) startWithOptions(id uint8, local, peer wire.SessionID, prepend []byte, server, serverInit, prebound bool) (*Stream, error) {
 	l := &lane{mux: m, id: id, input: make(chan []byte, windowSize), closed: make(chan struct{})}
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
@@ -234,6 +315,13 @@ func (m *Mux) start(id uint8, local, peer wire.SessionID, prepend []byte, server
 
 	d := newDriver(l, m.protection, m.udp)
 	d.server = server
+	d.serverInit = serverInit
+	d.prebound = prebound
+	if prebound {
+		d.bound = true
+		d.sendID = 1
+		d.recvID = 1
+	}
 	if m.dataV1 {
 		d.ackLimit = 4
 	}
@@ -369,7 +457,7 @@ func (m *Mux) read() {
 		m.mu.Unlock()
 		if l != nil {
 			l.deliver(packet)
-		} else if m.server && h.KeyID == 0 && h.Opcode == wire.ClientReset && l == nil {
+		} else if m.server && h.KeyID == 0 && m.isInitialResetOpcode(h.Opcode) && l == nil {
 			m.acceptServerReset(packet)
 		} else if h.KeyID != 0 && h.KeyID == expected && h.Opcode == wire.SoftReset && len(m.resets) == 0 {
 			p, counter, timestamp, err := m.protection.open(packet)
@@ -386,6 +474,13 @@ func (m *Mux) read() {
 	}
 }
 
+func (m *Mux) isInitialResetOpcode(op wire.Opcode) bool {
+	if m.serverProt.mode == TLSCryptV2 {
+		return op == wire.ClientV3
+	}
+	return op == wire.ClientReset
+}
+
 func (m *Mux) acceptServerReset(packet []byte) {
 	m.mu.Lock()
 	accepted := m.serverAccepted
@@ -393,8 +488,11 @@ func (m *Mux) acceptServerReset(packet []byte) {
 	if accepted {
 		return
 	}
-	p, counter, timestamp, err := m.protection.open(packet)
-	if err != nil || !validServerReset(p) || !m.protection.accept(counter, timestamp) {
+	p, counter, timestamp, sessionProt, err := m.serverProt.OpenInitial(packet)
+	if err != nil || !validServerResetForMode(p, m.serverProt.mode) {
+		return
+	}
+	if m.serverProt.mode != TLSCryptV2 && !m.protection.mayAccept(counter, timestamp) {
 		return
 	}
 	var local wire.SessionID
@@ -412,6 +510,11 @@ func (m *Mux) acceptServerReset(packet []byte) {
 	}
 	m.serverAccepted = true
 	m.mu.Unlock()
+	if m.serverProt.mode == TLSCryptV2 {
+		m.protection.mu.Lock()
+		m.protection.codec = newCodec(sessionProt, uint32(time.Now().Unix()))
+		m.protection.mu.Unlock()
+	}
 	stream, err := m.start(0, local, p.Sender, bytes.Clone(packet), true)
 	if err != nil {
 		return
@@ -427,7 +530,15 @@ func (m *Mux) acceptServerReset(packet []byte) {
 }
 
 func validServerReset(p wire.ControlPacket) bool {
-	return p.Opcode == wire.ClientReset && p.KeyID == 0 && p.Sender != (wire.SessionID{}) &&
+	return validServerResetForMode(p, Plain)
+}
+
+func validServerResetForMode(p wire.ControlPacket, mode Mode) bool {
+	want := wire.ClientReset
+	if mode == TLSCryptV2 {
+		want = wire.ClientV3
+	}
+	return p.Opcode == want && p.KeyID == 0 && p.Sender != (wire.SessionID{}) &&
 		p.ID == 0 && p.ACKCount == 0 && len(p.Payload) == 0
 }
 
