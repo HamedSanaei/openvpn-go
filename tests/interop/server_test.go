@@ -17,12 +17,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/hamedsanaei/openvpn-go/internal/control"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	openserver "github.com/hamedsanaei/openvpn-go/server"
 	"github.com/hamedsanaei/openvpn-go/transport"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 func nativeServerConfig(t *testing.T, pki testkit.PKI) openserver.Config {
@@ -857,6 +860,272 @@ func TestNativeRejectionClassifiers(t *testing.T) {
 		}
 		if got, err := awaitAuthRejection(path, exited, 30*time.Millisecond); got || err == nil {
 			t.Fatalf("auth timeout = %t, %v", got, err)
+		}
+	})
+}
+
+func generateInteropControlKeys(t *testing.T, peer string) (staticKey, serverV2, clientV2 []byte) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, args := range [][]string{
+		{"--genkey", "secret", "shared.key"},
+		{"--genkey", "tls-crypt-v2-server", "server-v2.key"},
+		{"--tls-crypt-v2", "server-v2.key", "--genkey", "tls-crypt-v2-client", "client-v2.key", "b3BlbnZwbi1zZXJ2ZXI="},
+	} {
+		cmd := exec.CommandContext(t.Context(), peer, args...)
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("generate interop control key %v: %v\n%s", args, err, out)
+		}
+	}
+	var err error
+	if staticKey, err = os.ReadFile(filepath.Join(dir, "shared.key")); err != nil {
+		t.Fatal(err)
+	}
+	if serverV2, err = os.ReadFile(filepath.Join(dir, "server-v2.key")); err != nil {
+		t.Fatal(err)
+	}
+	if clientV2, err = os.ReadFile(filepath.Join(dir, "client-v2.key")); err != nil {
+		t.Fatal(err)
+	}
+	// Sanity-check the generated keys parse cleanly via internal/control too.
+	if sp, err := control.NewServerProtection(control.TLSCryptV2, control.Bidirectional, "", serverV2); err != nil {
+		t.Fatalf("NewServerProtection(TLSCryptV2) = %v", err)
+	} else {
+		sp.Clear()
+	}
+	return staticKey, serverV2, clientV2
+}
+
+func nativeProtectedProfile(pki testkit.PKI, identity testkit.Identity, network string, port uint16, device, mode string, staticKey, clientV2 []byte, extraLines string) string {
+	proto := "tcp4-client"
+	if network == "udp" {
+		proto = "udp4"
+	}
+	profile := fmt.Sprintf("client\ndev %s\nproto %s\nremote 127.0.0.1 %d\n"+
+		"remote-cert-tls server\nverify-x509-name %s name\n"+
+		"tls-version-min 1.3\ntls-version-max 1.3\ndata-ciphers AES-256-GCM\nnobind\n",
+		device, proto, port, testkit.TestServerName)
+	if mode == "tls-auth" {
+		profile += "auth SHA256\nkey-direction 1\n" + profileSection("tls-auth", staticKey)
+	} else {
+		profile += "auth SHA1\n"
+	}
+	if mode == "tls-crypt" {
+		profile += profileSection("tls-crypt", staticKey)
+	}
+	if mode == "tls-crypt-v2" {
+		profile += profileSection("tls-crypt-v2", clientV2)
+	}
+	if extraLines != "" {
+		profile += extraLines + "\n"
+	}
+	return profile + profileSection("ca", pki.CA) +
+		profileSection("cert", identity.Certificate) +
+		profileSection("key", identity.PrivateKey)
+}
+
+func TestNativeServerOpenVPNProtectionAndCookies(t *testing.T) {
+	peer := interopPeer(t)
+	pki := testkit.NewPKI(t)
+	staticKey, serverV2, clientV2 := generateInteropControlKeys(t, peer)
+
+	modes := []struct {
+		name       string
+		profileMod string
+		ctrl       openserver.ControlProtection
+		cookie     openserver.CookiePolicy
+	}{
+		{"plain_force_cookie", "plain", openserver.ControlProtection{}, openserver.CookieForced},
+		{"tls_auth", "tls-auth", openserver.ControlProtection{
+			Mode: openserver.ControlTLSAuth, Key: staticKey, Digest: "SHA256", Direction: openserver.KeyDirection0,
+		}, openserver.CookieForced},
+		{"tls_crypt", "tls-crypt", openserver.ControlProtection{
+			Mode: openserver.ControlTLSCrypt, Key: staticKey,
+		}, openserver.CookieForced},
+		{"tls_crypt_v2_noncookie", "tls-crypt-v2", openserver.ControlProtection{
+			Mode: openserver.ControlTLSCryptV2, Key: serverV2,
+		}, openserver.CookieDisabled},
+		{"tls_crypt_v2_force_cookie", "tls-crypt-v2", openserver.ControlProtection{
+			Mode: openserver.ControlTLSCryptV2, Key: serverV2,
+		}, openserver.CookieForced},
+	}
+
+	idx := 0
+	for _, network := range []string{"udp", "tcp"} {
+		for _, tc := range modes {
+			idx++
+			t.Run(network+"/"+tc.name, func(t *testing.T) {
+				cfg := nativeServerConfig(t, pki)
+				cfg.Control = tc.ctrl
+				cfg.CookiePolicy = tc.cookie
+				port, serverApp := startNativeTestServer(t, network, cfg)
+				device := fmt.Sprintf("tunpr%02d", idx)
+				profile := nativeProtectedProfile(pki, pki.Client, network, port, device, tc.profileMod, staticKey, clientV2, "")
+				stop := launchNativeAuthClient(t, peer, profile, device)
+				nativeAuthPayload(t, device, "prot-"+network+"-"+tc.name, serverApp)
+				stop()
+			})
+		}
+	}
+}
+
+func TestNativeServerOpenVPNMultiClientPoolAndRekey(t *testing.T) {
+	peer := interopPeer(t)
+	pki := testkit.NewPKI(t)
+	secondLeaf := pki.IssueClient(t, 91, nil)
+
+	t.Run("multi_client_dynamic_pool_and_dual_stack", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		cfg.Topology = tunnel.TopologySubnet
+		cfg.MaxSessions = 4
+		port, serverApp := startNativeTestServer(t, "udp", cfg)
+
+		dev1, dev2 := "tunmc01", "tunmc02"
+		p1 := nativeProtectedProfile(pki, pki.Client, "udp", port, dev1, "plain", nil, nil, "")
+		p2 := nativeProtectedProfile(pki, secondLeaf, "udp", port, dev2, "plain", nil, nil, "")
+		stop1 := launchNativeAuthClient(t, peer, p1, dev1)
+		stop2 := launchNativeAuthClient(t, peer, p2, dev2)
+
+		// Dynamic pool hands out 10.49.0.2 and 10.49.0.3 for the two distinct clients.
+		// Bind each test socket to its own TUN device so both clients can share
+		// the 10.49.0.0/24 subnet inside one isolated namespace without routing
+		// client 2's traffic out client 1's TUN.
+		configureLink(t, dev1, "10.49.0.2/24")
+		configureLink(t, dev2, "10.49.0.3/24")
+		checkPeer := func(dev, clientIP, tag string) {
+			t.Helper()
+			lc := net.ListenConfig{
+				Control: func(network, address string, rawConn syscall.RawConn) error {
+					var sockErr error
+					if err := rawConn.Control(func(fd uintptr) {
+						sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
+					}); err != nil {
+						return err
+					}
+					return sockErr
+				},
+			}
+			pc, err := lc.ListenPacket(t.Context(), "udp4", clientIP+":0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			sock := pc.(*net.UDPConn)
+			defer sock.Close()
+			const dstPort = 26621
+			if _, err := sock.WriteToUDP([]byte(tag), &net.UDPAddr{IP: net.ParseIP("10.49.0.1"), Port: dstPort}); err != nil {
+				t.Fatal(err)
+			}
+			rCtx, rCancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer rCancel()
+			buf := make([]byte, 2048)
+			n, err := serverApp.ReadPacket(rCtx, buf)
+			if err != nil || n < 28 || !bytes.Equal(buf[28:n], []byte(tag)) {
+				t.Fatalf("server read for %s = %d %v", tag, n, err)
+			}
+			srcPort := binary.BigEndian.Uint16(buf[20:22])
+			srcIP := net.IP(buf[12:16]).To4()
+			reply := ipv4UDP([]byte{10, 49, 0, 1}, srcIP, dstPort, srcPort, []byte("ok:"+tag))
+			if err := serverApp.WritePacket(rCtx, reply); err != nil {
+				t.Fatal(err)
+			}
+			if err := sock.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			n, _, err = sock.ReadFromUDP(buf)
+			if err != nil || string(buf[:n]) != "ok:"+tag {
+				t.Fatalf("client %s reply = %q %v", tag, buf[:n], err)
+			}
+		}
+
+		checkPeer(dev1, "10.49.0.2", "multi-client-1")
+		checkPeer(dev2, "10.49.0.3", "multi-client-2")
+		stop1()
+		// Second client remains healthy after first client disconnects.
+		checkPeer(dev2, "10.49.0.3", "multi-client-2-after-1-stop")
+		stop2()
+	})
+
+	t.Run("official_client_rekey", func(t *testing.T) {
+		for i, network := range []string{"udp", "tcp"} {
+			t.Run(network, func(t *testing.T) {
+				cfg := nativeServerConfig(t, pki)
+				port, serverApp := startNativeTestServer(t, network, cfg)
+				device := fmt.Sprintf("tunrk%02d", i)
+				profile := nativeProtectedProfile(pki, pki.Client, network, port, device, "plain", nil, nil, "reneg-sec 2")
+				proc := launchNativeClientProcess(t, peer, profile, device)
+				// Wait for initial connection.
+				deadline := time.Now().Add(8 * time.Second)
+				for {
+					raw, err := os.ReadFile(proc.logPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
+						break
+					}
+					if time.Now().After(deadline) {
+						t.Fatalf("rekey client did not connect:\n%s", raw)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+				configureLink(t, device, "10.49.0.2/24")
+				sendPayload := func(payload string) {
+					t.Helper()
+					socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.49.0.2"), Port: 0})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer socket.Close()
+					const destinationPort = 26622
+					if _, err := socket.WriteToUDP([]byte(payload), &net.UDPAddr{IP: net.ParseIP("10.49.0.1"), Port: destinationPort}); err != nil {
+						t.Fatal(err)
+					}
+					readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
+					defer readCancel()
+					buffer := make([]byte, 2048)
+					n, err := serverApp.ReadPacket(readCtx, buffer)
+					if err != nil || n < 28 || !bytes.Equal(buffer[28:n], []byte(payload)) {
+						t.Fatalf("rekey tunnel read = %d %v", n, err)
+					}
+					clientPort := binary.BigEndian.Uint16(buffer[20:22])
+					reply := ipv4UDP([]byte{10, 49, 0, 1}, []byte{10, 49, 0, 2}, destinationPort, clientPort, []byte("reply:"+payload))
+					if err := serverApp.WritePacket(readCtx, reply); err != nil {
+						t.Fatal(err)
+					}
+					if err := socket.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+						t.Fatal(err)
+					}
+					n, _, err = socket.ReadFromUDP(buffer)
+					if err != nil || string(buffer[:n]) != "reply:"+payload {
+						t.Fatalf("rekey client response = %q %v", buffer[:n], err)
+					}
+				}
+				sendPayload("before-rekey-" + network)
+				// Wait for at least one real OpenVPN soft-reset rekey completion.
+				rekeyDeadline := time.Now().Add(8 * time.Second)
+				rekeyed := false
+				for time.Now().Before(rekeyDeadline) {
+					raw, err := os.ReadFile(proc.logPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Count(raw, []byte("Data Channel: cipher")) >= 2 ||
+						bytes.Count(raw, []byte("Control Channel: TLS")) >= 2 {
+						rekeyed = true
+						break
+					}
+					time.Sleep(50 * time.Millisecond)
+				}
+				if !rekeyed {
+					raw, _ := os.ReadFile(proc.logPath)
+					t.Fatalf("official client did not complete rekey:\n%s", raw)
+				}
+				sendPayload("after-rekey-" + network)
+				proc.stop(t)
+			})
 		}
 	})
 }
