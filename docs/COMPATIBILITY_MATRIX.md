@@ -179,16 +179,30 @@ claim is made.
 
 Local tests exercise constructor validation, exactly-once ownership, Close
 before/during Start, canceled admission, stalled TCP, pending UDP, failed TLS
-candidate retry, key-method/push bounds, first-reset retention and duplicate
-reset handling, and invalid/spoofed/IPv6 data rejection while a session
-remains active. The official-client-to-Go-server differential harness is
-`TestNativeServerOpenVPN` in [tests/interop/server_test.go](../tests/interop/server_test.go).
-Run it with `OPENVPN_INTEROP_BIN` and `OPENVPN_INTEROP_VERSION` set to a
-verified Community 2.6.23 or 2.7.9 executable on Linux with TUN and network
-namespace support; the test covers TCP and UDP, TLS 1.2/1.3 and all three
-AEAD ciphers and verifies bidirectional IPv4 payloads. A skipped run is not
-evidence of interoperability; record the observed run separately from client
-mode results.
+candidate retry (wrong client CA, no certificate, expired certificate and
+server-only EKU), key-method/push bounds, first-reset retention, duplicate and
+out-of-window reliable control, stalled write/dead-peer expiry, blocked
+borrowed tunnel reads/writes, matched soft-reset shutdown, and invalid/spoofed/
+IPv6 data rejection while a session remains active.
+
+The official-client-to-Go-server harness is `TestNativeServerOpenVPN` and
+`TestNativeServerOpenVPNRejectsUntrustedClient` in
+[tests/interop/server_test.go](../tests/interop/server_test.go). Run them with
+`OPENVPN_INTEROP_BIN` and `OPENVPN_INTEROP_VERSION` set to a verified
+Community 2.6.23 or 2.7.9 executable on Linux with TUN and network namespace
+support. Observed on 2026-12-25 against code commit `5011df3` in an isolated
+`unshare --net` Ubuntu x86_64 namespace with `lo` up and `/dev/net/tun`
+available:
+
+| Peer | Executable SHA-256 | Options | Result |
+|---|---|---|---|
+| Community 2.6.23 (OpenSSL 3.5.5) | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 14.27s: TCP and UDP, TLS 1.2/1.3, AES-256-GCM/AES-128-GCM/CHACHA20-POLY1305, bidirectional IPv4 payloads. Untrusted-client wrong-CA negative test passed on TCP and UDP. |
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 14.10s: TCP and UDP, TLS 1.2/1.3, all three AEAD ciphers, bidirectional IPv4 payloads. |
+
+The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
+with a manually configured disposable TUN address; epoch, rekey and production
+server policies are excluded by A02. A skipped run is not evidence of
+interoperability.
 
 ## Evidence records
 
