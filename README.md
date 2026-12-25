@@ -252,6 +252,7 @@ disabled := make(map[string]bool)
 cfg := server.Config{
 	Certificate: cert,
 	ClientCAs:   roots,
+	AuthMode:    server.CertificateAndPassword,
 	Gateway:     netip.MustParsePrefix("10.49.0.1/24"),
 	GatewayIPv6: netip.MustParsePrefix("fd00:49::1/64"),
 	Routes: []tunnel.Route{
@@ -260,8 +261,10 @@ cfg := server.Config{
 	},
 	DNS: tunnel.DNSConfig{Domain: "corp.example", SearchDomains: []string{"corp.example"}},
 	Authenticate: func(ctx context.Context, req server.AuthRequest) (string, error) {
-		// Verify credentials with the application's account store.
-		return "account:" + req.Username, nil
+		// Application-owned credential verification. Return a stable opaque
+		// account ID on success or an error on failure. Never retain req.Password:
+		// the password slice is borrowed for this call only.
+		return accounts.VerifyCredentials(ctx, req.Username, req.Password)
 	},
 	SessionPolicy: func(ctx context.Context, userID string) error {
 		policyMu.RLock()
@@ -274,14 +277,21 @@ cfg := server.Config{
 	},
 	OnSessionClosed: func(snapshot server.SessionSnapshot) {
 		// Called synchronously and exactly once per activated session after
-		// workers exit and with immutable final counters. Persist idempotently
-		// keyed by the caller's server-instance identity + snapshot.ID and allow
-		// external retry/reconciliation; callback delivery itself is not a
-		// durable persistence guarantee.
-		store.Finalize(instanceID, snapshot)
+		// workers exit and with immutable final counters. Apply the same
+		// caller-owned cumulative operation used for periodic snapshots below.
+		// Callback delivery itself is not a durable persistence guarantee;
+		// persistence, idempotency and retries remain caller-owned.
+		store.ApplyCumulativeSnapshot(instanceID, snapshot)
 	},
 }
 ```
+
+The library's secure default remains `CertificateOnly`; the example opts into
+`CertificateAndPassword` explicitly while preserving certificate and CA
+validation. `accounts.VerifyCredentials` is application-owned and is not
+implemented by this SDK: it must verify the supplied credentials, return a
+stable opaque account ID on success or an error on failure, and never retain
+the borrowed `req.Password` slice.
 
 `SessionSnapshot` values returned by `Server.Sessions()` are detached and
 sorted by stable local session ID (`O(N log N)`). Session IDs are unique
@@ -292,15 +302,23 @@ only activated sessions produce `OnSessionClosed`. Live counter fields are
 independently sampled, while final snapshots freeze RX/TX and drop counters.
 Cumulative counters must be aggregated per field with a caller-owned high-water
 mark; ignore stale or out-of-order snapshots and never subtract an older value
-from an unsigned counter:
+from an unsigned counter. Apply the same caller-owned operation to periodic
+snapshots and final session callbacks:
 
 ```go
-previous := store.LoadRXBytes(instanceID, snapshot.ID)
-if snapshot.RXBytes >= previous {
-	store.AddRXBytes(instanceID, snapshot.ID, snapshot.RXBytes-previous)
-	store.StoreRXBytes(instanceID, snapshot.ID, snapshot.RXBytes)
+for _, snapshot := range srv.Sessions() {
+	store.ApplyCumulativeSnapshot(instanceID, snapshot)
 }
 ```
+
+`store.ApplyCumulativeSnapshot` is illustrative application code, not a
+library API. It must identify sessions by server-instance identity and session
+ID, calculate each counter delta against its previous high-water mark, ignore
+stale or out-of-order values, and update aggregate traffic and the high-water
+mark atomically in one caller-owned transaction or equivalent synchronized
+operation. This prevents double counting during concurrent polling, final
+callbacks and retries. Actual persistence, idempotency and retry/reconciliation
+remain caller-owned.
 
 `DisconnectSession(id)` and `DisconnectUser(userID)` only request
 termination; they are not completion notifications. Completion is the final
