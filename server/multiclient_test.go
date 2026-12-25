@@ -332,11 +332,17 @@ func TestIndependentRekeyRolloverAndSimultaneousClose(t *testing.T) {
 			c2 := startRunningClient(t, passwordClientConfig(pki, network, port, "steady", "pw", true))
 
 			var rolledID uint64
-			select {
-			case rolledID = <-rolledOver:
-			case <-time.After(15 * time.Second):
-				mu.Lock()
-				t.Fatalf("key-ID rollover did not complete; seen=%v", perSession)
+			deadline := time.Now().Add(15 * time.Second)
+			for exchanged := 0; rolledID == 0; exchanged++ {
+				checkBidirectional(t, c1, serverApp, fmt.Sprintf("during-rollover-%d", exchanged))
+				select {
+				case rolledID = <-rolledOver:
+				default:
+					if time.Now().After(deadline) {
+						mu.Lock()
+						t.Fatalf("key-ID rollover did not complete; seen=%v", perSession)
+					}
+				}
 			}
 
 			mu.Lock()

@@ -22,6 +22,18 @@
 // tunnel device is a shared bottleneck across sessions. Classic key method 2,
 // DATA_V1, compression, epoch, UDP address migration (floating) and continuous
 // CRL reloading remain outside this slice. See docs/adr/0011-server-boundaries.md.
+//
+// Authenticated client-to-server packets are decrypted and replay-checked
+// before inner IP validation and exact assigned-source ownership checks; only
+// packets that pass all checks are written to the borrowed tunnel. Server-to-
+// client packets are routed by the currently registered destination address.
+// Old sessions reject enqueues after shutdown marks them closed, and leases
+// are released only after all session workers exit. This prevents delivery of
+// packets attributed to an old session or retained in its internal queues. A
+// plain IP packet newly supplied by the host adapter after an address has been
+// reused has no previous-session identity; the library cannot distinguish
+// externally delayed host traffic solely from its destination address. Host
+// routing, connection tracking, NAT and firewall policy remain caller-owned.
 package server
 
 import (

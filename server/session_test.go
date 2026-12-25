@@ -32,18 +32,20 @@ import (
 )
 
 type rawClient struct {
-	raw       transport.PacketConn
-	mux       *control.Mux
-	stream    *control.Stream
-	tls       *tls.Conn
-	reader    *bufio.Reader
-	tlsConfig *tls.Config
-	local     wire.SessionID
-	peer      wire.SessionID
-	channel   *data.Channel
-	peerID    uint32
-	clientIP  string
-	gatewayIP string
+	raw         transport.PacketConn
+	mux         *control.Mux
+	stream      *control.Stream
+	tls         *tls.Conn
+	reader      *bufio.Reader
+	tlsConfig   *tls.Config
+	local       wire.SessionID
+	peer        wire.SessionID
+	channel     *data.Channel
+	peerID      uint32
+	clientIP    string
+	gatewayIP   string
+	clientIPv6  string
+	gatewayIPv6 string
 }
 
 func (c *rawClient) close() {
@@ -249,8 +251,20 @@ func (c *rawClient) sendKeyMethodAndPushWithCredentials(t *testing.T, network, u
 					if len(fields) != 0 {
 						c.clientIP = fields[0]
 					}
+				case "ifconfig-ipv6":
+					fields := strings.Fields(value)
+					if len(fields) != 0 {
+						if prefix, parseErr := netip.ParsePrefix(fields[0]); parseErr == nil {
+							c.clientIPv6 = prefix.Addr().String()
+						}
+						if len(fields) > 1 {
+							c.gatewayIPv6 = fields[1]
+						}
+					}
 				case "route-gateway":
 					c.gatewayIP = value
+				case "route-ipv6-gateway":
+					c.gatewayIPv6 = value
 				}
 			}
 			state := c.tls.ConnectionState()
