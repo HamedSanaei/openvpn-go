@@ -168,7 +168,9 @@ This is scoped qualification, not full Access Server certification.
 The `server` package provides one bounded, mutually authenticated TLS-mode
 IPv4 subnet session per instance over a caller-owned TCP listener or UDP
 socket. It uses plain outer control framing, key method 2 with TLS exporter
-keys, DATA_V2, fixed 1500-byte MTU, fixed keymethod/push timers (10/60 s)
+keys, DATA_V2, fixed 1500-byte MTU, fixed keymethod/push timers (10/60 s),
+an 8-second pending-candidate handshake cap inside the 15-second global
+admission window (with a bounded 250 ms TLS-alert flush on rejected candidates)
 and a fixed client address. It intentionally rejects tls-auth, tls-crypt,
 tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password
 authentication, IPv6 tunnel addresses and floating; a matched soft-reset/rekey
@@ -190,24 +192,27 @@ The official-client-to-Go-server harness is `TestNativeServerOpenVPN` and
 [tests/interop/server_test.go](../tests/interop/server_test.go). Run them with
 `OPENVPN_INTEROP_BIN` and `OPENVPN_INTEROP_VERSION` set to a verified
 Community 2.6.23 or 2.7.9 executable on Linux with TUN and network namespace
-support. Observed on 2026-12-25 against production code commit `5011df3`
-(unchanged in test-fix commit `66cfc7b`) in an isolated
+support. Observed on 2026-12-25 against production code commit `9d71123`
+in an isolated
 `unshare --net` Ubuntu x86_64 namespace with `lo` up and `/dev/net/tun`
 available:
 
 | Peer | Executable SHA-256 | Options | Result |
 |---|---|---|---|
-| Community 2.6.23 (OpenSSL 3.5.5) | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 14.27s: TCP and UDP, TLS 1.2/1.3, AES-256-GCM/AES-128-GCM/CHACHA20-POLY1305, bidirectional IPv4 payloads. Untrusted-client wrong-CA negative test passed on TCP and UDP. |
-| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 14.10s: TCP and UDP, TLS 1.2/1.3, all three AEAD ciphers, bidirectional IPv4 payloads. Untrusted-client wrong-CA negative test passed on TCP and UDP. |
+| Community 2.6.23 (OpenSSL 3.5.5) | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 16.02s (race detector): TCP and UDP, TLS 1.2/1.3, AES-256-GCM/AES-128-GCM/CHACHA20-POLY1305, bidirectional IPv4 payloads. Untrusted-client wrong-CA negative test passed on TCP and UDP. |
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | `--disable-dco`, plain outer control, certificate-only, classic DATA_V2 | 12/12 passed in 15.84s (race detector): TCP and UDP, TLS 1.2/1.3, all three AEAD ciphers, bidirectional IPv4 payloads. Untrusted-client wrong-CA negative test passed on TCP and UDP. |
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with a manually configured disposable TUN address; epoch, rekey and production
 server policies are excluded by A02. A skipped run is not evidence of
 interoperability. Outbound Go client to pinned stock-server regression on the
-same production code passed for 2.6.23 (`TestControlOpenVPN26`, `TestDataOpenVPN26`,
-`TestDataRekeyOpenVPN26`, 31.58s) and 2.7.9 (the same three plus
-`TestTLSAuthVariantsOpenVPN26`, `TestNegotiationPolicyOpenVPN26` and
-`TestCommunity27EpochPolicy`, 26.69s under the race detector).
+same production code passed under the race detector for 2.6.23
+(`TestControlOpenVPN26`, `TestDataOpenVPN26`, `TestDataRekeyOpenVPN26`, 32.22s)
+and 2.7.9 (the same three plus `TestTLSAuthVariantsOpenVPN26`,
+`TestNegotiationPolicyOpenVPN26` and `TestCommunity27EpochPolicy`, 27.73s).
+The bounded candidate regression and rejected-TLS-candidate availability tests
+passed repeated focused runs (30/30 no-CGO and 5/5 race for unavailable
+candidates; 20/20 no-CGO and 5/5 race for rejected candidate sequences).
 
 ## Evidence records
 
