@@ -16,16 +16,17 @@ import (
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
+const maintenanceInterval = 250 * time.Millisecond
+
 type serverSession struct {
-	raw     transport.PacketConn
-	mux     *control.Mux
-	stream  *control.Stream
-	link    *tlscontrol.ServerLink
-	channel *data.Channel
-	info    tlscontrol.Negotiation
-	mtu     int
-	udp     bool
-	udpErr  <-chan error
+	raw           transport.PacketConn
+	mux           *control.Mux
+	link          *tlscontrol.ServerLink
+	channel       *data.Channel
+	info          tlscontrol.Negotiation
+	mtu           int
+	udpErr        <-chan error
+	writeDeadline time.Duration
 }
 
 type dataPlane struct {
@@ -52,6 +53,10 @@ func runServerSession(ctx context.Context, packets tunnel.PacketConn, session *s
 		channel: session.channel, info: session.info, clientIP: sessionClientIP(session),
 		mtu: session.mtu, lastSent: now, lastRecv: now,
 	}
+	writeDeadline := session.writeDeadline
+	if writeDeadline <= 0 {
+		writeDeadline = defaultWriteDeadline
+	}
 	outbound := make(chan []byte, 4)
 	var workers sync.WaitGroup
 	workers.Go(func() {
@@ -70,8 +75,10 @@ func runServerSession(ctx context.Context, packets tunnel.PacketConn, session *s
 		plane.readTunnel(sessionCtx, packets, outbound, fail)
 	})
 	workers.Go(func() {
-		plane.writeNetwork(sessionCtx, session, outbound, fail)
+		plane.writeNetwork(sessionCtx, session, outbound, writeDeadline, fail)
 	})
+	maintenance := time.NewTicker(maintenanceInterval)
+	defer maintenance.Stop()
 
 	for {
 		select {
@@ -87,6 +94,10 @@ func runServerSession(ctx context.Context, packets tunnel.PacketConn, session *s
 			fail(ErrRekeyUnsupported)
 		case err := <-session.udpErr:
 			fail(err)
+		case now := <-maintenance.C:
+			if plane.expired(now) {
+				fail(ErrPeerTimeout)
+			}
 		}
 	}
 
@@ -197,9 +208,15 @@ func (d *dataPlane) readTunnel(ctx context.Context, packets tunnel.PacketConn, o
 	}
 }
 
-func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, outbound <-chan []byte, fail func(error)) {
+func (d *dataPlane) expired(now time.Time) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.info.PingTimeout > 0 && now.Sub(d.lastRecv) >= d.info.PingTimeout
+}
+
+func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, outbound <-chan []byte, writeDeadline time.Duration, fail func(error)) {
 	keepalive := []byte(data.Keepalive)
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(maintenanceInterval)
 	defer ticker.Stop()
 	for {
 		select {
@@ -209,7 +226,7 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, ou
 			if packet == nil {
 				continue
 			}
-			err := d.writePacket(ctx, session.mux, packet)
+			err := d.writePacket(ctx, session.mux, writeDeadline, packet)
 			clear(packet)
 			if err != nil {
 				if ctx.Err() == nil {
@@ -219,15 +236,10 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, ou
 			}
 		case now := <-ticker.C:
 			d.mu.Lock()
-			timedOut := d.info.PingTimeout > 0 && now.Sub(d.lastRecv) >= d.info.PingTimeout
 			pingDue := d.info.PingInterval > 0 && now.Sub(d.lastSent) >= d.info.PingInterval
 			d.mu.Unlock()
-			if timedOut {
-				fail(ErrPeerTimeout)
-				return
-			}
 			if pingDue {
-				if err := d.writePacket(ctx, session.mux, keepalive); err != nil {
+				if err := d.writePacket(ctx, session.mux, writeDeadline, keepalive); err != nil {
 					if ctx.Err() == nil {
 						fail(err)
 					}
@@ -238,7 +250,12 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, ou
 	}
 }
 
-func (d *dataPlane) writePacket(ctx context.Context, mux *control.Mux, plain []byte) error {
+func (d *dataPlane) writePacket(ctx context.Context, mux *control.Mux, writeDeadline time.Duration, plain []byte) error {
+	// The write gate, sealing and transport write share one finite deadline.
+	// A timed-out write is terminal so a partial TCP frame or packet ID is
+	// never reused.
+	writeCtx, cancel := context.WithTimeout(ctx, writeDeadline)
+	defer cancel()
 	d.mu.Lock()
 	if d.channel.RekeyDue() {
 		d.mu.Unlock()
@@ -252,7 +269,7 @@ func (d *dataPlane) writePacket(ctx context.Context, mux *control.Mux, plain []b
 	if err != nil {
 		return err
 	}
-	if err := mux.Write(ctx, packet); err != nil {
+	if err := mux.Write(writeCtx, packet); err != nil {
 		return err
 	}
 	d.mu.Lock()

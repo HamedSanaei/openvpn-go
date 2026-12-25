@@ -24,8 +24,10 @@ and independently authored fixtures. [Provenance ledger](PROVENANCE.md) · [Revi
 | Client and server role boundaries (A01) | [Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) · [ADR 0011](adr/0011-server-boundaries.md) | Independent TLS 1.2/1.3 vectors in both directions, with client parity against Community 2.6.23 and 2.7.9. | Configuration contract and dependency guard. `TestProductionImports`, `TestIndependentExporterAndDataVectors`, `TestPeerKeyOwnership`. |
 | Experimental single-session server (A02) | [Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) · [OpenVPN 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [ADR 0011](adr/0011-server-boundaries.md) | Go client to Go server TCP/UDP exchange passed with mutual TLS 1.2/1.3, key method 2 exporter keys, DATA_V2 and fixed IPv4 payloads. The official-client-to-Go-server harness is `TestNativeServerOpenVPN`; run it with the pinned Linux peer for real-peer evidence. | Experimental bounded slice only. Plain outer control, certificate-only, fixed IPv4/MTU/timers, no rekey or multi-client policy. `TestBasicTCPAndUDPForwarding`, `TestServerRejectsInvalidTunnelTrafficWithoutClosingSession`, `TestServerMuxRejectsWrongInitialResetsThenBindsDuplicate`, `TestFailedTLSAdmissionAllowsNextCandidate`. |
 
-Server operation, TAP, insecure data ciphers, compression, native platform
-packaging and implicit downgrade remain outside the supported core.
+Production or multi-client server operation, TAP, insecure data ciphers,
+compression, native platform packaging and implicit downgrade remain outside
+the supported core; the A02 server package remains an experimental
+single-session slice.
 Use the separate compatibility
 matrix for mode and platform detail. [Compatibility matrix](COMPATIBILITY_MATRIX.md)
 

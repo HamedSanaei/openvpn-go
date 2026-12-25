@@ -5,9 +5,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/hamedsanaei/openvpn-go/internal/control"
-	"github.com/hamedsanaei/openvpn-go/internal/data"
-	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
@@ -82,47 +79,10 @@ func deadlineOf(ctx context.Context) time.Time {
 }
 
 func (s *Server) handshakeTCP(ctx context.Context, conn net.Conn) (*serverSession, error) {
-	raw, err := transport.NewStreamPacketConn(conn, maxPacketSize)
+	raw, err := transport.NewStreamPacketConn(conn, transport.DefaultPacketSize)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	mux, err := control.NewServerMux(raw, maxPacketSize, false, 0)
-	if err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	var stream *control.Stream
-	opened := false
-	defer func() {
-		if !opened {
-			if stream != nil {
-				stream.Close()
-			}
-			mux.Close()
-			_ = raw.Close()
-		}
-	}()
-	stream, err = mux.AcceptInitial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	link, err := tlscontrol.EstablishServer(ctx, stream, s.serverOptions("tcp"))
-	if err != nil {
-		return nil, err
-	}
-	keys, err := link.DataKeys()
-	if err != nil {
-		return nil, err
-	}
-	channel, err := data.NewChannel(link.Info.PeerID, false, keys)
-	if err != nil {
-		return nil, err
-	}
-	mux.Expect(stream, data.NextKeyID(channel.KeyID()))
-	opened = true
-	return &serverSession{
-		raw: raw, mux: mux, stream: stream, link: link, channel: channel,
-		info: link.Info, mtu: tunnelMTU, udp: false,
-	}, nil
+	return s.handshake(ctx, raw, "tcp", false, nil)
 }

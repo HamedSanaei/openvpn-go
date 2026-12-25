@@ -1,0 +1,595 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/binary"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hamedsanaei/openvpn-go/client"
+	"github.com/hamedsanaei/openvpn-go/internal/control"
+	"github.com/hamedsanaei/openvpn-go/internal/crypt"
+	"github.com/hamedsanaei/openvpn-go/internal/data"
+	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/internal/wire"
+	"github.com/hamedsanaei/openvpn-go/transport"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
+)
+
+type rawClient struct {
+	raw     transport.PacketConn
+	mux     *control.Mux
+	stream  *control.Stream
+	tls     *tls.Conn
+	reader  *bufio.Reader
+	local   wire.SessionID
+	peer    wire.SessionID
+	channel *data.Channel
+}
+
+func (c *rawClient) close() {
+	if c.stream != nil {
+		c.stream.Close()
+	}
+	if c.mux != nil {
+		c.mux.Close()
+	}
+	if c.raw != nil {
+		_ = c.raw.Close()
+	}
+}
+
+func testCAPool(t *testing.T, pki testkit.PKI) *x509.CertPool {
+	t.Helper()
+	block, _ := pem.Decode(pki.CA)
+	if block == nil {
+		t.Fatal("invalid test CA")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return pool
+}
+
+func dialRawClient(t *testing.T, network string, port uint16, pki testkit.PKI) *rawClient {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	tcp := network == "tcp"
+	address := net.JoinHostPort("127.0.0.1", itoa(int(port)))
+	var raw transport.PacketConn
+	var err error
+	if tcp {
+		conn, dialErr := (&net.Dialer{}).DialContext(ctx, "tcp4", address)
+		if dialErr != nil {
+			t.Fatal(dialErr)
+		}
+		raw, err = transport.NewStreamPacketConn(conn, transport.DefaultPacketSize)
+		if err != nil {
+			_ = conn.Close()
+			t.Fatal(err)
+		}
+	} else {
+		raw, err = (transport.SocketDialer{}).DialPacket(ctx, "udp4", address)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	mux, err := control.NewMux(raw, control.Protection{}, transport.DefaultPacketSize, !tcp, 0)
+	if err != nil {
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	stream, err := mux.StartInitial()
+	if err != nil {
+		mux.Close()
+		_ = raw.Close()
+		t.Fatal(err)
+	}
+	client := &rawClient{raw: raw, mux: mux, stream: stream}
+	if err := stream.WaitReady(ctx); err != nil {
+		client.close()
+		t.Fatal(err)
+	}
+	client.local, client.peer = stream.KeyContext()
+	identity, err := tls.X509KeyPair(pki.Client.Certificate, pki.Client.PrivateKey)
+	if err != nil {
+		client.close()
+		t.Fatal(err)
+	}
+	client.tls = tls.Client(stream.Conn(), &tls.Config{
+		RootCAs: testCAPool(t, pki), Certificates: []tls.Certificate{identity},
+		ServerName: testkit.TestServerName, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS13,
+	})
+	if err := client.tls.HandshakeContext(ctx); err != nil {
+		client.close()
+		t.Fatal(err)
+	}
+	client.reader = bufio.NewReaderSize(client.tls, 4096)
+	return client
+}
+
+func (c *rawClient) sendKeyMethodAndPush(t *testing.T, network string) {
+	t.Helper()
+	request := make([]byte, 5+48+32+32)
+	request[4] = 2
+	if _, err := rand.Read(request[5:]); err != nil {
+		t.Fatal(err)
+	}
+	proto := "TCPv4_CLIENT"
+	if network == "udp" {
+		proto = "UDPv4"
+	}
+	options := "V4,dev-type tun,link-mtu 1555,tun-mtu 1500,proto " + proto +
+		",cipher AES-256-GCM,auth SHA1,keysize 256,key-method 2,tls-client"
+	for _, value := range []string{options, "", "", "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM\n"} {
+		if value == "" {
+			request = binary.BigEndian.AppendUint16(request, 0)
+			continue
+		}
+		request = binary.BigEndian.AppendUint16(request, uint16(len(value)+1))
+		request = append(request, value...)
+		request = append(request, 0)
+	}
+	if _, err := c.tls.Write(request); err != nil {
+		t.Fatal(err)
+	}
+	header := make([]byte, 5+64)
+	if _, err := io.ReadFull(c.reader, header); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(header[:5], []byte{0, 0, 0, 0, 2}) {
+		t.Fatalf("server key method header = %x", header[:5])
+	}
+	for range 4 {
+		var length [2]byte
+		if _, err := io.ReadFull(c.reader, length[:]); err != nil {
+			t.Fatal(err)
+		}
+		n := int(binary.BigEndian.Uint16(length[:]))
+		if n > 4096 {
+			t.Fatalf("server key method field length = %d", n)
+		}
+		if n != 0 {
+			if _, err := io.CopyN(io.Discard, c.reader, int64(n)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := c.tls.Write([]byte("PUSH_REQUEST\x00")); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		message, err := c.reader.ReadSlice(0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.HasPrefix(message, []byte("PUSH_REPLY")) {
+			state := c.tls.ConnectionState()
+			keys, err := crypt.ExportDataKeys(state.ExportKeyingMaterial, crypt.AES256GCM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.channel, err = data.NewChannel(0, network == "udp", keys)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return
+		}
+	}
+}
+
+func (c *rawClient) sendPacket(t *testing.T, packet []byte) {
+	t.Helper()
+	frame, err := c.channel.Seal(packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.raw.WritePacket(t.Context(), frame); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}
+
+func TestBlockedTLSServerClosesCleanlyAtKM2AndPush(t *testing.T) {
+	for _, stage := range []string{"km2", "push"} {
+		for _, network := range []string{"tcp", "udp"} {
+			t.Run(stage+"/"+network, func(t *testing.T) {
+				pki := testPKI(t)
+				server, port, device, _ := startTestServer(t, network, testServerConfig(t, pki))
+				done := make(chan error, 1)
+				go func() { done <- server.Start(t.Context(), device) }()
+				client := dialRawClient(t, network, port, pki)
+				defer client.close()
+				if stage == "push" {
+					// Write key-method request and consume the server reply,
+					// then stop before PUSH_REQUEST so the server blocks there.
+					request := make([]byte, 5+48+32+32)
+					request[4] = 2
+					if _, err := rand.Read(request[5:]); err != nil {
+						t.Fatal(err)
+					}
+					options := "V4,dev-type tun,link-mtu 1555,tun-mtu 1500,proto UDPv4,cipher AES-256-GCM,auth SHA1,keysize 256,key-method 2,tls-client"
+					for _, value := range []string{options, "", "", "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM\n"} {
+						if value == "" {
+							request = binary.BigEndian.AppendUint16(request, 0)
+						} else {
+							request = binary.BigEndian.AppendUint16(request, uint16(len(value)+1))
+							request = append(request, value...)
+							request = append(request, 0)
+						}
+					}
+					if _, err := client.tls.Write(request); err != nil {
+						t.Fatal(err)
+					}
+					header := make([]byte, 5+64)
+					if _, err := io.ReadFull(client.reader, header); err != nil {
+						t.Fatal(err)
+					}
+					for range 4 {
+						var length [2]byte
+						if _, err := io.ReadFull(client.reader, length[:]); err != nil {
+							t.Fatal(err)
+						}
+						n := int(binary.BigEndian.Uint16(length[:]))
+						if _, err := io.CopyN(io.Discard, client.reader, int64(n)); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if err := server.Close(); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case err := <-done:
+					if !errors.Is(err, ErrClosed) {
+						t.Fatalf("Stop while blocked at %s = %v", stage, err)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatalf("server did not close while blocked at %s", stage)
+				}
+				if device.closes.Load() != 0 {
+					t.Fatal("server closed borrowed tunnel")
+				}
+			})
+		}
+	}
+}
+
+func TestServerClosesOnMatchedSoftResetWithoutRekey(t *testing.T) {
+	pki := testPKI(t)
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			server, port, device, serverApp := startTestServer(t, network, testServerConfig(t, pki))
+			done := make(chan error, 1)
+			go func() { done <- server.Start(t.Context(), device) }()
+			client := dialRawClient(t, network, port, pki)
+			defer client.close()
+			client.sendKeyMethodAndPush(t, network)
+			client.sendPacket(t, ipv4Packet("10.49.0.2", "10.49.0.1", []byte("ready")))
+			readCtx, readCancel := context.WithTimeout(t.Context(), 2*time.Second)
+			buf := make([]byte, 2048)
+			if _, err := serverApp.ReadPacket(readCtx, buf); err != nil {
+				t.Fatal(err)
+			}
+			readCancel()
+			packet := wire.ControlPacket{
+				Header: wire.Header{Opcode: wire.SoftReset, KeyID: 1},
+				Sender: client.local, ID: 0,
+			}
+			prefix, err := packet.AppendPrefix(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := packet.AppendBody(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := client.raw.WritePacket(t.Context(), append(prefix, body...)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrRekeyUnsupported) {
+					t.Fatalf("soft reset result = %v", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("server did not reject soft reset")
+			}
+		})
+	}
+}
+
+// stallConn blocks TCP writes for DATA_V2 frames until a deadline or release.
+type stallConn struct {
+	net.Conn
+	entered  chan struct{}
+	once     sync.Once
+	release  chan struct{}
+	closed   chan struct{}
+	mu       sync.Mutex
+	deadline time.Time
+	changed  chan struct{}
+}
+
+type stallListener struct {
+	net.Listener
+	conn *stallConn
+}
+
+func (l *stallListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.conn = &stallConn{
+		Conn: conn, entered: make(chan struct{}), release: make(chan struct{}),
+		closed: make(chan struct{}), changed: make(chan struct{}),
+	}
+	return l.conn, nil
+}
+
+func (c *stallConn) Write(packet []byte) (int, error) {
+	if len(packet) >= 3 && wire.Opcode(packet[2]>>3) == wire.DataV2 {
+		c.once.Do(func() { close(c.entered) })
+		for {
+			c.mu.Lock()
+			deadline, changed := c.deadline, c.changed
+			c.mu.Unlock()
+			var timer *time.Timer
+			var expired <-chan time.Time
+			if !deadline.IsZero() {
+				delay := time.Until(deadline)
+				if delay <= 0 {
+					return 0, osErrDeadline
+				}
+				timer = time.NewTimer(delay)
+				expired = timer.C
+			}
+			select {
+			case <-c.release:
+				if timer != nil {
+					timer.Stop()
+				}
+				return c.Conn.Write(packet)
+			case <-c.closed:
+				if timer != nil {
+					timer.Stop()
+				}
+				return 0, net.ErrClosed
+			case <-changed:
+			case <-expired:
+				return 0, osErrDeadline
+			}
+			if timer != nil {
+				timer.Stop()
+			}
+		}
+	}
+	return c.Conn.Write(packet)
+}
+
+var osErrDeadline = deadlineError{}
+
+type deadlineError struct{}
+
+func (deadlineError) Error() string   { return "i/o timeout" }
+func (deadlineError) Timeout() bool   { return true }
+func (deadlineError) Temporary() bool { return true }
+
+func (c *stallConn) Close() error {
+	select {
+	case <-c.closed:
+	default:
+		close(c.closed)
+	}
+	return c.Conn.Close()
+}
+
+func (c *stallConn) SetWriteDeadline(deadline time.Time) error {
+	c.mu.Lock()
+	c.deadline = deadline
+	close(c.changed)
+	c.changed = make(chan struct{})
+	c.mu.Unlock()
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func TestStalledWriteTimesOutAndDeadPeerExpiresUnderBackpressure(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		writeDeadline time.Duration
+		pingTimeout   time.Duration
+		want          error
+	}{
+		{"write_timeout", 200 * time.Millisecond, time.Hour, context.DeadlineExceeded},
+		{"dead_peer", time.Hour, time.Second, ErrPeerTimeout},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pki := testPKI(t)
+			base, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			listener := &stallListener{Listener: base}
+			server, err := NewTCP(testServerConfig(t, pki), listener)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server.writeDeadline = tc.writeDeadline
+			server.pingTimeout = tc.pingTimeout
+			server.pingInterval = 10 * time.Second
+			deviceRaw, serverApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
+			defer deviceRaw.Close()
+			defer serverApp.Close()
+			device := &countedTunnel{PacketConn: deviceRaw}
+			t.Cleanup(func() { server.Close() })
+			done := make(chan error, 1)
+			go func() { done <- server.Start(t.Context(), device) }()
+			client := dialRawClient(t, "tcp", uint16(base.Addr().(*net.TCPAddr).Port), pki)
+			defer client.close()
+			client.sendKeyMethodAndPush(t, "tcp")
+			if listener.conn == nil {
+				t.Fatal("missing accepted connection")
+			}
+			// Confirm the data plane is active before stalling outbound writes.
+			client.sendPacket(t, ipv4Packet("10.49.0.2", "10.49.0.1", []byte("ready")))
+			readCtx, readCancel := context.WithTimeout(t.Context(), 2*time.Second)
+			buf := make([]byte, 2048)
+			if _, err := serverApp.ReadPacket(readCtx, buf); err != nil {
+				t.Fatal(err)
+			}
+			readCancel()
+			if err := serverApp.WritePacket(t.Context(), ipv4Packet("10.49.0.1", "10.49.0.2", []byte("stall"))); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-listener.conn.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("server write did not reach the stalled connection")
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("server terminal = %v, want %v", err, tc.want)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("server did not terminate under blocked write")
+			}
+			if device.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+	}
+}
+
+type blockingTunnel struct {
+	readEntered  chan struct{}
+	writeEntered chan struct{}
+	device       tunnel.PacketConn
+	readOnce     sync.Once
+	writeOnce    sync.Once
+	closes       atomic.Int32
+}
+
+func (t *blockingTunnel) ReadPacket(ctx context.Context, dst []byte) (int, error) {
+	if t.device != nil {
+		return t.device.ReadPacket(ctx, dst)
+	}
+	t.readOnce.Do(func() { close(t.readEntered) })
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (t *blockingTunnel) WritePacket(ctx context.Context, packet []byte) error {
+	t.writeOnce.Do(func() { close(t.writeEntered) })
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (t *blockingTunnel) Close() error {
+	t.closes.Add(1)
+	if t.device != nil {
+		return t.device.Close()
+	}
+	return nil
+}
+
+func TestBlockedBorrowedTunnelReadAndWriteClosePromptly(t *testing.T) {
+	for _, blocked := range []string{"read", "write"} {
+		t.Run(blocked, func(t *testing.T) {
+			pki := testPKI(t)
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, err := NewTCP(testServerConfig(t, pki), listener)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { server.Close() })
+			var device *blockingTunnel
+			if blocked == "write" {
+				raw, peer := testkit.PacketPipe(8, transport.DefaultPacketSize)
+				t.Cleanup(func() { _ = raw.Close(); _ = peer.Close() })
+				device = &blockingTunnel{writeEntered: make(chan struct{}), device: raw}
+			} else {
+				device = &blockingTunnel{readEntered: make(chan struct{})}
+			}
+			done := make(chan error, 1)
+			go func() { done <- server.Start(t.Context(), device) }()
+			c, err := client.New(testClientConfig(pki, "tcp", uint16(listener.Addr().(*net.TCPAddr).Port)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			if err := c.Connect(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			clientDevice, clientApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
+			defer clientDevice.Close()
+			defer clientApp.Close()
+			runCtx, runCancel := context.WithCancel(t.Context())
+			defer runCancel()
+			go func() { _ = c.Run(runCtx, clientDevice) }()
+			if blocked == "write" {
+				if err := clientApp.WritePacket(t.Context(), ipv4Packet("10.49.0.2", "10.49.0.1", []byte("block"))); err != nil {
+					t.Fatal(err)
+				}
+				wait := device.writeEntered
+				select {
+				case <-wait:
+				case <-time.After(2 * time.Second):
+					t.Fatal("tunnel write did not block")
+				}
+			} else {
+				select {
+				case <-device.readEntered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("tunnel read did not block")
+				}
+			}
+			if err := server.Close(); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case err := <-done:
+				if !errors.Is(err, ErrClosed) {
+					t.Fatalf("server shutdown = %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("Close did not unblock borrowed tunnel operation")
+			}
+			if device.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+	}
+}

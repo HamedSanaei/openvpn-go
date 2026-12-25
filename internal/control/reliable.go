@@ -284,19 +284,7 @@ func (d *driver) receive(ctx context.Context, raw []byte) error {
 	if d.splitReset && d.recvID == 1 && p.Opcode == wire.ServerReset && p.ID == 0 && len(p.Payload) == 0 {
 		return d.echoSplitReset(ctx)
 	}
-	if p.ID < d.recvID {
-		if d.recvID-p.ID <= windowSize {
-			return d.queueACK(ctx, p.ID)
-		}
-		return nil
-	}
-	if p.ID == math.MaxUint32 || p.ID-d.recvID >= windowSize {
-		return nil
-	}
-	if _, found := d.rx[p.ID]; !found {
-		d.rx[p.ID] = p.Payload
-	}
-	return d.queueACK(ctx, p.ID)
+	return d.receiveReliable(ctx, p)
 }
 
 // receiveServer drives the inbound role. The initial client reset is retained
@@ -348,13 +336,19 @@ func (d *driver) receiveServer(ctx context.Context, raw []byte) error {
 	if p.Opcode == wire.ACK {
 		return nil
 	}
-	if p.ID == math.MaxUint32 || p.ID-d.recvID >= windowSize {
-		return nil
-	}
+	return d.receiveReliable(ctx, p)
+}
+
+// receiveReliable applies the common post-validation ordering, duplicate and
+// ACK rules for a reliable payload packet.
+func (d *driver) receiveReliable(ctx context.Context, p wire.ControlPacket) error {
 	if p.ID < d.recvID {
 		if d.recvID-p.ID <= windowSize {
 			return d.queueACK(ctx, p.ID)
 		}
+		return nil
+	}
+	if p.ID == math.MaxUint32 || p.ID-d.recvID >= windowSize {
 		return nil
 	}
 	if _, found := d.rx[p.ID]; !found {

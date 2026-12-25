@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -68,6 +69,20 @@ func TestNativeServerOpenVPN(t *testing.T) {
 	}
 }
 
+func nativeClientProfile(trust, identity testkit.PKI, network string, port uint16, device, tlsVersion, cipher string) string {
+	proto := "tcp4-client"
+	if network == "udp" {
+		proto = "udp4"
+	}
+	profile := fmt.Sprintf("client\ndev %s\nproto %s\nremote 127.0.0.1 %d\n"+
+		"remote-cert-tls server\nverify-x509-name %s name\n"+
+		"tls-version-min %s\ntls-version-max %s\ndata-ciphers %s\nauth SHA1\nnobind\n",
+		device, proto, port, testkit.TestServerName, tlsVersion, tlsVersion, cipher)
+	return profile + profileSection("ca", trust.CA) +
+		profileSection("cert", identity.Client.Certificate) +
+		profileSection("key", identity.Client.PrivateKey)
+}
+
 func testNativeServerCase(t *testing.T, peer string, pki testkit.PKI, network, tlsVersion, cipher, device string) {
 	t.Helper()
 	cfg := nativeServerConfig(t, pki)
@@ -103,15 +118,7 @@ func testNativeServerCase(t *testing.T, peer string, pki testkit.PKI, network, t
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.Start(serverCtx, serverDevice) }()
 
-	proto := "tcp4-client"
-	if network == "udp" {
-		proto = "udp4"
-	}
-	profile := fmt.Sprintf("client\ndev %s\nproto %s\nremote 127.0.0.1 %d\n"+
-		"remote-cert-tls server\nverify-x509-name %s name\n"+
-		"tls-version-min %s\ntls-version-max %s\ndata-ciphers %s\nauth SHA1\nnobind\n",
-		device, proto, port, testkit.TestServerName, tlsVersion, tlsVersion, cipher)
-	profile += profilePKI(pki)
+	profile := nativeClientProfile(pki, pki, network, port, device, tlsVersion, cipher)
 	file := filepath.Join(t.TempDir(), "native-client.ovpn")
 	if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
 		t.Fatal(err)
@@ -214,5 +221,127 @@ func testNativeServerCase(t *testing.T, peer string, pki testkit.PKI, network, t
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Go server did not shut down")
+	}
+}
+
+func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
+	peer := interopPeer(t)
+	version := os.Getenv("OPENVPN_INTEROP_VERSION")
+	if version == "" {
+		version = "2.6.23"
+	}
+	t.Logf("reference client %s", version)
+	pki := testkit.NewPKI(t)
+	other := testkit.NewPKI(t)
+	for i, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			cfg := nativeServerConfig(t, pki)
+			var server *openserver.Server
+			var port uint16
+			if network == "tcp" {
+				listener, err := net.Listen("tcp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				port = uint16(listener.Addr().(*net.TCPAddr).Port)
+				server, err = openserver.NewTCP(cfg, listener)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				port = uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+				server, err = openserver.NewUDP(cfg, socket)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Cleanup(func() { server.Close() })
+			serverDevice, serverApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
+			t.Cleanup(func() { serverDevice.Close() })
+			t.Cleanup(func() { serverApp.Close() })
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			serverDone := make(chan error, 1)
+			go func() { serverDone <- server.Start(ctx, serverDevice) }()
+			device := fmt.Sprintf("tunbad%02d", i)
+			profile := nativeClientProfile(pki, other, network, port, device, "1.3", "AES-256-GCM")
+			file := filepath.Join(t.TempDir(), "untrusted-client.ovpn")
+			if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
+				t.Fatal(err)
+			}
+			log, err := os.CreateTemp(t.TempDir(), "untrusted-client-log-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer log.Close()
+			clientCtx, clientCancel := context.WithTimeout(ctx, 6*time.Second)
+			defer clientCancel()
+			cmd := exec.CommandContext(clientCtx, peer, "--config", file,
+				"--disable-dco", "--ifconfig-noexec", "--route-noexec",
+				"--connect-retry-max", "1", "--connect-retry", "1", "1", "--verb", "4")
+			cmd.Stdout, cmd.Stderr = log, log
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			rejected := false
+			deadline := time.Now().Add(6 * time.Second)
+			for time.Now().Before(deadline) {
+				raw, _ := os.ReadFile(log.Name())
+				if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
+					t.Fatalf("untrusted client connected:\n%s", raw)
+				}
+				if bytes.Contains(raw, []byte("fatal SSL alert")) ||
+					bytes.Contains(raw, []byte("TLS Error")) ||
+					bytes.Contains(raw, []byte("Exiting due to fatal error")) {
+					rejected = true
+					break
+				}
+				select {
+				case err := <-done:
+					raw, _ = os.ReadFile(log.Name())
+					if err == nil {
+						t.Fatalf("untrusted client exited successfully:\n%s", raw)
+					}
+					if !bytes.Contains(raw, []byte("fatal SSL alert")) &&
+						!bytes.Contains(raw, []byte("TLS Error")) &&
+						!bytes.Contains(raw, []byte("Exiting due to fatal error")) {
+						t.Fatalf("untrusted client exited without TLS rejection:\n%s", raw)
+					}
+					rejected = true
+				default:
+				}
+				if rejected {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if !rejected {
+				raw, _ := os.ReadFile(log.Name())
+				t.Fatalf("untrusted client did not fail promptly:\n%s", raw)
+			}
+			clientCancel()
+			<-done
+			select {
+			case err := <-serverDone:
+				t.Fatalf("server terminated while rejecting untrusted client: %v", err)
+			default:
+			}
+			cancel()
+			select {
+			case err := <-serverDone:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("server shutdown = %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("server did not cancel")
+			}
+			_ = exec.Command("ip", "link", "del", "dev", device).Run()
+		})
 	}
 }

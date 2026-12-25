@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -85,7 +86,11 @@ func TestConstructorValidationAndOwnership(t *testing.T) {
 		}
 		cfg := valid
 		cfg.ClientCAs = goodPool
-		if _, err := NewTCP(cfg, newCountedListener(t)); err != nil {
+		server, err := NewTCP(cfg, newCountedListener(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := server.Close(); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -155,7 +160,11 @@ func TestLifecycleCancellationAndSingleStart(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- server.Start(ctx, device) }()
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-listener.ready:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start did not enter Accept")
+	}
 	if err := server.Start(t.Context(), device); !errors.Is(err, ErrStarted) {
 		t.Fatalf("concurrent Start = %v", err)
 	}
@@ -252,55 +261,144 @@ func TestCloseDuringAdmissionStalledTCPAndUDP(t *testing.T) {
 	}
 }
 
-func TestFailedTLSAdmissionAllowsNextCandidate(t *testing.T) {
+func startTestServer(t *testing.T, network string, cfg Config) (*Server, uint16, *countedTunnel, tunnel.PacketConn) {
+	t.Helper()
+	var server *Server
+	var port uint16
+	var err error
+	if network == "tcp" {
+		listener, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		port = uint16(listener.Addr().(*net.TCPAddr).Port)
+		server, err = NewTCP(cfg, listener)
+	} else {
+		socket, listenErr := net.ListenPacket("udp4", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatal(listenErr)
+		}
+		port = uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+		server, err = NewUDP(cfg, socket)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	deviceRaw, app := testkit.PacketPipe(8, transport.DefaultPacketSize)
+	t.Cleanup(func() {
+		_ = deviceRaw.Close()
+		_ = app.Close()
+	})
+	device := &countedTunnel{PacketConn: deviceRaw}
+	t.Cleanup(func() { server.Close() })
+	return server, port, device, app
+}
+
+func TestServerRejectsUnauthorizedTLSAndAcceptsNextCandidate(t *testing.T) {
 	pki := testPKI(t)
 	other := testPKI(t)
-	cfg := testServerConfig(t, pki)
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	server, err := NewTCP(cfg, listener)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer server.Close()
-	device := testkitPacketPipeDevice(t)
-	defer device.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() { done <- server.Start(ctx, device) }()
+	expired := testkit.NewPKIWithClient(t, func(c *x509.Certificate) {
+		c.NotBefore = time.Now().Add(-2 * time.Hour)
+		c.NotAfter = time.Now().Add(-time.Hour)
+	})
+	serverEKU := testkit.NewPKIWithClient(t, func(c *x509.Certificate) {
+		c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+	})
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			server, port, device, serverApp := startTestServer(t, network, testServerConfig(t, pki))
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- server.Start(ctx, device) }()
 
-	badCfg := testClientConfig(pki, "tcp", uint16(listener.Addr().(*net.TCPAddr).Port))
-	badCfg.TLS.CA = other.CA
-	badCfg.HandshakeTimeout = 2 * time.Second
-	badClient, err := client.New(badCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := badClient.Connect(t.Context()); err == nil {
-		t.Fatal("wrong-CA client was accepted")
-	}
-	_ = badClient.Close()
-	goodCfg := testClientConfig(pki, "tcp", uint16(listener.Addr().(*net.TCPAddr).Port))
-	good, err := client.New(goodCfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer good.Close()
-	if err := good.Connect(t.Context()); err != nil {
-		t.Fatalf("valid candidate after failed admission: %v", err)
-	}
-	cancel()
-	if err := <-done; err == nil {
-		t.Fatal("Start returned nil")
+			cases := []struct {
+				name string
+				edit func(*client.Config)
+			}{
+				{"wrong_client_ca", func(c *client.Config) {
+					c.TLS.CA, c.TLS.Certificate, c.TLS.PrivateKey = pki.CA, other.Client.Certificate, other.Client.PrivateKey
+				}},
+				{"no_client_certificate", func(c *client.Config) {
+					c.TLS.Certificate, c.TLS.PrivateKey = nil, nil
+					c.TLS.AllowPasswordOnly = true
+					c.Credentials = &client.Credentials{Username: "test", Password: "test"}
+				}},
+				{"expired_client_certificate", func(c *client.Config) {
+					c.TLS.CA, c.TLS.Certificate, c.TLS.PrivateKey = pki.CA, expired.Client.Certificate, expired.Client.PrivateKey
+				}},
+				{"server_only_client_eku", func(c *client.Config) {
+					c.TLS.CA, c.TLS.Certificate, c.TLS.PrivateKey = pki.CA, serverEKU.Client.Certificate, serverEKU.Client.PrivateKey
+				}},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					cfg := testClientConfig(pki, network, port)
+					cfg.HandshakeTimeout = 2 * time.Second
+					tc.edit(&cfg)
+					bad, err := client.New(cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					err = bad.Connect(t.Context())
+					var typed *client.Error
+					if !errors.As(err, &typed) {
+						t.Fatalf("unauthorized client error = %v, want typed rejection", err)
+					}
+					allowed := typed.Code == client.CodeProtocol || typed.Code == client.CodeNetwork ||
+						network == "udp" && typed.Code == client.CodeTimeout
+					if !allowed {
+						t.Fatalf("unauthorized client error = %v, want TLS rejection", err)
+					}
+					if _, ok := bad.ControlInfo(); ok {
+						t.Fatal("unauthorized client published control info")
+					}
+					if _, ok := bad.ActiveEndpoint(); ok {
+						t.Fatal("unauthorized client published an active endpoint")
+					}
+					_ = bad.Close()
+					if device.closes.Load() != 0 {
+						t.Fatal("server closed borrowed tunnel on rejected admission")
+					}
+				})
+			}
+
+			good, err := client.New(testClientConfig(pki, network, port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer good.Close()
+			if err := good.Connect(t.Context()); err != nil {
+				t.Fatalf("valid candidate after rejected admissions: %v", err)
+			}
+			clientDevice, clientApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
+			defer clientDevice.Close()
+			defer clientApp.Close()
+			runCtx, runCancel := context.WithCancel(ctx)
+			defer runCancel()
+			go func() { _ = good.Run(runCtx, clientDevice) }()
+			if err := clientApp.WritePacket(t.Context(), ipv4Packet("10.49.0.2", "10.49.0.1", []byte("accepted"))); err != nil {
+				t.Fatal(err)
+			}
+			readCtx, readCancel := context.WithTimeout(t.Context(), 3*time.Second)
+			buf := make([]byte, 2048)
+			n, err := serverApp.ReadPacket(readCtx, buf)
+			readCancel()
+			if err != nil || string(buf[20:n]) != "accepted" {
+				t.Fatalf("good candidate forwarding = %d %v", n, err)
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
+			}
+		})
 	}
 }
 
 type countedListener struct {
 	net.Listener
 	closes atomic.Int32
+	ready  chan struct{}
+	once   sync.Once
 }
 
 func newCountedListener(t *testing.T) *countedListener {
@@ -309,7 +407,14 @@ func newCountedListener(t *testing.T) *countedListener {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &countedListener{Listener: listener}
+	c := &countedListener{Listener: listener, ready: make(chan struct{})}
+	t.Cleanup(func() { _ = listener.Close() })
+	return c
+}
+
+func (l *countedListener) Accept() (net.Conn, error) {
+	l.once.Do(func() { close(l.ready) })
+	return l.Listener.Accept()
 }
 
 func (l *countedListener) Close() error {

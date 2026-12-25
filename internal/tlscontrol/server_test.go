@@ -168,3 +168,31 @@ func TestServerKeyMethodFieldEncoding(t *testing.T) {
 		}
 	}
 }
+
+func TestServerTLSConfigSnapshotsCallerCertificateBytes(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	cert, err := tls.X509KeyPair(pki.Server.Certificate, pki.Server.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	block, _ := pem.Decode(pki.CA)
+	if block == nil {
+		t.Fatal("invalid test CA")
+	}
+	ca, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots.AddCert(ca)
+	cfg, err := ServerTLSConfig(cert, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := bytes.Clone(cert.Certificate[0])
+	cert.Certificate[0][0] ^= 0xff
+	if !bytes.Equal(cfg.Certificates[0].Certificate[0], original) ||
+		!bytes.Equal(cfg.Certificates[0].Leaf.Raw, original) {
+		t.Fatal("server TLS configuration retained caller-backed certificate bytes")
+	}
+}

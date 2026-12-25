@@ -171,8 +171,11 @@ socket. It uses plain outer control framing, key method 2 with TLS exporter
 keys, DATA_V2, fixed 1500-byte MTU, fixed keymethod/push timers (10/60 s)
 and a fixed client address. It intentionally rejects tls-auth, tls-crypt,
 tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password
-authentication, IPv6 tunnel addresses, floating and rekey. No production or
-multi-client claim is made.
+authentication, IPv6 tunnel addresses and floating; a matched soft-reset/rekey
+closes the session. Because plain outer control does not cryptographically
+authenticate soft resets, this check only matches session IDs (experimental
+A02; broader protection belongs to #234/#235). No production or multi-client
+claim is made.
 
 Local tests exercise constructor validation, exactly-once ownership, Close
 before/during Start, canceled admission, stalled TCP, pending UDP, failed TLS

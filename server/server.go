@@ -16,11 +16,11 @@ import (
 )
 
 const (
-	maxPacketSize = 16 * 1024
-	tunnelMTU     = 1500
-	pingInterval  = 10 * time.Second
-	pingTimeout   = 60 * time.Second
-	admissionTime = 15 * time.Second
+	tunnelMTU            = 1500
+	defaultPingInterval  = 10 * time.Second
+	defaultPingTimeout   = 60 * time.Second
+	defaultWriteDeadline = 5 * time.Second
+	admissionTime        = 15 * time.Second
 )
 
 var (
@@ -36,7 +36,9 @@ var (
 	// ErrPeerTimeout reports that authenticated peer traffic stopped within
 	// the bounded dead-peer interval.
 	ErrPeerTimeout = errors.New("OpenVPN server peer timed out")
-	// ErrRekeyUnsupported reports an authenticated rekey request in A02.
+	// ErrRekeyUnsupported reports a soft-reset/rekey request whose session ID
+	// matched in A02. Plain outer control does not cryptographically
+	// authenticate that reset; this experimental slice closes on it.
 	ErrRekeyUnsupported = errors.New("OpenVPN server rekey is not supported")
 )
 
@@ -65,6 +67,12 @@ type Server struct {
 	socket       net.PacketConn
 	closeOnce    sync.Once
 	transportErr error
+
+	// Fixed A02 timing defaults; package tests may shorten them without
+	// exposing tunable timeout configuration in the public contract.
+	pingInterval  time.Duration
+	pingTimeout   time.Duration
+	writeDeadline time.Duration
 }
 
 // NewTCP validates cfg and takes ownership of listener on success.
@@ -105,6 +113,7 @@ func newServer(cfg Config, network string) (*Server, error) {
 	return &Server{
 		state: stateIdle, done: make(chan struct{}), tlsConfig: tlsConfig,
 		network: network, gateway: gateway, clientIP: clientIP, prefix: prefix,
+		pingInterval: defaultPingInterval, pingTimeout: defaultPingTimeout, writeDeadline: defaultWriteDeadline,
 	}, nil
 }
 
@@ -302,7 +311,7 @@ func (s *Server) serverOptions(network string) tlscontrol.ServerOptions {
 	return tlscontrol.ServerOptions{
 		TLS: s.tlsConfig, Network: network, Gateway: s.gateway, ClientIP: s.clientIP,
 		Prefix: s.prefix, PeerID: 0, TunnelMTU: tunnelMTU,
-		PingInterval: pingInterval, PingTimeout: pingTimeout,
+		PingInterval: s.pingInterval, PingTimeout: s.pingTimeout,
 	}
 }
 

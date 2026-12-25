@@ -60,11 +60,12 @@ func ServerTLSConfig(certificate tls.Certificate, clientCAs *x509.CertPool) (*tl
 		if len(der) == 0 {
 			return nil, ErrConfig
 		}
-		cert, err := x509.ParseCertificate(der)
+		owned := bytes.Clone(der)
+		cert, err := x509.ParseCertificate(owned)
 		if err != nil {
 			return nil, ErrConfig
 		}
-		parsed[i], chain[i] = cert, bytes.Clone(der)
+		parsed[i], chain[i] = cert, owned
 	}
 	leaf := parsed[0]
 	signer, ok := certificate.PrivateKey.(crypto.Signer)

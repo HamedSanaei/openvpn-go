@@ -99,7 +99,7 @@ The project does **not** claim a production capacity number until the 24h/72h so
 
 ## Explicit non-goals for the first release
 
-- Production or multi-client OpenVPN server implementation. The `server` package is an experimental single-session A02 slice (TCP or UDP, plain outer control, mutual TLS 1.2/1.3, exporter keys, DATA_V2, one fixed IPv4 client). tls-auth, tls-crypt, tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password authentication, IPv6 tunnel addresses, floating and rekey are rejected or closed safely. Its fixed admission window is 15 seconds, MTU is 1500 bytes, and keepalive intervals are 10/60 seconds.
+- Production or multi-client OpenVPN server implementation. The `server` package is an experimental single-session A02 slice (TCP or UDP, plain outer control, mutual TLS 1.2/1.3, exporter keys, DATA_V2, one fixed IPv4 client). tls-auth, tls-crypt, tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password authentication, IPv6 tunnel addresses and floating are rejected. Soft-reset/rekey requests close the session; because outer control framing is plain in A02, a soft-reset match uses session IDs and is not cryptographically authenticated (see #234/#235). Its fixed admission window is 15 seconds, MTU is 1500 bytes, write deadline is 5 seconds and keepalive intervals are 10/60 seconds.
 - TAP / layer-2 bridging.
 - Legacy compression.
 - Weak or obsolete non-AEAD data ciphers.

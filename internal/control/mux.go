@@ -67,16 +67,18 @@ type Mux struct {
 	drops     muxDropCounters
 	resets    chan Reset
 
-	mu      sync.Mutex
-	lanes   [8]*lane
-	local   wire.SessionID
-	peer    wire.SessionID
-	expect  uint8
-	txKey   uint8
-	ackLane *lane // Previous UDP lane can finish ACKs until the next reset is received.
-	readErr error
-	server  bool
-	initial chan *Stream
+	mu             sync.Mutex
+	lanes          [8]*lane
+	local          wire.SessionID
+	peer           wire.SessionID
+	expect         uint8
+	txKey          uint8
+	ackLane        *lane // Previous UDP lane can finish ACKs until the next reset is received.
+	readErr        error
+	server         bool
+	initial        chan *Stream
+	serverAccepted bool
+	serverStream   *Stream
 }
 
 type Reset struct {
@@ -158,6 +160,7 @@ func (m *Mux) AcceptInitial(ctx context.Context) (*Stream, error) {
 	select {
 	case stream := <-m.initial:
 		if err := stream.WaitReady(ctx); err != nil {
+			stream.Close()
 			return nil, err
 		}
 		return stream, nil
@@ -257,6 +260,19 @@ func (m *Mux) Done() <-chan struct{} { return m.done }
 func (m *Mux) Close() {
 	m.cancel()
 	<-m.done
+	m.mu.Lock()
+	stream := m.serverStream
+	m.mu.Unlock()
+	if stream != nil {
+		stream.Close()
+	}
+	for {
+		select {
+		case <-m.initial:
+		default:
+			return
+		}
+	}
 }
 
 func (m *Mux) Write(ctx context.Context, packet []byte) error {
@@ -371,6 +387,12 @@ func (m *Mux) read() {
 }
 
 func (m *Mux) acceptServerReset(packet []byte) {
+	m.mu.Lock()
+	accepted := m.serverAccepted
+	m.mu.Unlock()
+	if accepted {
+		return
+	}
 	p, counter, timestamp, err := m.protection.open(packet)
 	if err != nil || !validServerReset(p) || !m.protection.accept(counter, timestamp) {
 		return
@@ -383,10 +405,20 @@ func (m *Mux) acceptServerReset(packet []byte) {
 		m.cancel()
 		return
 	}
+	m.mu.Lock()
+	if m.serverAccepted {
+		m.mu.Unlock()
+		return
+	}
+	m.serverAccepted = true
+	m.mu.Unlock()
 	stream, err := m.start(0, local, p.Sender, bytes.Clone(packet), true)
 	if err != nil {
 		return
 	}
+	m.mu.Lock()
+	m.serverStream = stream
+	m.mu.Unlock()
 	select {
 	case m.initial <- stream:
 	default:

@@ -3,14 +3,13 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/control"
-	"github.com/hamedsanaei/openvpn-go/internal/data"
-	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/internal/wire"
 	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
@@ -47,12 +46,17 @@ func (d *udpDispatcher) start() { go d.readLoop() }
 
 func (d *udpDispatcher) readLoop() {
 	defer close(d.done)
-	buffer := make([]byte, d.limit+1)
+	// A full datagram buffer avoids platform-dependent UDP truncation
+	// reporting; the configured logical limit is enforced below.
+	buffer := make([]byte, transport.MaxPacketSize+1)
 	for d.ctx.Err() == nil {
 		n, remote, err := d.socket.ReadFrom(buffer)
 		if err != nil {
 			if d.ctx.Err() != nil {
 				return
+			}
+			if errors.Is(err, io.ErrShortBuffer) || errors.Is(err, transport.ErrPacketTooLarge) {
+				continue // wrapper-reported local datagram truncation
 			}
 			select {
 			case d.errs <- err:
@@ -172,32 +176,24 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 	if err := p.ready(ctx); err != nil {
 		return err
 	}
-	var reset func() error
-	var stop func() bool
-	var done chan struct{}
-	if deadlineConn, ok := p.dispatcher.socket.(interface{ SetWriteDeadline(time.Time) error }); ok {
-		if deadline, has := ctx.Deadline(); has {
-			if err := deadlineConn.SetWriteDeadline(deadline); err != nil {
-				return err
-			}
-		} else if err := deadlineConn.SetWriteDeadline(time.Time{}); err != nil {
+	if deadline, has := ctx.Deadline(); has {
+		if err := p.dispatcher.socket.SetWriteDeadline(deadline); err != nil {
 			return err
 		}
-		done = make(chan struct{})
-		stop = context.AfterFunc(ctx, func() {
-			defer close(done)
-			_ = deadlineConn.SetWriteDeadline(time.Now())
-		})
-		reset = func() error { return deadlineConn.SetWriteDeadline(time.Time{}) }
+	} else if err := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err != nil {
+		return err
 	}
-	_, err := p.dispatcher.socket.WriteTo(packet, p.remote)
-	if stop != nil {
-		if !stop() {
-			<-done
-		}
-		if resetErr := reset(); err == nil && resetErr != nil {
-			err = resetErr
-		}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = p.dispatcher.socket.SetWriteDeadline(time.Now())
+	})
+	n, err := p.dispatcher.socket.WriteTo(packet, p.remote)
+	if !stop() {
+		<-done
+	}
+	if resetErr := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err == nil && resetErr != nil {
+		err = resetErr
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -207,6 +203,9 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 			return p.dispatcher.ctx.Err()
 		}
 		return err
+	}
+	if n != len(packet) {
+		return io.ErrShortWrite
 	}
 	return nil
 }
@@ -277,7 +276,7 @@ func validInitialDatagram(packet []byte) bool {
 
 func (s *Server) serveUDP(runCtx, parentCtx, admissionCtx context.Context, packets tunnel.PacketConn) error {
 	dispatcherCtx, cancelDispatcher := context.WithCancel(runCtx)
-	dispatcher := newUDPDispatcher(dispatcherCtx, s.socket, maxPacketSize)
+	dispatcher := newUDPDispatcher(dispatcherCtx, s.socket, transport.DefaultPacketSize)
 	dispatcher.start()
 	defer func() {
 		cancelDispatcher()
@@ -312,42 +311,5 @@ func (s *Server) serveUDP(runCtx, parentCtx, admissionCtx context.Context, packe
 }
 
 func (s *Server) handshakeUDP(ctx context.Context, peer *udpPeer) (*serverSession, error) {
-	mux, err := control.NewServerMux(peer, maxPacketSize, true, 0)
-	if err != nil {
-		_ = peer.Close()
-		return nil, err
-	}
-	var stream *control.Stream
-	opened := false
-	defer func() {
-		if !opened {
-			if stream != nil {
-				stream.Close()
-			}
-			mux.Close()
-			_ = peer.Close()
-		}
-	}()
-	stream, err = mux.AcceptInitial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	link, err := tlscontrol.EstablishServer(ctx, stream, s.serverOptions("udp"))
-	if err != nil {
-		return nil, err
-	}
-	keys, err := link.DataKeys()
-	if err != nil {
-		return nil, err
-	}
-	channel, err := data.NewChannel(link.Info.PeerID, true, keys)
-	if err != nil {
-		return nil, err
-	}
-	mux.Expect(stream, data.NextKeyID(channel.KeyID()))
-	opened = true
-	return &serverSession{
-		raw: peer, mux: mux, stream: stream, link: link, channel: channel,
-		info: link.Info, mtu: tunnelMTU, udp: true, udpErr: peer.dispatcher.errs,
-	}, nil
+	return s.handshake(ctx, peer, "udp", true, peer.dispatcher.errs)
 }
