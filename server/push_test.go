@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"net"
 	"net/netip"
 	"reflect"
@@ -47,6 +48,19 @@ func TestServerPushConfigValidationBeforeTransportOwnership(t *testing.T) {
 		{"route_for_disabled_family", func(c *Config) {
 			c.GatewayIPv6 = netip.Prefix{}
 			c.Routes = []tunnel.Route{{Destination: netip.MustParsePrefix("fd55::/48")}}
+		}},
+		{"ipv4_route_metric_over_int32", func(c *Config) {
+			c.Routes = []tunnel.Route{{
+				Destination: netip.MustParsePrefix("10.20.0.0/16"),
+				Metric:      math.MaxInt32 + 1, HasMetric: true,
+			}}
+		}},
+		{"ipv6_route_metric_over_int32", func(c *Config) {
+			c.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+			c.Routes = []tunnel.Route{{
+				Destination: netip.MustParsePrefix("fd55::/48"),
+				Metric:      math.MaxUint32, HasMetric: true,
+			}}
 		}},
 		{"redirect_without_family", func(c *Config) { c.RedirectIPv4 = false; c.RedirectIPv6 = true }},
 		{"invalid_dns_domain", func(c *Config) { c.DNS = tunnel.DNSConfig{Domain: "bad_domain"} }},
@@ -111,9 +125,13 @@ func TestServerPushConfigSnapshotAndTypedMetadataRoundTrip(t *testing.T) {
 	cfg.MaxSessions = 2
 	cfg.Routes = []tunnel.Route{
 		{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 11, HasMetric: true},
+		{Destination: netip.MustParsePrefix("10.21.0.0/16"), Metric: 0, HasMetric: true},
+		{Destination: netip.MustParsePrefix("10.22.0.0/16"), Metric: math.MaxInt32, HasMetric: true},
 		{Destination: netip.MustParsePrefix("192.0.2.0/24"), Gateway: netip.MustParseAddr("10.49.0.1")},
 		{Destination: netip.MustParsePrefix("0.0.0.0/0")},
 		{Destination: netip.MustParsePrefix("fd55::/48"), Gateway: netip.MustParseAddr("fd00:49::1"), Metric: 9, HasMetric: true},
+		{Destination: netip.MustParsePrefix("fd56::/48"), Metric: 13, HasMetric: true},
+		{Destination: netip.MustParsePrefix("fd57::/48")},
 		{Destination: netip.MustParsePrefix("::/0")},
 	}
 	cfg.DNS = tunnel.DNSConfig{
@@ -128,7 +146,13 @@ func TestServerPushConfigSnapshotAndTypedMetadataRoundTrip(t *testing.T) {
 	}
 	cfg.RedirectIPv4 = true
 	cfg.RedirectIPv6 = true
-	wantRoutes := append([]tunnel.Route(nil), cfg.Routes...)
+	wantRoutes, err := tlscontrol.NormalizeServerPushRoutes(cfg.Routes, cfg.GatewayIPv6.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wantRoutes[6].Gateway != netip.MustParseAddr("fd00:49::1") {
+		t.Fatalf("implicit IPv6 metric route not normalized: %+v", wantRoutes[6])
+	}
 	wantDNS := cfg.DNS.Clone()
 	wantDNS.Domain = "example.net"
 	wantDNS.SearchDomains = []string{"corp.example"}
@@ -186,10 +210,14 @@ func TestServerPushContinuationThroughGoClient(t *testing.T) {
 	for i := 0; i < 24; i++ {
 		var raw [16]byte
 		raw[0], raw[1], raw[7] = 0xfd, 0x55, byte(i+1)
-		routes = append(routes, tunnel.Route{
+		route := tunnel.Route{
 			Destination: netip.PrefixFrom(netip.AddrFrom16(raw), 64),
-			Gateway:     netip.MustParseAddr("fd00:49::1"),
-		})
+			Metric:      uint32(i + 1), HasMetric: true,
+		}
+		if i%2 == 0 {
+			route.Gateway = netip.MustParseAddr("fd00:49::1")
+		}
+		routes = append(routes, route)
 	}
 	cfg.Routes = routes
 	cfg.DNS = tunnel.DNSConfig{
@@ -204,9 +232,13 @@ func TestServerPushContinuationThroughGoClient(t *testing.T) {
 			ResolveDomains: []string{"corp.example"},
 		}},
 	}
-	normalizedRoutes, normalizedDNS, err := tlscontrol.ValidateServerPushOptions(
+	validatedRoutes, normalizedDNS, err := tlscontrol.ValidateServerPushOptions(
 		cfg.Routes, cfg.DNS, cfg.Gateway.IsValid(), cfg.GatewayIPv6.IsValid(),
 	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalizedRoutes, err := tlscontrol.NormalizeServerPushRoutes(validatedRoutes, cfg.GatewayIPv6.Addr())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +383,11 @@ func TestServerPushRekeyPreservesNegotiatedConfiguration(t *testing.T) {
 	pki := testPKI(t)
 	cfg := testServerConfig(t, pki)
 	cfg.RekeyInterval = 200 * time.Millisecond
-	cfg.Routes = []tunnel.Route{{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 4, HasMetric: true}}
+	cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+	cfg.Routes = []tunnel.Route{
+		{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 4, HasMetric: true},
+		{Destination: netip.MustParsePrefix("fd55::/48"), Metric: 6, HasMetric: true},
+	}
 	cfg.DNS = tunnel.DNSConfig{
 		Domain: "example.test",
 		Servers: []tunnel.DNSServer{{
@@ -376,6 +412,10 @@ func TestServerPushRekeyPreservesNegotiatedConfiguration(t *testing.T) {
 
 	rc := startRunningClient(t, testClientConfig(pki, "tcp", port))
 	wantRoutes := rc.info.Tunnel.Routes()
+	if len(wantRoutes) != 2 || wantRoutes[1].Gateway != netip.MustParseAddr("fd00:49::1") ||
+		wantRoutes[1].Metric != 6 || !wantRoutes[1].HasMetric {
+		t.Fatalf("implicit IPv6 metric route metadata = %+v", wantRoutes)
+	}
 	wantDNS := rc.info.Tunnel.DNS()
 	select {
 	case <-rekeyed:

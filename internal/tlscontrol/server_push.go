@@ -1,6 +1,7 @@
 package tlscontrol
 
 import (
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -41,7 +42,7 @@ func ValidateServerPushOptions(routes []tunnel.Route, dns tunnel.DNSConfig, hasI
 				return nil, tunnel.DNSConfig{}, ErrConfig
 			}
 		}
-		if !route.HasMetric && route.Metric != 0 {
+		if !route.HasMetric && route.Metric != 0 || route.HasMetric && route.Metric > math.MaxInt32 {
 			return nil, tunnel.DNSConfig{}, ErrConfig
 		}
 		destination := route.Destination.Masked()
@@ -62,6 +63,36 @@ func ValidateServerPushOptions(routes []tunnel.Route, dns tunnel.DNSConfig, hasI
 		return nil, tunnel.DNSConfig{}, err
 	}
 	return normalizedRoutes, normalizedDNS, nil
+}
+
+// NormalizeServerPushRoutes resolves an implicit gateway on a metric-bearing
+// IPv6 route to the assigned numeric IPv6 gateway. Stock OpenVPN IPv6 route
+// initialization does not understand the IPv4-only vpn_gateway token. Routes
+// without a metric keep an omitted gateway, IPv6 explicit gateways are
+// preserved, and IPv4 vpn_gateway encoding is unchanged.
+func NormalizeServerPushRoutes(routes []tunnel.Route, gatewayIPv6 netip.Addr) ([]tunnel.Route, error) {
+	normalized, _, err := normalizeServerPushRoutes(routes, gatewayIPv6)
+	return normalized, err
+}
+
+func normalizeServerPushRoutes(routes []tunnel.Route, gatewayIPv6 netip.Addr) ([]tunnel.Route, bool, error) {
+	var normalized []tunnel.Route
+	for i, route := range routes {
+		if route.Destination.Addr().Is4() || !route.HasMetric || route.Gateway.IsValid() {
+			continue
+		}
+		if !vpnAddress(gatewayIPv6, false) {
+			return nil, false, ErrConfig
+		}
+		if normalized == nil {
+			normalized = slices.Clone(routes)
+		}
+		normalized[i].Gateway = gatewayIPv6
+	}
+	if normalized == nil {
+		return routes, false, nil
+	}
+	return normalized, true, nil
 }
 
 func canonicalRoutePrefix(prefix netip.Prefix) bool {
@@ -183,7 +214,7 @@ func serverRedirectDirective(hasIPv4, hasIPv6, redirectIPv4, redirectIPv6 bool) 
 	}
 }
 
-func serverRouteDirective(route tunnel.Route) string {
+func serverRouteDirective(route tunnel.Route) (string, error) {
 	if route.Destination.Addr().Is4() {
 		mask := net.IP(net.CIDRMask(route.Destination.Bits(), 32)).String()
 		parts := []string{"route", route.Destination.Addr().String(), mask}
@@ -196,19 +227,21 @@ func serverRouteDirective(route tunnel.Route) string {
 		if route.HasMetric {
 			parts = append(parts, strconv.FormatUint(uint64(route.Metric), 10))
 		}
-		return strings.Join(parts, " ")
+		return strings.Join(parts, " "), nil
 	}
 	parts := []string{"route-ipv6", route.Destination.String()}
 	switch {
 	case route.Gateway.IsValid():
 		parts = append(parts, route.Gateway.String())
 	case route.HasMetric:
-		parts = append(parts, "vpn_gateway")
+		// Metric-bearing IPv6 routes require an explicit numeric gateway for
+		// stock OpenVPN. Callers must normalize via NormalizeServerPushRoutes.
+		return "", ErrConfig
 	}
 	if route.HasMetric {
 		parts = append(parts, strconv.FormatUint(uint64(route.Metric), 10))
 	}
-	return strings.Join(parts, " ")
+	return strings.Join(parts, " "), nil
 }
 
 func serverDNSDirectives(dns tunnel.DNSConfig) []string {
@@ -351,11 +384,15 @@ func ValidateServerPushBudget(routes []tunnel.Route, dns tunnel.DNSConfig, hasIP
 		synthetic.IPv4 = netip.Prefix{}
 	}
 	if hasIPv6 {
-		synthetic.IPv6 = netip.MustParsePrefix("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")
-		synthetic.IPv6Peer = netip.MustParseAddr("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe")
-		synthetic.GatewayIPv6 = netip.MustParseAddr("ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffd")
+		synthetic.IPv6 = netip.MustParsePrefix("fdfd:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128")
+		synthetic.IPv6Peer = netip.MustParseAddr("fdfd:ffff:ffff:ffff:ffff:ffff:ffff:fffe")
+		synthetic.GatewayIPv6 = netip.MustParseAddr("fdfd:ffff:ffff:ffff:ffff:ffff:ffff:fffd")
 	} else {
 		synthetic.IPv6 = netip.Prefix{}
+	}
+	routes, err = NormalizeServerPushRoutes(routes, synthetic.GatewayIPv6)
+	if err != nil {
+		return err
 	}
 	synthetic = synthetic.WithNetworkOptions(routes, dns)
 	assignment := ServerAssignment{
@@ -377,6 +414,10 @@ func buildServerPushDirectives(assignment ServerAssignment, opts ServerOptions, 
 	mtu := effectiveServerMTU(opts.TunnelMTU, assignment.Tunnel.MTU)
 	t := assignment.Tunnel
 	routes, dns, err := ValidateServerPushOptions(t.Routes(), t.DNS(), t.IPv4.IsValid(), t.IPv6.IsValid())
+	if err != nil {
+		return nil, err
+	}
+	routes, err = NormalizeServerPushRoutes(routes, t.GatewayIPv6)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +462,11 @@ func buildServerPushDirectives(assignment ServerAssignment, opts ServerOptions, 
 		directives = append(directives, redirect)
 	}
 	for _, route := range routes {
-		directives = append(directives, serverRouteDirective(route))
+		directive, err := serverRouteDirective(route)
+		if err != nil {
+			return nil, err
+		}
+		directives = append(directives, directive)
 	}
 	directives = append(directives, serverDNSDirectives(dns)...)
 	return directives, nil

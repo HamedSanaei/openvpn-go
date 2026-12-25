@@ -249,6 +249,15 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 	if err := validateServerAssignment(assignment, opts.TunnelMTU); err != nil {
 		return nil, err
 	}
+	normalizedRoutes, changedRoutes, err := normalizeServerPushRoutes(
+		assignment.Tunnel.Routes(), assignment.Tunnel.GatewayIPv6,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if changedRoutes {
+		assignment.Tunnel = assignment.Tunnel.WithNetworkOptions(normalizedRoutes, assignment.Tunnel.DNS())
+	}
 
 	observability.Enter(ctx, observability.PhaseKeyMethodWrite)
 	if err := writeServerKeyMethod(conn, opts, cipher); err != nil {

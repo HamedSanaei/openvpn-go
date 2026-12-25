@@ -3,6 +3,7 @@ package tlscontrol
 import (
 	"bytes"
 	"errors"
+	"math"
 	"net/netip"
 	"reflect"
 	"strings"
@@ -94,6 +95,7 @@ func TestServerPushTypedRoutesDNSAndLegacyDirectivesRoundTrip(t *testing.T) {
 		{Destination: netip.MustParsePrefix("192.0.2.0/24"), Gateway: netip.MustParseAddr("10.49.0.1"), Metric: 5, HasMetric: true},
 		{Destination: netip.MustParsePrefix("0.0.0.0/0")},
 		{Destination: netip.MustParsePrefix("fd55::/48"), Gateway: netip.MustParseAddr("fd00:49::1"), Metric: 7, HasMetric: true},
+		{Destination: netip.MustParsePrefix("fd56::/48"), Metric: 8, HasMetric: true},
 		{Destination: netip.MustParsePrefix("::/0")},
 	}, tunnel.DNSConfig{
 		Domain:        "Example.NET.",
@@ -111,6 +113,10 @@ func TestServerPushTypedRoutesDNSAndLegacyDirectivesRoundTrip(t *testing.T) {
 	if dns.Domain != "example.net" || dns.SearchDomains[0] != "corp.example" {
 		t.Fatalf("DNS snapshot not normalized: %+v", dns)
 	}
+	wireRoutes, err := NormalizeServerPushRoutes(routes, netip.MustParseAddr("fd00:49::1"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	assignment := testPushAssignment(routes, dns)
 	reply, err := buildServerPushReplyForAssignment(assignment, testServerPushOptions(assignment), crypt.AES256GCM)
 	if err != nil {
@@ -126,6 +132,7 @@ func TestServerPushTypedRoutesDNSAndLegacyDirectivesRoundTrip(t *testing.T) {
 		"route 192.0.2.0 255.255.255.0 10.49.0.1 5",
 		"route 0.0.0.0 0.0.0.0",
 		"route-ipv6 fd55::/48 fd00:49::1 7",
+		"route-ipv6 fd56::/48 fd00:49::1 8",
 		"route-ipv6 ::/0",
 		"dhcp-option DNS 1.1.1.1",
 		"dhcp-option DNS6 2606:4700:4700::1111",
@@ -137,9 +144,113 @@ func TestServerPushTypedRoutesDNSAndLegacyDirectivesRoundTrip(t *testing.T) {
 			t.Fatalf("push missing %q: %s", want, raw)
 		}
 	}
-	if !reflect.DeepEqual(state.Tunnel.Routes(), routes) || !reflect.DeepEqual(state.Tunnel.DNS(), dns) {
+	if strings.Contains(raw, "route-ipv6 fd56::/48 vpn_gateway") {
+		t.Fatalf("IPv6 metric route emitted invalid vpn_gateway token: %s", raw)
+	}
+	if !reflect.DeepEqual(state.Tunnel.Routes(), wireRoutes) || !reflect.DeepEqual(state.Tunnel.DNS(), dns) {
 		t.Fatalf("round-trip metadata mismatch:\nroutes=%+v\nwant=%+v\ndns=%+v\nwant=%+v",
-			state.Tunnel.Routes(), routes, state.Tunnel.DNS(), dns)
+			state.Tunnel.Routes(), wireRoutes, state.Tunnel.DNS(), dns)
+	}
+}
+
+func TestServerPushRouteGatewayAndMetricSemantics(t *testing.T) {
+	gatewayIPv6 := netip.MustParseAddr("fd00:49::1")
+	for _, tc := range []struct {
+		name          string
+		route         tunnel.Route
+		wantDirective string
+	}{
+		{
+			name:          "ipv4_implicit_metric",
+			route:         tunnel.Route{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 10, HasMetric: true},
+			wantDirective: "route 10.20.0.0 255.255.0.0 vpn_gateway 10",
+		},
+		{
+			name: "ipv4_explicit_metric",
+			route: tunnel.Route{
+				Destination: netip.MustParsePrefix("192.0.2.0/24"),
+				Gateway:     netip.MustParseAddr("10.49.0.1"), Metric: 5, HasMetric: true,
+			},
+			wantDirective: "route 192.0.2.0 255.255.255.0 10.49.0.1 5",
+		},
+		{
+			name:          "ipv4_implicit_zero_metric",
+			route:         tunnel.Route{Destination: netip.MustParsePrefix("10.21.0.0/16"), Metric: 0, HasMetric: true},
+			wantDirective: "route 10.21.0.0 255.255.0.0 vpn_gateway 0",
+		},
+		{
+			name:          "ipv4_max_metric",
+			route:         tunnel.Route{Destination: netip.MustParsePrefix("10.22.0.0/16"), Metric: math.MaxInt32, HasMetric: true},
+			wantDirective: "route 10.22.0.0 255.255.0.0 vpn_gateway 2147483647",
+		},
+		{
+			name:          "ipv6_implicit_no_metric",
+			route:         tunnel.Route{Destination: netip.MustParsePrefix("fd55::/48")},
+			wantDirective: "route-ipv6 fd55::/48",
+		},
+		{
+			name:          "ipv6_implicit_metric",
+			route:         tunnel.Route{Destination: netip.MustParsePrefix("fd55::/48"), Metric: 10, HasMetric: true},
+			wantDirective: "route-ipv6 fd55::/48 fd00:49::1 10",
+		},
+		{
+			name:          "ipv6_implicit_zero_metric",
+			route:         tunnel.Route{Destination: netip.MustParsePrefix("fd56::/48"), Metric: 0, HasMetric: true},
+			wantDirective: "route-ipv6 fd56::/48 fd00:49::1 0",
+		},
+		{
+			name:          "ipv6_implicit_max_metric",
+			route:         tunnel.Route{Destination: netip.MustParsePrefix("fd57::/48"), Metric: math.MaxInt32, HasMetric: true},
+			wantDirective: "route-ipv6 fd57::/48 fd00:49::1 2147483647",
+		},
+		{
+			name: "ipv6_explicit_metric",
+			route: tunnel.Route{
+				Destination: netip.MustParsePrefix("fd58::/48"),
+				Gateway:     netip.MustParseAddr("fd00:49::2"), Metric: 10, HasMetric: true,
+			},
+			wantDirective: "route-ipv6 fd58::/48 fd00:49::2 10",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantRoutes, err := NormalizeServerPushRoutes([]tunnel.Route{tc.route}, gatewayIPv6)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assignment := testPushAssignment([]tunnel.Route{tc.route}, tunnel.DNSConfig{})
+			reply, err := buildServerPushReplyForAssignment(assignment, testServerPushOptions(assignment), crypt.AES256GCM)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parts, state := parseServerPushReply(t, reply)
+			raw := strings.Join(parts, "\n")
+			if !strings.Contains(raw, tc.wantDirective) {
+				t.Fatalf("push missing %q: %s", tc.wantDirective, raw)
+			}
+			if !strings.Contains(tc.wantDirective, "vpn_gateway") && strings.Contains(raw, "route-ipv6") &&
+				strings.Contains(raw, "vpn_gateway") {
+				t.Fatalf("IPv6 route emitted vpn_gateway: %s", raw)
+			}
+			if !reflect.DeepEqual(state.Tunnel.Routes(), wantRoutes) {
+				t.Fatalf("parsed routes = %+v, want normalized %+v", state.Tunnel.Routes(), wantRoutes)
+			}
+		})
+	}
+
+	if _, _, err := ValidateServerPushOptions([]tunnel.Route{{
+		Destination: netip.MustParsePrefix("fd55::/48"), Metric: math.MaxInt32, HasMetric: true,
+	}}, tunnel.DNSConfig{}, true, true); err != nil {
+		t.Fatalf("MaxInt32 metric rejected: %v", err)
+	}
+	if _, _, err := ValidateServerPushOptions([]tunnel.Route{{
+		Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: math.MaxInt32, HasMetric: true,
+	}}, tunnel.DNSConfig{}, true, true); err != nil {
+		t.Fatalf("IPv4 MaxInt32 metric rejected: %v", err)
+	}
+	if _, err := serverRouteDirective(tunnel.Route{
+		Destination: netip.MustParsePrefix("fd55::/48"), Metric: 10, HasMetric: true,
+	}); !errors.Is(err, ErrConfig) {
+		t.Fatalf("unnormalized IPv6 metric directive error = %v, want ErrConfig", err)
 	}
 }
 
@@ -247,6 +358,10 @@ func TestServerPushValidationRejectsInvalidRoutesDNSAndRedirects(t *testing.T) {
 		{"route_gateway_loopback", []tunnel.Route{{Destination: validRoute.Destination, Gateway: netip.MustParseAddr("127.0.0.1")}}, tunnel.DNSConfig{}, true, false, true},
 		{"route_gateway_zoned", []tunnel.Route{{Destination: netip.MustParsePrefix("fd55::/48"), Gateway: netip.MustParseAddr("fe80::1").WithZone("eth0")}}, tunnel.DNSConfig{}, true, true, true},
 		{"route_metric_without_flag", []tunnel.Route{{Destination: validRoute.Destination, Metric: 4}}, tunnel.DNSConfig{}, true, false, true},
+		{"route_metric_over_int32_v4", []tunnel.Route{{Destination: validRoute.Destination, Metric: math.MaxInt32 + 1, HasMetric: true}}, tunnel.DNSConfig{}, true, false, true},
+		{"route_metric_max_uint32_v4", []tunnel.Route{{Destination: validRoute.Destination, Metric: math.MaxUint32, HasMetric: true}}, tunnel.DNSConfig{}, true, false, true},
+		{"route_metric_over_int32_v6", []tunnel.Route{{Destination: netip.MustParsePrefix("fd55::/48"), Metric: math.MaxInt32 + 1, HasMetric: true}}, tunnel.DNSConfig{}, true, true, true},
+		{"route_metric_max_uint32_v6", []tunnel.Route{{Destination: netip.MustParsePrefix("fd55::/48"), Metric: math.MaxUint32, HasMetric: true}}, tunnel.DNSConfig{}, true, true, true},
 		{"duplicate_routes", []tunnel.Route{validRoute, validRoute}, tunnel.DNSConfig{}, true, false, true},
 		{"too_many_routes", func() []tunnel.Route {
 			out := make([]tunnel.Route, 129)
@@ -331,16 +446,24 @@ func TestServerPushContinuationRoundTripAndBounds(t *testing.T) {
 			})
 		}
 	}
-	// Make every IPv6 destination unique.
+	// Make every IPv6 destination unique and leave half of the metric-bearing
+	// routes without an explicit gateway to exercise implicit normalization.
 	for i := 1; i < len(routes); i += 2 {
 		var raw [16]byte
 		raw[0], raw[1], raw[7] = 0xfd, 0x55, byte(i)
 		routes[i].Destination = netip.PrefixFrom(netip.AddrFrom16(raw), 64)
+		if i%4 == 1 {
+			routes[i].Gateway = netip.Addr{}
+		}
 	}
 	routes, dns, err := ValidateServerPushOptions(routes, tunnel.DNSConfig{
 		Domain: "example.test", SearchDomains: []string{"corp.example"},
 		Servers: []tunnel.DNSServer{{Index: 2, Addresses: []netip.AddrPort{netip.MustParseAddrPort("1.1.1.1:53")}, DNSSEC: tunnel.DNSSECRequired}},
 	}, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wireRoutes, err := NormalizeServerPushRoutes(routes, netip.MustParseAddr("fd00:49::1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,6 +480,9 @@ func TestServerPushContinuationRoundTripAndBounds(t *testing.T) {
 		if len(part)+1 > maxServerPushMessageBytes {
 			t.Fatalf("part %d length %d + NUL exceeds %d", i, len(part), maxServerPushMessageBytes)
 		}
+		if strings.Contains(part, "route-ipv6") && strings.Contains(part, "vpn_gateway") {
+			t.Fatalf("continued IPv6 route emitted invalid vpn_gateway: %q", part)
+		}
 		if i == len(parts)-1 {
 			if !strings.HasSuffix(part, ",push-continuation 1") || strings.Contains(part, "push-continuation 2") {
 				t.Fatalf("final part marker incorrect: %q", part)
@@ -365,7 +491,7 @@ func TestServerPushContinuationRoundTripAndBounds(t *testing.T) {
 			t.Fatalf("intermediate part %d marker incorrect: %q", i, part)
 		}
 	}
-	if !reflect.DeepEqual(state.Tunnel.Routes(), routes) || !reflect.DeepEqual(state.Tunnel.DNS(), dns) {
+	if !reflect.DeepEqual(state.Tunnel.Routes(), wireRoutes) || !reflect.DeepEqual(state.Tunnel.DNS(), dns) {
 		t.Fatalf("continued push metadata mismatch")
 	}
 

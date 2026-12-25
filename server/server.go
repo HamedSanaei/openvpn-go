@@ -218,6 +218,15 @@ func newServer(cfg Config, network string) (*Server, error) {
 		controlProt.Clear()
 		return nil, ErrConfig
 	}
+	var gatewayIPv6 netip.Addr
+	if pool.v6 != nil {
+		gatewayIPv6 = pool.v6.gateway
+	}
+	routes, err = tlscontrol.NormalizeServerPushRoutes(routes, gatewayIPv6)
+	if err != nil {
+		controlProt.Clear()
+		return nil, ErrConfig
+	}
 
 	tlsConfig, err := tlscontrol.NewServerTLSConfig(tlscontrol.ServerTLSConfigParams{
 		Certificate: cfg.Certificate, ClientCAs: cfg.ClientCAs, ClientAuth: clientAuth,

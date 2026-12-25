@@ -432,6 +432,11 @@ type nativeClientProcess struct {
 
 func launchNativeClientProcess(t *testing.T, peer, profile, device string, extraArgs ...string) *nativeClientProcess {
 	t.Helper()
+	return launchNativeClientProcessWithExec(t, peer, profile, device, true, extraArgs...)
+}
+
+func launchNativeClientProcessWithExec(t *testing.T, peer, profile, device string, noExec bool, extraArgs ...string) *nativeClientProcess {
+	t.Helper()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "client.ovpn")
 	if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
@@ -442,7 +447,11 @@ func launchNativeClientProcess(t *testing.T, peer, profile, device string, extra
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	args := append([]string{"--config", file, "--disable-dco", "--ifconfig-noexec", "--route-noexec", "--verb", "4"}, extraArgs...)
+	args := []string{"--config", file, "--disable-dco", "--verb", "4"}
+	if noExec {
+		args = append(args, "--ifconfig-noexec", "--route-noexec")
+	}
+	args = append(args, extraArgs...)
 	cmd := exec.CommandContext(ctx, peer, args...)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
@@ -1230,6 +1239,7 @@ func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
 			{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 11, HasMetric: true},
 			{Destination: netip.MustParsePrefix("192.0.2.0/24"), Gateway: netip.MustParseAddr("10.49.0.1"), Metric: 5, HasMetric: true},
 			{Destination: netip.MustParsePrefix("fd55::/48"), Gateway: netip.MustParseAddr("fd00:49::1"), Metric: 7, HasMetric: true},
+			{Destination: netip.MustParsePrefix("fd66::/48"), Metric: 13, HasMetric: true},
 		}
 		cfg.DNS = tunnel.DNSConfig{
 			Domain:        "example.test",
@@ -1257,6 +1267,7 @@ func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
 			"route 10.20.0.0 255.255.0.0 vpn_gateway 11",
 			"route 192.0.2.0 255.255.255.0 10.49.0.1 5",
 			"route-ipv6 fd55::/48 fd00:49::1 7",
+			"route-ipv6 fd66::/48 fd00:49::1 13",
 			"dhcp-option DNS 1.1.1.1",
 			"dhcp-option DNS6 2606:4700:4700::1111",
 			"dhcp-option DOMAIN example.test",
@@ -1267,9 +1278,59 @@ func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
 				t.Fatalf("official client output missing pushed directive %q:\n%s", want, raw)
 			}
 		}
+		if bytes.Contains(raw, []byte("route-ipv6 fd66::/48 vpn_gateway")) {
+			t.Fatalf("official client received invalid IPv6 vpn_gateway token:\n%s", raw)
+		}
+		assertNoRouteDiagnostics(t, raw)
 		configureLinkFromPush(t, device, push)
 		checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "typed-v4")
 		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "typed-v6")
+		proc.stop(t)
+	})
+
+	t.Run("ipv6_implicit_gateway_metric_applied", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		cfg.Routes = []tunnel.Route{
+			{Destination: netip.MustParsePrefix("fd68::/48"), Metric: 17, HasMetric: true},
+		}
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
+		device := "tunpush6"
+		profile := nativeProtectedProfile(pki, pki.Client, "tcp", port, device, "plain", nil, nil, "")
+		proc := launchNativeClientProcessWithExec(t, peer, profile, device, false)
+		raw := waitNativeConnected(t, proc, 8*time.Second)
+		push := parseNativePushReply(t, raw)
+		if !push.ip6.IsValid() || push.gw6 != netip.MustParseAddr("fd00:49::1") {
+			t.Fatalf("unexpected IPv6 implicit-route assignment: %+v", push)
+		}
+		if !bytes.Contains(raw, []byte("route-ipv6 fd68::/48 fd00:49::1 17")) ||
+			bytes.Contains(raw, []byte("route-ipv6 fd68::/48 vpn_gateway")) {
+			t.Fatalf("official client did not receive numeric implicit IPv6 gateway/metric:\n%s", raw)
+		}
+		assertNoRouteDiagnostics(t, raw)
+		if !bytes.Contains(raw, []byte("add_route_ipv6(fd68::/48 -> fd00:49::1 metric 17) dev "+device)) {
+			t.Fatalf("official client did not initialize implicit IPv6 route with numeric gateway/metric:\n%s", raw)
+		}
+		routeOut, err := exec.CommandContext(t.Context(), "ip", "-6", "route", "show", "dev", device).CombinedOutput()
+		if err != nil {
+			t.Fatalf("inspect isolated applied IPv6 route: %v: %s", err, routeOut)
+		}
+		routeLine := ""
+		for _, line := range strings.Split(string(routeOut), "\n") {
+			if strings.Contains(line, "fd68::/48") {
+				routeLine = line
+				break
+			}
+		}
+		// OpenVPN intentionally omits a via gateway when installing a route on
+		// a Linux TUN device; the initialized gateway above and applied route
+		// metric below are both verified inside the isolated namespace.
+		if routeLine == "" || !strings.Contains(routeLine, "metric 17") ||
+			strings.Contains(routeLine, "unreachable") || strings.Contains(routeLine, "blackhole") {
+			t.Fatalf("applied isolated IPv6 route = %q; full output:\n%s", routeLine, routeOut)
+		}
+		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "implicit-v6-route")
 		proc.stop(t)
 	})
 
@@ -1291,6 +1352,9 @@ func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
 				Gateway:     netip.MustParseAddr("fd00:49::1"),
 			})
 		}
+		cfg.Routes = append(cfg.Routes, tunnel.Route{
+			Destination: netip.MustParsePrefix("fd69::/48"), Metric: 19, HasMetric: true,
+		})
 		cfg.DNS = tunnel.DNSConfig{
 			Domain:        "example.test",
 			SearchDomains: []string{"corp.example"},
@@ -1335,16 +1399,34 @@ func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
 			"dns search-domains corp.example",
 			"route 10.20.0.0 255.255.255.0 10.49.0.1",
 			"route-ipv6 fd55:0:0:1::/64 fd00:49::1",
+			"route-ipv6 fd69::/48 fd00:49::1 19",
 		} {
 			if !bytes.Contains(raw, []byte(want)) {
 				t.Fatalf("official client output missing continued directive %q:\n%s", want, raw)
 			}
 		}
+		if bytes.Contains(raw, []byte("route-ipv6 fd69::/48 vpn_gateway")) {
+			t.Fatalf("official client received invalid continued IPv6 vpn_gateway token:\n%s", raw)
+		}
+		assertNoRouteDiagnostics(t, raw)
 		configureLinkFromPush(t, device, push)
 		checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "continued-v4")
 		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "continued-v6")
 		proc.stop(t)
 	})
+}
+
+func assertNoRouteDiagnostics(t *testing.T, raw []byte) {
+	t.Helper()
+	for _, marker := range []string{
+		"ROUTE6: cannot parse gateway spec",
+		"route metric for network",
+		"failed to parse/resolve route",
+	} {
+		if bytes.Contains(raw, []byte(marker)) {
+			t.Fatalf("official client logged route diagnostic %q:\n%s", marker, raw)
+		}
+	}
 }
 
 func waitNativeSessions(t *testing.T, server *openserver.Server, description string, predicate func([]openserver.SessionSnapshot) bool) []openserver.SessionSnapshot {
