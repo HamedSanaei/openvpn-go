@@ -305,9 +305,14 @@ func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
 			}()
 			t.Cleanup(func() {
 				cancel()
-				_ = server.Close()
 				select {
 				case <-finished:
+					if serverErr == nil {
+						t.Errorf("untrusted-client server Start returned nil during cleanup")
+					}
+					if closeErr := server.Close(); closeErr != nil {
+						t.Errorf("untrusted-client server Close: %v", closeErr)
+					}
 				case <-time.After(5 * time.Second):
 					t.Errorf("untrusted-client server did not stop")
 				}
@@ -716,9 +721,14 @@ func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) 
 	go func() { serverDone <- server.Start(ctx, serverDevice) }()
 	t.Cleanup(func() {
 		cancel()
-		_ = server.Close()
 		select {
-		case <-serverDone:
+		case err := <-serverDone:
+			if err == nil {
+				t.Errorf("native server Start returned nil during cleanup")
+			}
+			if closeErr := server.Close(); closeErr != nil {
+				t.Errorf("native server Close: %v", closeErr)
+			}
 		case <-time.After(5 * time.Second):
 			t.Errorf("native server Start did not finish during cleanup")
 		}
