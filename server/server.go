@@ -76,6 +76,10 @@ type Server struct {
 	admission    *admissionLimiter
 	pool         *addressPool
 	peerIDs      *peerIDPool
+	routes       []tunnel.Route
+	dns          tunnel.DNSConfig
+	redirectIPv4 bool
+	redirectIPv6 bool
 	maxSessions  int
 	network      string
 	mtu          int
@@ -141,6 +145,15 @@ func NewUDP(cfg Config, socket net.PacketConn) (*Server, error) {
 }
 
 func newServer(cfg Config, network string) (*Server, error) {
+	hasIPv4 := cfg.Gateway.IsValid()
+	hasIPv6 := cfg.GatewayIPv6.IsValid()
+	if cfg.RedirectIPv4 && !hasIPv4 || cfg.RedirectIPv6 && !hasIPv6 {
+		return nil, ErrConfig
+	}
+	routes, dns, err := tlscontrol.ValidateServerPushOptions(cfg.Routes, cfg.DNS, hasIPv4, hasIPv6)
+	if err != nil {
+		return nil, ErrConfig
+	}
 	pool, maxSessions, err := newAddressPool(cfg, cfg.MaxSessions)
 	if err != nil {
 		return nil, err
@@ -194,6 +207,11 @@ func newServer(cfg Config, network string) (*Server, error) {
 	} else if rekeyInterval < 0 {
 		rekeyInterval = 0
 	}
+	if err := tlscontrol.ValidateServerPushBudget(routes, dns, hasIPv4, hasIPv6,
+		cfg.RedirectIPv4, cfg.RedirectIPv6, pingInterval, pingTimeout, mtu); err != nil {
+		controlProt.Clear()
+		return nil, ErrConfig
+	}
 
 	tlsConfig, err := tlscontrol.NewServerTLSConfig(tlscontrol.ServerTLSConfigParams{
 		Certificate: cfg.Certificate, ClientCAs: cfg.ClientCAs, ClientAuth: clientAuth,
@@ -222,6 +240,10 @@ func newServer(cfg Config, network string) (*Server, error) {
 		admission:        admission,
 		pool:             pool,
 		peerIDs:          newPeerIDPool(maxSessions),
+		routes:           routes,
+		dns:              dns,
+		redirectIPv4:     cfg.RedirectIPv4,
+		redirectIPv6:     cfg.RedirectIPv6,
 		maxSessions:      maxSessions,
 		network:          network,
 		mtu:              mtu,
@@ -568,8 +590,10 @@ func (s *Server) admitReservation(identity tlscontrol.ServerIdentity) (tlscontro
 		})
 	}
 	assignment := tlscontrol.ServerAssignment{
-		PeerID: peerID,
-		Tunnel: lease.tunnelConfig(uint16(s.mtu)),
+		PeerID:       peerID,
+		Tunnel:       lease.tunnelConfig(uint16(s.mtu)).WithNetworkOptions(s.routes, s.dns),
+		RedirectIPv4: s.redirectIPv4,
+		RedirectIPv6: s.redirectIPv6,
 	}
 	return assignment, lease, release, nil
 }

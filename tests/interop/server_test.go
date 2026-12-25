@@ -1212,6 +1212,135 @@ func checkBoundUDP6(t *testing.T, dev string, clientIP, serverIP netip.Addr, ser
 	}
 }
 
+func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
+	peer := interopPeer(t)
+	pki := testkit.NewPKI(t)
+
+	t.Run("typed_routes_dns_redirect", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		cfg.Routes = []tunnel.Route{
+			{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 11, HasMetric: true},
+			{Destination: netip.MustParsePrefix("192.0.2.0/24"), Gateway: netip.MustParseAddr("10.49.0.1"), Metric: 5, HasMetric: true},
+			{Destination: netip.MustParsePrefix("fd55::/48"), Gateway: netip.MustParseAddr("fd00:49::1"), Metric: 7, HasMetric: true},
+		}
+		cfg.DNS = tunnel.DNSConfig{
+			Domain:        "example.test",
+			SearchDomains: []string{"corp.example"},
+			Servers: []tunnel.DNSServer{{
+				Addresses: []netip.AddrPort{
+					netip.MustParseAddrPort("1.1.1.1:53"),
+					netip.MustParseAddrPort("[2606:4700:4700::1111]:53"),
+				},
+			}},
+		}
+		cfg.RedirectIPv4, cfg.RedirectIPv6 = true, true
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
+		device := "tunpush1"
+		profile := nativeProtectedProfile(pki, pki.Client, "tcp", port, device, "plain", nil, nil, "")
+		proc := launchNativeClientProcess(t, peer, profile, device)
+		raw := waitNativeConnected(t, proc, 8*time.Second)
+		push := parseNativePushReply(t, raw)
+		if push.topology != "subnet" || !push.ip4.IsValid() || !push.ip6.IsValid() || !push.hasPeer ||
+			push.cipher != "AES-256-GCM" || push.gw4 != netip.MustParseAddr("10.49.0.1") ||
+			push.gw6 != netip.MustParseAddr("fd00:49::1") {
+			t.Fatalf("unexpected typed push assignment: %+v", push)
+		}
+		for _, want := range []string{
+			"route 10.20.0.0 255.255.0.0 vpn_gateway 11",
+			"route 192.0.2.0 255.255.255.0 10.49.0.1 5",
+			"route-ipv6 fd55::/48 fd00:49::1 7",
+			"dhcp-option DNS 1.1.1.1",
+			"dhcp-option DNS6 2606:4700:4700::1111",
+			"dhcp-option DOMAIN example.test",
+			"dhcp-option DOMAIN-SEARCH corp.example",
+			"redirect-gateway def1 ipv6",
+		} {
+			if !bytes.Contains(raw, []byte(want)) {
+				t.Fatalf("official client output missing pushed directive %q:\n%s", want, raw)
+			}
+		}
+		configureLinkFromPush(t, device, push)
+		checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "typed-v4")
+		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "typed-v6")
+		proc.stop(t)
+	})
+
+	t.Run("modern_dns_and_continuation", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		for i := 0; i < 48; i++ {
+			cfg.Routes = append(cfg.Routes, tunnel.Route{
+				Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 20, byte(i), 0}), 24),
+				Gateway:     netip.MustParseAddr("10.49.0.1"),
+			})
+		}
+		for i := 0; i < 24; i++ {
+			var raw [16]byte
+			raw[0], raw[1], raw[7] = 0xfd, 0x55, byte(i+1)
+			cfg.Routes = append(cfg.Routes, tunnel.Route{
+				Destination: netip.PrefixFrom(netip.AddrFrom16(raw), 64),
+				Gateway:     netip.MustParseAddr("fd00:49::1"),
+			})
+		}
+		cfg.DNS = tunnel.DNSConfig{
+			Domain:        "example.test",
+			SearchDomains: []string{"corp.example"},
+			Servers: []tunnel.DNSServer{
+				{
+					Index:          1,
+					Addresses:      []netip.AddrPort{netip.MustParseAddrPort("10.49.0.53:853")},
+					Transport:      tunnel.DNSDoT,
+					DNSSEC:         tunnel.DNSSECRequired,
+					ServerName:     "dot.example",
+					ResolveDomains: []string{"corp.example"},
+				},
+				{
+					Index:      3,
+					Addresses:  []netip.AddrPort{netip.MustParseAddrPort("9.9.9.9:443")},
+					Transport:  tunnel.DNSDoH,
+					DNSSEC:     tunnel.DNSSECOptional,
+					ServerName: "doh.example",
+				},
+			},
+		}
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
+		device := "tunpush2"
+		profile := nativeProtectedProfile(pki, pki.Client, "tcp", port, device, "plain", nil, nil, "")
+		proc := launchNativeClientProcess(t, peer, profile, device)
+		raw := waitNativeConnected(t, proc, 10*time.Second)
+		push := parseNativePushReply(t, raw)
+		if push.topology != "subnet" || !push.ip4.IsValid() || !push.ip6.IsValid() || !push.hasPeer {
+			t.Fatalf("unexpected continued push assignment: %+v", push)
+		}
+		for _, want := range []string{
+			"push-continuation 2", "push-continuation 1",
+			"dns server 1 address 10.49.0.53:853",
+			"dns server 1 transport DoT",
+			"dns server 1 dnssec yes",
+			"dns server 1 sni dot.example",
+			"dns server 1 resolve-domains corp.example",
+			"dns server 3 address 9.9.9.9:443",
+			"dns server 3 transport DoH",
+			"dns server 3 dnssec optional",
+			"dns server 3 sni doh.example",
+			"dns search-domains corp.example",
+			"route 10.20.0.0 255.255.255.0 10.49.0.1",
+			"route-ipv6 fd55:0:0:1::/64 fd00:49::1",
+		} {
+			if !bytes.Contains(raw, []byte(want)) {
+				t.Fatalf("official client output missing continued directive %q:\n%s", want, raw)
+			}
+		}
+		configureLinkFromPush(t, device, push)
+		checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "continued-v4")
+		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "continued-v6")
+		proc.stop(t)
+	})
+}
+
 func TestNativeServerOpenVPNMultiClientPoolAndRekey(t *testing.T) {
 	peer := interopPeer(t)
 	pki := testkit.NewPKI(t)

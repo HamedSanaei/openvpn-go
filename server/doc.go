@@ -82,6 +82,24 @@ type Config struct {
 	// DuplicatePolicy controls whether multiple concurrent sessions may share
 	// the same authenticated UserID. The zero value rejects duplicates.
 	DuplicatePolicy DuplicatePolicy
+	// Routes are authenticated typed routes pushed to clients after a
+	// successful admission and reservation. Destinations must be canonical
+	// prefixes for an enabled address family, gateways (optional) must match
+	// the destination family, and duplicate destinations are rejected. An
+	// unset gateway requests the default VPN gateway. Routes describe client
+	// routing configuration and never expand authenticated source ownership.
+	Routes []tunnel.Route
+	// DNS configures authenticated DNS metadata pushed to clients. Plain DNS
+	// and search-domain settings use legacy dhcp-option directives; structured
+	// groups use the existing modern dns directives. Unsupported advanced
+	// combinations are rejected instead of flattened or discarded.
+	DNS tunnel.DNSConfig
+	// RedirectIPv4 and RedirectIPv6 emit compatible redirect-gateway
+	// directives for the selected families. Each requires a configured gateway
+	// for that family. The Go client validates the directive; host routing and
+	// default-route changes remain caller/OS-owned.
+	RedirectIPv4 bool
+	RedirectIPv6 bool
 	// ClientFingerprints optionally pins verified client leaf SHA-256
 	// fingerprints (colon-separated hex). Pins are additive to chain trust.
 	ClientFingerprints []string
