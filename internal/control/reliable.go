@@ -33,6 +33,7 @@ type driver struct {
 	packets transport.PacketConn
 	codec   *frameProtection
 	udp     bool
+	server  bool
 
 	local wire.SessionID
 	peer  wire.SessionID
@@ -43,6 +44,7 @@ type driver struct {
 	resetACKSender wire.SessionID
 	splitReset     bool
 	splitEcho      time.Time
+	resetReplies   int
 
 	sendID uint32
 	recvID uint32
@@ -67,14 +69,16 @@ func newDriver(packets transport.PacketConn, codec *frameProtection, udp bool) *
 }
 
 func (d *driver) loop(ctx context.Context, incoming, outgoing <-chan []byte, delivery chan<- []byte, drain <-chan drainRequest, ready func()) error {
-	reset := wire.ClientReset
-	if d.keyID != 0 {
-		reset = wire.SoftReset
-	} else if d.codec.codec.mode == TLSCryptV2 {
-		reset = wire.ClientV3
-	}
-	if err := d.enqueue(ctx, reset, nil); err != nil {
-		return err
+	if !d.server {
+		reset := wire.ClientReset
+		if d.keyID != 0 {
+			reset = wire.SoftReset
+		} else if d.codec.codec.mode == TLSCryptV2 {
+			reset = wire.ClientV3
+		}
+		if err := d.enqueue(ctx, reset, nil); err != nil {
+			return err
+		}
 	}
 
 	timer := time.NewTimer(0)
@@ -210,6 +214,9 @@ func (d *driver) send(ctx context.Context, p wire.ControlPacket) error {
 }
 
 func (d *driver) receive(ctx context.Context, raw []byte) error {
+	if d.server {
+		return d.receiveServer(ctx, raw)
+	}
 	header, err := wire.ParseHeader(raw)
 	reset := wire.ServerReset
 	if d.keyID != 0 {
@@ -284,6 +291,70 @@ func (d *driver) receive(ctx context.Context, raw []byte) error {
 		return nil
 	}
 	if p.ID == math.MaxUint32 || p.ID-d.recvID >= windowSize {
+		return nil
+	}
+	if _, found := d.rx[p.ID]; !found {
+		d.rx[p.ID] = p.Payload
+	}
+	return d.queueACK(ctx, p.ID)
+}
+
+// receiveServer drives the inbound role. The initial client reset is retained
+// in the lane before this loop starts; a duplicate reset rebinds nothing and
+// reuses the same server session ID and reliable response.
+func (d *driver) receiveServer(ctx context.Context, raw []byte) error {
+	header, err := wire.ParseHeader(raw)
+	if err != nil || header.KeyID != d.keyID {
+		return nil
+	}
+	if !d.bound {
+		if header.Opcode != wire.ClientReset {
+			return nil
+		}
+		p, counter, timestamp, err := d.codec.open(raw)
+		if err != nil || !validServerReset(p) || !d.codec.accept(counter, timestamp) {
+			return nil
+		}
+		d.peer, d.bound, d.recvID = p.Sender, true, 1
+		if err := d.queueACK(ctx, 0); err != nil {
+			return err
+		}
+		return d.enqueue(ctx, wire.ServerReset, nil)
+	}
+	if header.Opcode == wire.ClientReset {
+		p, counter, timestamp, err := d.codec.open(raw)
+		if err != nil || !validServerReset(p) || p.Sender != d.peer ||
+			!d.codec.accept(counter, timestamp) {
+			return nil
+		}
+		if d.resetReplies >= maxRetransmits {
+			return nil
+		}
+		d.resetReplies++
+		if err := d.queueACK(ctx, 0); err != nil {
+			return err
+		}
+		return d.send(ctx, wire.ControlPacket{Header: wire.Header{Opcode: wire.ServerReset}, ID: 0})
+	}
+	if header.Opcode != wire.Control && header.Opcode != wire.ACK {
+		return nil
+	}
+	p, counter, timestamp, err := d.codec.open(raw)
+	if err != nil || p.Sender == (wire.SessionID{}) || p.Sender != d.peer ||
+		(p.ACKCount != 0 && p.ACKTarget != d.local) || !d.codec.accept(counter, timestamp) {
+		return nil
+	}
+	d.acknowledge(p.ACKs[:p.ACKCount])
+	if p.Opcode == wire.ACK {
+		return nil
+	}
+	if p.ID == math.MaxUint32 || p.ID-d.recvID >= windowSize {
+		return nil
+	}
+	if p.ID < d.recvID {
+		if d.recvID-p.ID <= windowSize {
+			return d.queueACK(ctx, p.ID)
+		}
 		return nil
 	}
 	if _, found := d.rx[p.ID]; !found {

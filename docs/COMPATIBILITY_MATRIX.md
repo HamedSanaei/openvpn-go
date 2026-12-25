@@ -163,6 +163,30 @@ support; inner IPv6 was not qualified on this lab.
 This is scoped qualification, not full Access Server certification.
 [Detailed evidence, reproduction and remaining modes](ACCESS_SERVER.md).
 
+## Experimental native server slice (A02)
+
+The `server` package provides one bounded, mutually authenticated TLS-mode
+IPv4 subnet session per instance over a caller-owned TCP listener or UDP
+socket. It uses plain outer control framing, key method 2 with TLS exporter
+keys, DATA_V2, fixed 1500-byte MTU, fixed keymethod/push timers (10/60 s)
+and a fixed client address. It intentionally rejects tls-auth, tls-crypt,
+tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password
+authentication, IPv6 tunnel addresses, floating and rekey. No production or
+multi-client claim is made.
+
+Local tests exercise constructor validation, exactly-once ownership, Close
+before/during Start, canceled admission, stalled TCP, pending UDP, failed TLS
+candidate retry, key-method/push bounds, first-reset retention and duplicate
+reset handling, and invalid/spoofed/IPv6 data rejection while a session
+remains active. The official-client-to-Go-server differential harness is
+`TestNativeServerOpenVPN` in [tests/interop/server_test.go](../tests/interop/server_test.go).
+Run it with `OPENVPN_INTEROP_BIN` and `OPENVPN_INTEROP_VERSION` set to a
+verified Community 2.6.23 or 2.7.9 executable on Linux with TUN and network
+namespace support; the test covers TCP and UDP, TLS 1.2/1.3 and all three
+AEAD ciphers and verifies bidirectional IPv4 payloads. A skipped run is not
+evidence of interoperability; record the observed run separately from client
+mode results.
+
 ## Evidence records
 
 M2 passed all 20 baseline control scenarios over TLS 1.2, with

@@ -69,7 +69,7 @@ external test tools. [Interop test guide](tests/interop/README.md)
 
 ## Production deployment target
 
-OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. It is not an OpenVPN server implementation. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
+OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. An experimental single-session server package implements the bounded A02 slice for evaluation only; it is not a production or multi-client OpenVPN server. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
 
 That makes performance and operational stability product requirements, not optional polish. The design and release gates prioritize bounded memory and queues, low allocation rates, predictable CPU cost, packet throughput and latency, session fairness, and safe cancellation, reconnect, and rekey behavior under sustained load. High-concurrency and long-duration readiness must be demonstrated on independent client/peer hosts; loopback or same-host benchmarks are development evidence only.
 
@@ -99,7 +99,7 @@ The project does **not** claim a production capacity number until the 24h/72h so
 
 ## Explicit non-goals for the first release
 
-- OpenVPN server implementation.
+- Production or multi-client OpenVPN server implementation. The `server` package is an experimental single-session A02 slice (TCP or UDP, plain outer control, mutual TLS 1.2/1.3, exporter keys, DATA_V2, one fixed IPv4 client). tls-auth, tls-crypt, tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password authentication, IPv6 tunnel addresses, floating and rekey are rejected or closed safely. Its fixed admission window is 15 seconds, MTU is 1500 bytes, and keepalive intervals are 10/60 seconds.
 - TAP / layer-2 bridging.
 - Legacy compression.
 - Weak or obsolete non-AEAD data ciphers.

@@ -5,11 +5,32 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
+	"reflect"
 )
 
 type tcpConn struct {
 	*socket
 	frame []byte
+}
+
+// NewStreamPacketConn wraps an accepted TCP connection with the same
+// length-framed packet adapter used for outbound connections. Successful
+// construction transfers ownership of conn to the returned PacketConn.
+func NewStreamPacketConn(conn net.Conn, limit int) (PacketConn, error) {
+	if conn == nil {
+		return nil, ErrInvalidConnection
+	}
+	if value := reflect.ValueOf(conn); value.Kind() == reflect.Pointer && value.IsNil() {
+		return nil, ErrInvalidConnection
+	}
+	if limit < 0 || limit > MaxPacketSize {
+		return nil, ErrInvalidPacketLimit
+	}
+	if limit == 0 {
+		limit = DefaultPacketSize
+	}
+	return &tcpConn{socket: newSocket(conn, limit)}, nil
 }
 
 func (c *tcpConn) ReadPacket(ctx context.Context, dst []byte) (int, error) {
