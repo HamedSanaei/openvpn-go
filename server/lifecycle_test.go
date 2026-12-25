@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,8 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
+	"github.com/hamedsanaei/openvpn-go/internal/wire"
 	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
@@ -261,6 +265,94 @@ func TestCloseDuringAdmissionStalledTCPAndUDP(t *testing.T) {
 	}
 }
 
+func waitCandidateRelease(t *testing.T, errs <-chan error, want error) {
+	t.Helper()
+	select {
+	case err := <-errs:
+		if !errors.Is(err, want) {
+			t.Fatalf("candidate error = %v, want %v", err, want)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("candidate did not release; want %v", want)
+	}
+}
+
+func TestAbandonedCandidateReleasesAndFreshPeerConnects(t *testing.T) {
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			pki := testPKI(t)
+			server, port, device, app := startTestServer(t, network, testServerConfig(t, pki))
+			server.candidateTimeout = 150 * time.Millisecond
+			candidateErrs := make(chan error, 4)
+			server.candidateDone = func(err error) { candidateErrs <- err }
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- server.Start(ctx, device) }()
+			address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
+			stale, err := net.Dial(network+"4", address)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stale.Close()
+			frame := plainClientResetFrame(t, wire.SessionID{7})
+			if network == "tcp" {
+				framed := make([]byte, 2+len(frame))
+				binary.BigEndian.PutUint16(framed, uint16(len(frame)))
+				copy(framed[2:], frame)
+				if _, err := stale.Write(framed); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, err := stale.Write(frame); err != nil {
+				t.Fatal(err)
+			}
+			waitCandidateRelease(t, candidateErrs, context.DeadlineExceeded)
+			if network == "udp" {
+				// A delayed retransmission from the retired peer is bounded by
+				// the same candidate deadline and cannot extend admission.
+				if _, err := stale.Write(frame); err != nil {
+					t.Fatal(err)
+				}
+				waitCandidateRelease(t, candidateErrs, context.DeadlineExceeded)
+			}
+			_ = stale.Close()
+
+			goodCfg := testClientConfig(pki, network, port)
+			goodCfg.HandshakeTimeout = 2 * time.Second
+			good, err := client.New(goodCfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer good.Close()
+			if err := good.Connect(t.Context()); err != nil {
+				t.Fatalf("fresh candidate after abandoned admission: %v", err)
+			}
+			clientDevice, clientApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
+			defer clientDevice.Close()
+			defer clientApp.Close()
+			runCtx, runCancel := context.WithCancel(ctx)
+			defer runCancel()
+			go func() { _ = good.Run(runCtx, clientDevice) }()
+			if err := clientApp.WritePacket(t.Context(), ipv4Packet("10.49.0.2", "10.49.0.1", []byte("fresh"))); err != nil {
+				t.Fatal(err)
+			}
+			readCtx, readCancel := context.WithTimeout(t.Context(), 2*time.Second)
+			buf := make([]byte, 2048)
+			n, err := app.ReadPacket(readCtx, buf)
+			readCancel()
+			if err != nil || string(buf[20:n]) != "fresh" {
+				t.Fatalf("fresh candidate payload = %d %v", n, err)
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
+			}
+			if device.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+	}
+}
+
 func parseTestCertificate(t *testing.T, data []byte) *x509.Certificate {
 	t.Helper()
 	block, _ := pem.Decode(data)
@@ -364,6 +456,8 @@ func TestServerRejectsUnauthorizedTLSAndAcceptsNextCandidate(t *testing.T) {
 			addTestCA(t, serverCfg.ClientCAs, expired.CA)
 			addTestCA(t, serverCfg.ClientCAs, serverEKU.CA)
 			server, port, device, serverApp := startTestServer(t, network, serverCfg)
+			candidateErrs := make(chan error, 4)
+			server.candidateDone = func(err error) { candidateErrs <- err }
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error, 1)
 			go func() { done <- server.Start(ctx, device) }()
@@ -390,21 +484,35 @@ func TestServerRejectsUnauthorizedTLSAndAcceptsNextCandidate(t *testing.T) {
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
 					cfg := testClientConfig(pki, network, port)
-					cfg.HandshakeTimeout = 2 * time.Second
 					tc.edit(&cfg)
 					bad, err := client.New(cfg)
 					if err != nil {
 						t.Fatal(err)
 					}
-					err = bad.Connect(t.Context())
-					var typed *client.Error
-					if !errors.As(err, &typed) {
-						t.Fatalf("unauthorized client error = %v, want typed rejection", err)
+					attemptCtx, cancelAttempt := context.WithCancel(t.Context())
+					connectDone := make(chan error, 1)
+					go func() { connectDone <- bad.Connect(attemptCtx) }()
+					var serverErr error
+					select {
+					case serverErr = <-candidateErrs:
+					case <-time.After(3 * time.Second):
+						cancelAttempt()
+						_ = bad.Close()
+						t.Fatal("server did not reject the unauthorized candidate")
 					}
-					allowed := typed.Code == client.CodeProtocol || typed.Code == client.CodeNetwork ||
-						network == "udp" && typed.Code == client.CodeTimeout
-					if !allowed {
-						t.Fatalf("unauthorized client error = %v, want TLS rejection", err)
+					if !errors.Is(serverErr, tlscontrol.ErrCertificate) {
+						cancelAttempt()
+						_ = bad.Close()
+						t.Fatalf("server rejection error = %v, want certificate rejection", serverErr)
+					}
+					cancelAttempt()
+					select {
+					case connectErr := <-connectDone:
+						if connectErr == nil {
+							t.Fatal("unauthorized client reported a successful connection")
+						}
+					case <-time.After(2 * time.Second):
+						t.Fatal("unauthorized client did not stop after cancellation")
 					}
 					if _, ok := bad.ControlInfo(); ok {
 						t.Fatal("unauthorized client published control info")

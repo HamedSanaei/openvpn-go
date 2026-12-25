@@ -299,10 +299,13 @@ func (s *Server) serveUDP(runCtx, parentCtx, admissionCtx context.Context, packe
 			}
 			return err
 		case peer := <-dispatcher.candidates:
-			session, err := s.handshakeUDP(admissionCtx, peer)
+			candidateCtx, cancelCandidate := s.candidateContext(admissionCtx)
+			session, err := s.handshakeUDP(candidateCtx, peer)
+			cancelCandidate()
 			if err == nil {
 				return runServerSession(runCtx, packets, session)
 			}
+			s.candidateFailed(err)
 			if result := admissionResult(parentCtx, runCtx, admissionCtx); result != nil {
 				return result
 			}

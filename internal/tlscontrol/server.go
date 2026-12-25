@@ -27,10 +27,11 @@ import (
 )
 
 const (
-	maxServerPushRequests = 8
-	maxServerPushBytes    = 16 << 10
-	serverKeyHeaderSize   = 5 + 48 + 32 + 32
-	serverReplyHeaderSize = 5 + 32 + 32
+	maxServerPushRequests   = 8
+	maxServerPushBytes      = 16 << 10
+	serverKeyHeaderSize     = 5 + 48 + 32 + 32
+	serverReplyHeaderSize   = 5 + 32 + 32
+	serverAlertFlushTimeout = 250 * time.Millisecond
 )
 
 // ServerOptions selects the fixed A02 tunnel parameters and authenticated
@@ -133,6 +134,12 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// Give the TLS alert a bounded opportunity to leave over reliable
+		// control before the caller tears the candidate down. Never wait
+		// indefinitely for an unauthenticated peer.
+		flushCtx, cancel := context.WithTimeout(ctx, serverAlertFlushTimeout)
+		_ = stream.Drain(flushCtx)
+		cancel()
 		return nil, classifyServerTLS(err)
 	}
 

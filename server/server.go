@@ -21,6 +21,10 @@ const (
 	defaultPingTimeout   = 60 * time.Second
 	defaultWriteDeadline = 5 * time.Second
 	admissionTime        = 15 * time.Second
+	// candidateHandshakeLimit allows the initial reliable retry points
+	// (2 s, then 6 s cumulative) before releasing one abandoned candidate,
+	// leaving time in the bounded 15 s admission window for a fresh peer.
+	candidateHandshakeLimit = 8 * time.Second
 )
 
 var (
@@ -70,9 +74,13 @@ type Server struct {
 
 	// Fixed A02 timing defaults; package tests may shorten them without
 	// exposing tunable timeout configuration in the public contract.
-	pingInterval  time.Duration
-	pingTimeout   time.Duration
-	writeDeadline time.Duration
+	pingInterval     time.Duration
+	pingTimeout      time.Duration
+	writeDeadline    time.Duration
+	candidateTimeout time.Duration
+	// candidateDone is an optional package-private test synchronization point
+	// invoked after a failed candidate releases its reservation.
+	candidateDone func(error)
 }
 
 // NewTCP validates cfg and takes ownership of listener on success.
@@ -113,7 +121,8 @@ func newServer(cfg Config, network string) (*Server, error) {
 	return &Server{
 		state: stateIdle, done: make(chan struct{}), tlsConfig: tlsConfig,
 		network: network, gateway: gateway, clientIP: clientIP, prefix: prefix,
-		pingInterval: defaultPingInterval, pingTimeout: defaultPingTimeout, writeDeadline: defaultWriteDeadline,
+		pingInterval: defaultPingInterval, pingTimeout: defaultPingTimeout,
+		writeDeadline: defaultWriteDeadline, candidateTimeout: candidateHandshakeLimit,
 	}, nil
 }
 
@@ -296,6 +305,20 @@ func (s *Server) Close() error {
 	err := s.closeErr
 	s.mu.Unlock()
 	return err
+}
+
+func (s *Server) candidateContext(admissionCtx context.Context) (context.Context, context.CancelFunc) {
+	limit := s.candidateTimeout
+	if limit <= 0 {
+		limit = candidateHandshakeLimit
+	}
+	return context.WithTimeout(admissionCtx, limit)
+}
+
+func (s *Server) candidateFailed(err error) {
+	if s.candidateDone != nil {
+		s.candidateDone(err)
+	}
 }
 
 func (s *Server) serve(runCtx, parentCtx context.Context, packets tunnel.PacketConn) error {

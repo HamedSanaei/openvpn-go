@@ -204,6 +204,20 @@ func (c *rawClient) sendPacket(t *testing.T, packet []byte) {
 	}
 }
 
+func plainClientResetFrame(t *testing.T, sender wire.SessionID) []byte {
+	t.Helper()
+	packet := wire.ControlPacket{Header: wire.Header{Opcode: wire.ClientReset}, Sender: sender, ID: 0}
+	prefix, err := packet.AppendPrefix(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := packet.AppendBody(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(prefix, body...)
+}
+
 func itoa(v int) string {
 	if v == 0 {
 		return "0"

@@ -26,11 +26,14 @@ func (s *Server) serveTCP(runCtx, parentCtx, admissionCtx context.Context, packe
 			}
 			return err
 		}
-		session, err := s.handshakeTCP(admissionCtx, conn)
+		candidateCtx, cancelCandidate := s.candidateContext(admissionCtx)
+		session, err := s.handshakeTCP(candidateCtx, conn)
+		cancelCandidate()
 		if err == nil {
 			_ = s.closeOwnedTransport()
 			return runServerSession(runCtx, packets, session)
 		}
+		s.candidateFailed(err)
 		if result := admissionResult(parentCtx, runCtx, admissionCtx); result != nil {
 			return result
 		}
