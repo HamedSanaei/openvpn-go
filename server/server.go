@@ -665,16 +665,19 @@ func (s *Server) reserveSession(identity tlscontrol.ServerIdentity, session *ser
 // not mark the pending record closing or cancel its lifetime context first.
 // Link-owned fields are assigned under sessionsMu so concurrent snapshots see
 // either the pending placeholder or the fully populated active session.
-func (s *Server) activateSession(session *serverSession, raw transport.PacketConn, mux *control.Mux, link *tlscontrol.ServerLink, channel *data.Channel, info tlscontrol.Negotiation) error {
+func (s *Server) activateSession(candidateCtx context.Context, session *serverSession, raw transport.PacketConn, mux *control.Mux, link *tlscontrol.ServerLink, channel *data.Channel, info tlscontrol.Negotiation) error {
 	s.sessionsMu.Lock()
 	defer s.sessionsMu.Unlock()
 	if s.sessions[session.id] != session || session.state != sessionPending {
-		if cause := context.Cause(session.ctx); cause != nil {
+		if cause := contextCancellationCause(session.ctx); cause != nil {
 			return cause
 		}
 		return ErrSessionDisconnected
 	}
-	if cause := context.Cause(session.ctx); cause != nil {
+	if cause := contextCancellationCause(session.ctx); cause != nil {
+		return cause
+	}
+	if cause := contextCancellationCause(candidateCtx); cause != nil {
 		return cause
 	}
 	session.raw = raw
@@ -756,6 +759,10 @@ func (s *Server) serverOptions(network string, admit func(tlscontrol.ServerIdent
 }
 
 func (s *Server) serverRekeyOptions(network string) tlscontrol.ServerOptions {
+	var checkSession func(context.Context, string) error
+	if s.sessionPolicy != nil {
+		checkSession = s.checkSessionPolicy
+	}
 	return tlscontrol.ServerOptions{
 		TLS:          s.tlsConfig,
 		Network:      network,
@@ -764,19 +771,7 @@ func (s *Server) serverRekeyOptions(network string) tlscontrol.ServerOptions {
 		PingTimeout:  s.pingTimeout,
 		AuthMode:     s.authMode,
 		Authenticate: s.authenticate,
-		CheckSession: func(ctx context.Context, userID string) error {
-			err := s.checkSessionPolicy(ctx, userID)
-			if err == nil {
-				return nil
-			}
-			if ctx.Err() != nil {
-				if cause := context.Cause(ctx); cause != nil {
-					return cause
-				}
-				return ctx.Err()
-			}
-			return err
-		},
+		CheckSession: checkSession,
 	}
 }
 

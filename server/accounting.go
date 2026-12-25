@@ -249,34 +249,42 @@ func (s *Server) deliverSessionClosed(snapshot SessionSnapshot) {
 	callback(snapshot)
 }
 
+// contextCancellationCause returns the preserved cancellation cause when ctx is
+// already observable as canceled or expired.
+func contextCancellationCause(ctx context.Context) error {
+	if ctx == nil || ctx.Err() == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return ctx.Err()
+}
+
 func callSessionPolicy(ctx context.Context, policy SessionPolicy, userID string) (err error) {
+	if cause := contextCancellationCause(ctx); cause != nil {
+		return cause
+	}
 	if policy == nil {
 		return nil
 	}
-	defer func() {
-		if recover() != nil {
-			err = errServerSessionPolicy
-		}
+	func() {
+		defer func() {
+			if recover() != nil {
+				err = errServerSessionPolicy
+			}
+		}()
+		err = policy(ctx, userID)
 	}()
-	if err := ctx.Err(); err != nil {
-		return err
+	if cause := contextCancellationCause(ctx); cause != nil {
+		return cause
 	}
-	return policy(ctx, userID)
+	if err != nil {
+		return tlscontrol.ErrAuth
+	}
+	return nil
 }
 
 func (s *Server) checkSessionPolicy(ctx context.Context, userID string) error {
-	if s.sessionPolicy == nil {
-		return nil
-	}
-	err := callSessionPolicy(ctx, s.sessionPolicy, userID)
-	if err == nil {
-		return nil
-	}
-	if ctx.Err() != nil {
-		if cause := context.Cause(ctx); cause != nil {
-			return cause
-		}
-		return ctx.Err()
-	}
-	return tlscontrol.ErrAuth
+	return callSessionPolicy(ctx, s.sessionPolicy, userID)
 }

@@ -59,6 +59,23 @@ func waitSessionSnapshot(t *testing.T, srv *Server, id uint64, description strin
 	return result
 }
 
+func serverSessionStateEmpty(srv *Server) bool {
+	srv.sessionsMu.RLock()
+	defer srv.sessionsMu.RUnlock()
+	if len(srv.sessions) != 0 || srv.reservedCount != 0 || len(srv.activeUsers) != 0 ||
+		len(srv.byIP) != 0 || len(srv.byPeerID) != 0 {
+		return false
+	}
+	return srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
+}
+
+func waitEmptySessionState(t *testing.T, srv *Server, description string) {
+	t.Helper()
+	waitForTestCondition(t, 3*time.Second, description, func() bool {
+		return serverSessionStateEmpty(srv)
+	})
+}
+
 func TestSessionAccountingExactIPv4IPv6AndSourceDrops(t *testing.T) {
 	pki := testPKI(t)
 	cfg := testServerConfig(t, pki)
@@ -824,99 +841,242 @@ func TestSessionPolicyInitialDenialRekeyDenialAndDisableRace(t *testing.T) {
 		}
 	})
 
-	t.Run("disconnect_during_policy_prevents_activation", func(t *testing.T) {
-		cfg := testServerConfig(t, pki)
-		cfg.AuthMode = CertificateAndPassword
-		cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
-			return "acct:" + req.Username, nil
-		}
-		entered := make(chan string, 1)
-		release := make(chan struct{})
-		var blockFirst atomic.Bool
-		blockFirst.Store(true)
-		cfg.SessionPolicy = func(ctx context.Context, userID string) error {
-			if blockFirst.Swap(false) {
-				entered <- userID
-				<-release
-				return nil // deliberately ignore cancellation to exercise the race
-			}
-			return nil
-		}
-		finalCh := make(chan SessionSnapshot, 2)
-		cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
-		srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- srv.Start(ctx, device) }()
+	t.Run("disable_during_admission_denies_late_success", func(t *testing.T) {
+		for _, network := range []string{"tcp", "udp"} {
+			t.Run(network, func(t *testing.T) {
+				cfg := testServerConfig(t, pki)
+				cfg.ClientIP = netip.Addr{}
+				cfg.MaxSessions = 2
+				cfg.AuthMode = CertificateAndPassword
+				if network == "udp" {
+					cfg.PingInterval = time.Second
+					cfg.PingTimeout = 2 * time.Second
+				}
+				cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+					if string(req.Password) != "pw" {
+						return "", errors.New("bad credentials")
+					}
+					return "acct:" + req.Username, nil
+				}
+				var disabled atomic.Bool
+				entered := make(chan struct{})
+				release := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+				var gateOnce sync.Once
+				cfg.SessionPolicy = func(ctx context.Context, userID string) error {
+					if userID != "acct:alice" {
+						return nil
+					}
+					if disabled.Load() {
+						return errors.New("private disabled policy detail")
+					}
+					gateOnce.Do(func() {
+						close(entered)
+						<-release
+						// Deliberately ignore cancellation and return late success.
+					})
+					return nil
+				}
+				finals := make(chan SessionSnapshot, 8)
+				cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finals <- snapshot }
+				srv, port, device, serverApp := startTestServer(t, network, cfg)
+				t.Cleanup(releaseGate)
+				candidateErrs := make(chan error, 4)
+				srv.candidateDone = func(err error) { candidateErrs <- err }
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- srv.Start(ctx, device) }()
 
-		c, err := client.New(passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
-		if err != nil {
-			t.Fatal(err)
-		}
-		connectDone := make(chan error, 1)
-		go func() { connectDone <- c.Connect(t.Context()) }()
-		var userID string
-		select {
-		case userID = <-entered:
-		case <-time.After(3 * time.Second):
-			t.Fatal("policy callback was not entered")
-		}
-		waitForTestCondition(t, 3*time.Second, "authorized pending snapshot", func() bool {
-			sessions := srv.Sessions()
-			if len(sessions) != 1 {
-				return false
-			}
-			return !sessions[0].Online && sessions[0].ConnectedAt.IsZero() && sessions[0].UserID == userID
-		})
-		if got := srv.DisconnectUser(userID); got != 1 {
-			t.Fatalf("DisconnectUser(policy-pending) = %d, want 1", got)
-		}
-		if got := srv.DisconnectUser(userID); got != 0 {
-			t.Fatalf("repeated DisconnectUser = %d, want 0", got)
-		}
-		close(release)
-		select {
-		case err := <-connectDone:
-			if err == nil {
-				t.Fatal("disconnected pending candidate connected")
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("pending candidate did not terminate after policy release")
-		}
-		_ = c.Close()
-		waitForTestCondition(t, 3*time.Second, "pending disconnect cleanup", func() bool {
-			return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
-		})
-		select {
-		case snapshot := <-finalCh:
-			t.Fatalf("unactivated pending session delivered callback: %+v", snapshot)
-		default:
-		}
-		// The server remains usable and the next admitted session gets a new
-		// stable session ID after policy accepts it.
-		fresh := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "bob", "pw", true))
-		checkBidirectional(t, fresh, serverApp, "fresh-after-policy-disconnect")
-		fresh.stop()
-		select {
-		case final := <-finalCh:
-			if final.UserID != "acct:bob" || final.ID == 0 {
-				t.Fatalf("fresh final snapshot = %+v", final)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("fresh session final callback missing")
-		}
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("server shutdown = %v", err)
+				alice, err := client.New(passwordClientConfig(pki, network, port, "alice", "pw", true))
+				if err != nil {
+					t.Fatal(err)
+				}
+				connectDone := make(chan error, 1)
+				go func() { connectDone <- alice.Connect(t.Context()) }()
+				select {
+				case <-entered:
+				case <-time.After(3 * time.Second):
+					t.Fatal("policy callback was not entered")
+				}
+				waitForTestCondition(t, 3*time.Second, "authorized pending Alice snapshot", func() bool {
+					sessions := srv.Sessions()
+					if len(sessions) != 1 {
+						return false
+					}
+					return !sessions[0].Online && sessions[0].ConnectedAt.IsZero() &&
+						sessions[0].UserID == "acct:alice"
+				})
+				disabled.Store(true)
+				if got := srv.DisconnectUser("acct:alice"); got != 1 {
+					t.Fatalf("DisconnectUser(policy-pending) = %d, want 1", got)
+				}
+				if got := srv.DisconnectUser("acct:alice"); got != 0 {
+					t.Fatalf("repeated DisconnectUser = %d, want 0", got)
+				}
+				releaseGate()
+				select {
+				case err := <-connectDone:
+					if err == nil {
+						t.Fatal("late policy success activated a disconnected pending candidate")
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("pending candidate did not terminate after late policy success")
+				}
+				_ = alice.Close()
+				select {
+				case candidateErr := <-candidateErrs:
+					if !errors.Is(candidateErr, ErrSessionDisconnected) {
+						t.Fatalf("late-success pending candidate error = %v, want ErrSessionDisconnected", candidateErr)
+					}
+				case <-time.After(3 * time.Second):
+					t.Fatal("late-success pending candidate did not report terminal cause")
+				}
+				waitEmptySessionState(t, srv, "late-success pending cleanup")
+				select {
+				case snapshot := <-finals:
+					t.Fatalf("unactivated pending session delivered final callback: %+v", snapshot)
+				default:
+				}
+
+				// The same disabled identity must be rejected by caller policy on
+				// a fresh cooperative handshake with actual generic AUTH_FAILED.
+				denied, err := client.New(passwordClientConfig(pki, network, port, "alice", "pw", true))
+				if err != nil {
+					t.Fatal(err)
+				}
+				denyCtx, denyCancel := context.WithTimeout(t.Context(), 5*time.Second)
+				err = denied.Connect(denyCtx)
+				denyCancel()
+				_ = denied.Close()
+				var typed *client.Error
+				if !errors.As(err, &typed) || typed.Code != client.CodeAuthentication {
+					t.Fatalf("fresh disabled Alice error = %v, want generic authentication failure", err)
+				}
+				if strings.Contains(err.Error(), "private disabled policy detail") {
+					t.Fatalf("policy detail leaked in denied Alice error: %v", err)
+				}
+				waitEmptySessionState(t, srv, "disabled fresh Alice denial cleanup")
+				select {
+				case snapshot := <-finals:
+					t.Fatalf("denied fresh Alice produced final callback: %+v", snapshot)
+				default:
+				}
+
+				bob := startRunningClient(t, passwordClientConfig(pki, network, port, "bob", "pw", true))
+				var bobSnapshot SessionSnapshot
+				waitForTestCondition(t, 3*time.Second, "Bob active while Alice disabled", func() bool {
+					sessions := srv.Sessions()
+					if len(sessions) != 1 || !sessions[0].Online {
+						return false
+					}
+					if sessions[0].UserID != "acct:bob" {
+						t.Fatalf("unexpected session while Alice disabled: %+v", sessions)
+					}
+					bobSnapshot = sessions[0]
+					return true
+				})
+				checkBidirectional(t, bob, serverApp, "bob-while-alice-disabled")
+				select {
+				case snapshot := <-finals:
+					t.Fatalf("disabled Alice produced phantom final callback: %+v", snapshot)
+				default:
+				}
+
+				disabled.Store(false)
+				alice2 := startRunningClient(t, passwordClientConfig(pki, network, port, "alice", "pw", true))
+				var aliceSnapshot SessionSnapshot
+				waitForTestCondition(t, 3*time.Second, "reenabled Alice and Bob active", func() bool {
+					sessions := srv.Sessions()
+					if len(sessions) != 2 {
+						return false
+					}
+					seen := make(map[string]SessionSnapshot, 2)
+					for _, snapshot := range sessions {
+						if !snapshot.Online {
+							return false
+						}
+						seen[snapshot.UserID] = snapshot
+					}
+					var ok bool
+					bobSnapshot, ok = seen["acct:bob"]
+					if !ok {
+						return false
+					}
+					aliceSnapshot, ok = seen["acct:alice"]
+					return ok
+				})
+				checkBidirectional(t, bob, serverApp, "bob-after-alice-reenabled")
+				checkBidirectional(t, alice2, serverApp, "alice-reenabled")
+
+				if got := srv.DisconnectUser("acct:bob"); got != 1 {
+					t.Fatalf("DisconnectUser(bob at cleanup) = %d, want 1", got)
+				}
+				if got := srv.DisconnectUser("acct:alice"); got != 1 {
+					t.Fatalf("DisconnectUser(alice at cleanup) = %d, want 1", got)
+				}
+				seenFinal := make(map[uint64]SessionSnapshot, 2)
+				deadline := time.After(5 * time.Second)
+				for len(seenFinal) < 2 {
+					select {
+					case snapshot := <-finals:
+						if _, duplicate := seenFinal[snapshot.ID]; duplicate {
+							t.Fatalf("duplicate final snapshot for session %d", snapshot.ID)
+						}
+						seenFinal[snapshot.ID] = snapshot
+					case <-deadline:
+						t.Fatalf("active final callbacks=%d, want 2", len(seenFinal))
+					}
+				}
+				for _, id := range []uint64{bobSnapshot.ID, aliceSnapshot.ID} {
+					final, ok := seenFinal[id]
+					if !ok || final.Online || final.EndedAt.IsZero() || final.TerminalReason != "disconnected" {
+						t.Fatalf("active session %d final snapshot = %+v (present=%t)", id, final, ok)
+					}
+				}
+				bob.stop()
+				alice2.stop()
+				waitEmptySessionState(t, srv, "disable race final cleanup")
+				select {
+				case extra := <-finals:
+					t.Fatalf("unexpected extra final snapshot: %+v", extra)
+				default:
+				}
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("server shutdown = %v", err)
+				}
+			})
 		}
 	})
 }
 
 func TestSessionPolicyErrorMappingAndPanicDenial(t *testing.T) {
-	if err := (&Server{}).checkSessionPolicy(t.Context(), "u"); err != nil {
-		t.Fatalf("nil policy = %v", err)
-	}
+	t.Run("nil_policy_live_and_canceled", func(t *testing.T) {
+		s := &Server{}
+		if err := s.checkSessionPolicy(t.Context(), "user"); err != nil {
+			t.Fatalf("live nil policy = %v", err)
+		}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(ErrSessionDisconnected)
+		if err := s.checkSessionPolicy(ctx, "user"); !errors.Is(err, ErrSessionDisconnected) {
+			t.Fatalf("canceled nil policy = %v, want terminal cause", err)
+		}
+	})
+	t.Run("live_success_invokes_once", func(t *testing.T) {
+		var calls atomic.Int32
+		s := &Server{sessionPolicy: func(context.Context, string) error {
+			calls.Add(1)
+			return nil
+		}}
+		if err := s.checkSessionPolicy(t.Context(), "user"); err != nil {
+			t.Fatalf("live successful policy = %v", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("policy calls = %d, want 1", calls.Load())
+		}
+	})
 	for name, policy := range map[string]SessionPolicy{
 		"arbitrary_error": func(context.Context, string) error { return errors.New("sensitive detail") },
 		"context_canceled_without_ctx": func(context.Context, string) error {
@@ -940,11 +1100,81 @@ func TestSessionPolicyErrorMappingAndPanicDenial(t *testing.T) {
 			}
 		})
 	}
-	s := &Server{sessionPolicy: func(context.Context, string) error { return nil }}
-	ctx, cancel := context.WithCancelCause(t.Context())
-	cancel(ErrSessionDisconnected)
-	if err := s.checkSessionPolicy(ctx, "user"); !errors.Is(err, ErrSessionDisconnected) {
-		t.Fatalf("canceled policy context = %v, want terminal cause", err)
+	t.Run("pre_canceled_skips_callback", func(t *testing.T) {
+		var calls atomic.Int32
+		s := &Server{sessionPolicy: func(context.Context, string) error {
+			calls.Add(1)
+			return nil
+		}}
+		ctx, cancel := context.WithCancelCause(t.Context())
+		cancel(ErrSessionDisconnected)
+		if err := s.checkSessionPolicy(ctx, "user"); !errors.Is(err, ErrSessionDisconnected) {
+			t.Fatalf("pre-canceled policy = %v, want terminal cause", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("pre-canceled callback calls = %d, want 0", calls.Load())
+		}
+	})
+	for _, tc := range []struct {
+		name     string
+		deadline bool
+		panic    bool
+	}{
+		{name: "late_nil_after_canceled_context"},
+		{name: "late_nil_after_deadline", deadline: true},
+		{name: "late_panic_after_canceled_context", panic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			releaseGate := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(releaseGate)
+			s := &Server{sessionPolicy: func(context.Context, string) error {
+				close(entered)
+				<-release
+				if tc.panic {
+					panic("sensitive late policy panic")
+				}
+				return nil // deliberately return late success
+			}}
+			var ctx context.Context
+			var expire func()
+			if tc.deadline {
+				manual := newManualDeadlineContext(t.Context())
+				ctx = manual
+				expire = manual.expire
+			} else {
+				cancelCtx, cancelCause := context.WithCancelCause(t.Context())
+				ctx = cancelCtx
+				expire = func() { cancelCause(ErrSessionDisconnected) }
+			}
+			result := make(chan error, 1)
+			go func() { result <- s.checkSessionPolicy(ctx, "user") }()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("policy callback was not entered")
+			}
+			expire()
+			releaseGate()
+			var err error
+			select {
+			case err = <-result:
+			case <-time.After(3 * time.Second):
+				t.Fatal("policy callback result was not returned")
+			}
+			if tc.deadline {
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("deadline policy result = %v, want DeadlineExceeded", err)
+				}
+			} else if !errors.Is(err, ErrSessionDisconnected) {
+				t.Fatalf("canceled policy result = %v, want terminal cause", err)
+			}
+			if err == nil || strings.Contains(err.Error(), "sensitive") {
+				t.Fatalf("late policy error leaked or missing: %v", err)
+			}
+		})
 	}
 }
 
@@ -1205,83 +1435,153 @@ func TestSessionPendingDisconnectAndRekeyDisconnect(t *testing.T) {
 	})
 
 	t.Run("disconnect_user_during_rekey", func(t *testing.T) {
-		cfg := testServerConfig(t, pki)
-		cfg.ClientIP = netip.Addr{}
-		cfg.MaxSessions = 4
-		cfg.AuthMode = CertificateAndPassword
-		cfg.RekeyInterval = -1
-		cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
-			return "acct:" + req.Username, nil
-		}
-		rekeyEntered := make(chan struct{}, 1)
-		var alicePolicyCalls atomic.Int32
-		cfg.SessionPolicy = func(ctx context.Context, userID string) error {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if userID == "acct:alice" && alicePolicyCalls.Add(1) > 1 {
+		for _, network := range []string{"tcp", "udp"} {
+			t.Run(network, func(t *testing.T) {
+				cfg := testServerConfig(t, pki)
+				cfg.ClientIP = netip.Addr{}
+				cfg.MaxSessions = 4
+				cfg.AuthMode = CertificateAndPassword
+				cfg.RekeyInterval = -1
+				cfg.PingInterval = time.Second
+				cfg.PingTimeout = 2 * time.Second
+				cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+					return "acct:" + req.Username, nil
+				}
+				var disabled atomic.Bool
+				rekeyEntered := make(chan struct{}, 1)
+				releasePolicy := make(chan struct{})
+				var releaseOnce sync.Once
+				releaseGate := func() { releaseOnce.Do(func() { close(releasePolicy) }) }
+				var gateOnce sync.Once
+				var alicePolicyCalls atomic.Int32
+				cfg.SessionPolicy = func(ctx context.Context, userID string) error {
+					if userID != "acct:alice" {
+						return nil
+					}
+					if alicePolicyCalls.Add(1) == 1 {
+						return nil
+					}
+					gateOnce.Do(func() {
+						select {
+						case rekeyEntered <- struct{}{}:
+						default:
+						}
+						<-releasePolicy
+						// Deliberately ignore cancellation and return late success.
+					})
+					return nil
+				}
+				finals := make(chan SessionSnapshot, 8)
+				cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finals <- snapshot }
+				srv, port, device, serverApp := startTestServer(t, network, cfg)
+				t.Cleanup(releaseGate)
+				var aliceSessionID atomic.Uint64
+				var alicePromotions atomic.Int32
+				srv.rekeyDone = func(sessionID uint64, _ uint8) {
+					if id := aliceSessionID.Load(); id != 0 && sessionID == id {
+						alicePromotions.Add(1)
+					}
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- srv.Start(ctx, device) }()
+
+				bob := startRunningClient(t, passwordClientConfig(pki, network, port, "bob", "pw", true))
+				aliceCfg := passwordClientConfig(pki, network, port, "alice", "pw", true)
+				aliceCfg.DisableTimedRekey = false
+				aliceCfg.RekeyInterval = time.Second
+				alice := startRunningClient(t, aliceCfg)
+				var aliceID, bobID uint64
+				waitForTestCondition(t, 3*time.Second, "policy sessions for rekey disconnect", func() bool {
+					sessions := srv.Sessions()
+					if len(sessions) != 2 {
+						return false
+					}
+					for _, snapshot := range sessions {
+						if !snapshot.Online {
+							return false
+						}
+						switch snapshot.UserID {
+						case "acct:alice":
+							aliceID = snapshot.ID
+						case "acct:bob":
+							bobID = snapshot.ID
+						}
+					}
+					return aliceID != 0 && bobID != 0
+				})
+				aliceSessionID.Store(aliceID)
+				checkBidirectional(t, alice, serverApp, "alice-before-policy-rekey-disconnect")
+				checkBidirectional(t, bob, serverApp, "bob-before-alice-policy-rekey-disconnect")
 				select {
-				case rekeyEntered <- struct{}{}:
+				case <-rekeyEntered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("rekey policy did not block")
+				}
+				disabled.Store(true)
+				if got := srv.DisconnectUser("acct:alice"); got != 1 {
+					t.Fatalf("DisconnectUser during rekey = %d, want 1", got)
+				}
+				if got := srv.DisconnectUser("acct:alice"); got != 0 {
+					t.Fatalf("repeated DisconnectUser during rekey = %d, want 0", got)
+				}
+				releaseGate()
+				var final SessionSnapshot
+				select {
+				case final = <-finals:
+				case <-time.After(5 * time.Second):
+					t.Fatal("rekey-disconnected alice did not finish")
+				}
+				if final.ID != aliceID || final.TerminalReason != "disconnected" || final.Online ||
+					final.EndedAt.IsZero() || final.RXPackets == 0 || final.TXPackets == 0 {
+					t.Fatalf("rekey-disconnect final snapshot = %+v", final)
+				}
+				if alicePromotions.Load() != 0 {
+					t.Fatalf("canceled Alice rekey promoted %d keys", alicePromotions.Load())
+				}
+				if alicePolicyCalls.Load() < 2 {
+					t.Fatalf("alice policy calls = %d, want initial+rekey", alicePolicyCalls.Load())
+				}
+				select {
+				case extra := <-finals:
+					t.Fatalf("duplicate final snapshot for rekey-disconnected Alice: %+v", extra)
 				default:
 				}
-				<-ctx.Done()
-				return ctx.Err()
-			}
-			return nil
-		}
-		finals := make(chan SessionSnapshot, 4)
-		cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finals <- snapshot }
-		srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		done := make(chan error, 1)
-		go func() { done <- srv.Start(ctx, device) }()
-
-		bob := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "bob", "pw", true))
-		aliceCfg := passwordClientConfig(pki, "tcp", port, "alice", "pw", true)
-		aliceCfg.DisableTimedRekey = false
-		aliceCfg.RekeyInterval = time.Second
-		alice := startRunningClient(t, aliceCfg)
-		waitForTestCondition(t, 3*time.Second, "policy sessions for rekey disconnect", func() bool {
-			sessions := srv.Sessions()
-			if len(sessions) != 2 {
-				return false
-			}
-			return sessions[0].Online && sessions[1].Online
-		})
-		var aliceID uint64
-		for _, snapshot := range srv.Sessions() {
-			if snapshot.UserID == "acct:alice" {
-				aliceID = snapshot.ID
-			}
-		}
-		select {
-		case <-rekeyEntered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("rekey policy did not block")
-		}
-		if got := srv.DisconnectUser("acct:alice"); got != 1 {
-			t.Fatalf("DisconnectUser during rekey = %d, want 1", got)
-		}
-		var final SessionSnapshot
-		select {
-		case final = <-finals:
-		case <-time.After(5 * time.Second):
-			t.Fatal("rekey-disconnected alice did not finish")
-		}
-		if final.ID != aliceID || final.TerminalReason != "disconnected" || final.Online {
-			t.Fatalf("rekey-disconnect final snapshot = %+v", final)
-		}
-		checkBidirectional(t, bob, serverApp, "bob-during-alice-rekey-disconnect")
-		alice.stop()
-		waitForTestCondition(t, 3*time.Second, "bob remains after rekey disconnect", func() bool {
-			sessions := srv.Sessions()
-			return len(sessions) == 1 && sessions[0].UserID == "acct:bob" && srv.pool.InUse() == 1 && srv.peerIDs.InUse() == 1
-		})
-		bob.stop()
-		cancel()
-		if err := <-done; !errors.Is(err, context.Canceled) {
-			t.Fatalf("server shutdown = %v", err)
+				checkBidirectional(t, bob, serverApp, "bob-during-alice-rekey-disconnect")
+				alice.stop()
+				waitForTestCondition(t, 3*time.Second, "bob remains after rekey disconnect", func() bool {
+					sessions := srv.Sessions()
+					return len(sessions) == 1 && sessions[0].ID == bobID &&
+						sessions[0].UserID == "acct:bob" && sessions[0].Online
+				})
+				if got := srv.DisconnectUser("acct:bob"); got != 1 {
+					t.Fatalf("DisconnectUser(bob cleanup) = %d, want 1", got)
+				}
+				var bobFinal SessionSnapshot
+				select {
+				case bobFinal = <-finals:
+				case <-time.After(5 * time.Second):
+					t.Fatal("bob final callback after rekey disconnect missing")
+				}
+				if bobFinal.ID != bobID || bobFinal.TerminalReason != "disconnected" || bobFinal.Online {
+					t.Fatalf("bob final snapshot = %+v", bobFinal)
+				}
+				select {
+				case extra := <-finals:
+					t.Fatalf("unexpected extra final snapshot: %+v", extra)
+				default:
+				}
+				bob.stop()
+				waitEmptySessionState(t, srv, "rekey disconnect final cleanup")
+				if disabled.Load() != true {
+					t.Fatal("disabled flag unexpectedly cleared during rekey test")
+				}
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("server shutdown = %v", err)
+				}
+			})
 		}
 	})
 }

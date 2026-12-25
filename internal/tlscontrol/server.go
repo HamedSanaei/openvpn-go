@@ -362,15 +362,24 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 }
 
 func callServerSessionCheck(ctx context.Context, check func(context.Context, string) error, userID string) (err error) {
-	defer func() {
-		if recover() != nil {
-			err = ErrAuth
-		}
-	}()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return check(ctx, userID)
+	func() {
+		defer func() {
+			if recover() != nil {
+				err = ErrAuth
+			}
+		}()
+		err = check(ctx, userID)
+	}()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		return ErrAuth
+	}
+	return nil
 }
 
 func validateServerAuthAndTLS(opts ServerOptions) error {

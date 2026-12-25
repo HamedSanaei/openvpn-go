@@ -275,6 +275,15 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 	}
 	watch(active)
 
+	closeUnusedRekey := func(res serverRekeyResult) {
+		if res.link != nil {
+			res.link.Close()
+		} else if res.stream != nil {
+			res.stream.Close()
+		}
+		pending = nil
+	}
+
 	workers.Go(func() {
 		plane.readNetwork(sessionCtx, session, packets, fail)
 	})
@@ -381,17 +390,23 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 				fail(res.err)
 				continue
 			}
+			if sessionCtx.Err() != nil {
+				closeUnusedRekey(res)
+				goto shutdown
+			}
 			promoteNow := time.Now()
 			var holdPreviousUntil time.Time
 			if !res.peerInitiated && !session.udp {
 				holdPreviousUntil = promoteNow.Add(min(timedTCPTransmitHandoff, s.candidateLimit()))
 			}
-			plane.mu.Lock()
-			err := plane.promoteLocked(
-				res.keyID, res.keys, promoteNow.Add(serverRekeyOverlap),
-				holdPreviousUntil, res.link.Info, sessionCtx.Done(), promoteNow,
+			promoted, err := plane.promoteRekeyResult(
+				sessionCtx, res.keyID, res.keys, promoteNow.Add(serverRekeyOverlap),
+				holdPreviousUntil, res.link.Info, promoteNow,
 			)
-			plane.mu.Unlock()
+			if !promoted && err == nil {
+				closeUnusedRekey(res)
+				goto shutdown
+			}
 			if err != nil {
 				res.link.Close()
 				pending = nil
@@ -529,6 +544,21 @@ shutdown:
 			Err:    terminal,
 		})
 	}
+}
+
+// promoteRekeyResult checks cancellation under the same plane lock that
+// serializes key promotion, rejecting an already-observed canceled session
+// without installing new keys or draining its early-frame queue for promotion.
+func (d *dataPlane) promoteRekeyResult(ctx context.Context, keyID uint8, keys crypt.DataKeys, expires, holdPreviousUntil time.Time, info tlscontrol.Negotiation, now time.Time) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if err := d.promoteLocked(keyID, keys, expires, holdPreviousUntil, info, ctx.Done(), now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // promoteLocked promotes one data generation and publishes its bounded batch

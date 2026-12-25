@@ -62,15 +62,18 @@ func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, canc
 		releaseReservation = func() { s.releaseSession(reserved) }
 		session.releaseReservation = releaseReservation
 		if policyErr := s.checkSessionPolicy(ctx, identity.UserID); policyErr != nil {
-			if cause := context.Cause(sessionCtx); cause != nil {
+			if cause := contextCancellationCause(sessionCtx); cause != nil {
 				return tlscontrol.ServerAssignment{}, nil, cause
 			}
-			if ctx.Err() != nil {
-				return tlscontrol.ServerAssignment{}, nil, context.Cause(ctx)
+			if cause := contextCancellationCause(ctx); cause != nil {
+				return tlscontrol.ServerAssignment{}, nil, cause
 			}
 			return tlscontrol.ServerAssignment{}, nil, policyErr
 		}
-		if cause := context.Cause(sessionCtx); cause != nil {
+		if cause := contextCancellationCause(sessionCtx); cause != nil {
+			return tlscontrol.ServerAssignment{}, nil, cause
+		}
+		if cause := contextCancellationCause(ctx); cause != nil {
 			return tlscontrol.ServerAssignment{}, nil, cause
 		}
 		s.sessionsMu.RLock()
@@ -96,7 +99,7 @@ func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, canc
 		return nil, err
 	}
 	mux.Expect(stream, data.NextKeyID(channel.KeyID()))
-	if err := s.activateSession(session, raw, mux, link, channel, link.Info); err != nil {
+	if err := s.activateSession(ctx, session, raw, mux, link, channel, link.Info); err != nil {
 		return nil, err
 	}
 	opened = true
