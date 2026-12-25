@@ -241,40 +241,64 @@ for 2.6.23 (`Control/Data/DataRekey/TLSAuthVariants/NegotiationPolicy`, 31.10s)
 and 2.7.9 (including `Community27EpochPolicy`, 26.05s).
 
 On 2026-12-25 in the same isolated `unshare --net` Ubuntu x86_64 namespace on
-the final corrected A04–A06 code (Go 1.26.11, `-race`), the combined inbound
-(`TestNativeServerOpenVPN*`) and outbound Go client regression suite passed
-against both pinned Community peers:
+verified code commit `ad9537dc5a64fa853906a2dd389f1f4aef41d09d` with Go
+1.26.11 and `-race`, the combined inbound (`TestNativeServerOpenVPN*`) and
+outbound Go client regression suite passed against both pinned Community
+peers. The table uses counts and durations from the rerun on
+`b521895a806f31cba8ce044780cabff6c0d279d0` (documentation-only over that
+code):
 
-| Peer | Executable SHA-256 | Inbound | Outbound | Result |
-|---|---|---|---|---|
-| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | 58/58 leaf reference subtests (6/6 test groups) | 8/8 suites, 170/170 leaf scenarios | 14/14 top-level suites, 244 PASS lines, 0 FAIL, 0 SKIP; 91.20s. |
-| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | 58/58 leaf reference subtests (6/6 test groups) | 7/7 applicable suites, 168/168 applicable leaf scenarios | 13/13 applicable top-level suites, 241 PASS lines, 0 FAIL, 1 SKIP; 97.85s. |
+| Peer | Executable SHA-256 | Inbound leaf scenarios | Outbound leaf scenarios | Top-level suites | PASS log lines | Result |
+|---|---|---|---|---|---|---|
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | 58/58 pass (6/6 suites) | 170/170 pass (8/8 suites) | 14/14 pass | 244 PASS, 0 FAIL, 0 SKIP | PASS in 90.40s. |
+| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | 58/58 pass (6/6 suites) | 168/168 applicable pass (7/7 applicable suites; 1 version-gated skip) | 13/13 applicable pass; 1 skip | 241 PASS, 0 FAIL, 1 SKIP | Applicable suites PASS in 99.38s. |
 
-Inbound coverage is 12/12 cert-only transport/TLS/cipher combinations, 2/2
-untrusted-client rejections, 16/16 positive and 6/6 negative auth-mode cases,
-4/4 pin/CRL policy denials, 10/10 outer control protection and forced-cookie
-modes (UDP/TCP × `plain`+`CookieForced`, `tls-auth`, `tls-crypt`,
-`tls-crypt-v2` non-cookie, `tls-crypt-v2`+`CookieForced`), and 8/8
-pool/topology/rekey leaf cases (concurrent dual-stack dynamic pool verifying
-parsed `PUSH_REPLY` addresses/topology with bidirectional IPv4 and IPv6
-payloads, disconnect isolation and lease reuse; IPv6-only dynamic pool with
-bidirectional IPv6 payload; `net30` and `p2p` topologies with parsed push
-configuration; UDP/TCP peer-initiated `--reneg-sec 2` and UDP server-initiated
-`tls-crypt` in-session data-channel rekey with strictly one `Initialization
-Sequence Completed` and bidirectional traffic before/after; and rekey
-identity-mismatch `AUTH_FAILED` teardown). Outbound coverage is
-`TestControlOpenVPN26` (23), `TestDataOpenVPN26` (120),
-`TestDataIPv6OpenVPN26` (1), `TestDataRekeyOpenVPN26` (2),
-`TestTLSAuthVariantsOpenVPN26` (8), `TestNegotiationPolicyOpenVPN26` (4),
-`TestNativeUDPFrameLimitInAuthenticatedMTU` (7), and for 2.7.9
-`TestCommunity27EpochPolicy` (2). Under 2.6.23, `TestCommunity27EpochPolicy`
-is a version-gated SKIP requiring 2.7.9 and is not counted as a 2.6.23 pass.
-`TestLegacyCommunityAEADPolicy` also reports SKIP on this host because the
-pinned OpenVPN 2.4.12/2.5.11 reference binaries are not installed; it is not
-counted as a pass. Focused P2 corrections on this code add deterministic
-TCP/UDP early-rekey ordering and replay checks, genuine sealed client-reset
-and wrapped-key admission fixtures, bounded token-bucket and IP-table
-isolation checks, and race-clean supervisor/rekey-denial lifecycle coverage.
+An earlier execution on code head `ad9537dc5a64fa853906a2dd389f1f4aef41d09d`
+took 91.20s for 2.7.9 and 97.85s for 2.6.23; the rerun on
+`b521895a806f31cba8ce044780cabff6c0d279d0` produced the same counts in 90.40s
+and 99.38s. Counts are separated as follows: top-level suites are the
+`go test -run` test functions; leaf scenarios are tests with no child
+subtests, each counted once; PASS log lines additionally include parent group
+lines emitted after their children pass. A skipped test is never counted as
+passed.
+
+Inbound coverage is 58/58 leaf scenarios across 6/6 suites: 12/12 cert-only
+transport/TLS/cipher combinations, 2/2 untrusted-client rejections, 16/16
+positive and 6/6 negative auth-mode cases, 4/4 pin/CRL policy denials, 10/10
+outer control protection and forced-cookie modes (UDP/TCP ×
+`plain`+`CookieForced`, `tls-auth`, `tls-crypt`, `tls-crypt-v2` non-cookie,
+`tls-crypt-v2`+`CookieForced`), and 8/8 pool/topology/rekey leaf cases
+(concurrent dual-stack dynamic pool verifying parsed `PUSH_REPLY`
+addresses/topology with bidirectional IPv4 and IPv6 payloads, disconnect
+isolation and lease reuse; IPv6-only dynamic pool with bidirectional IPv6
+payload; `net30` and `p2p` topologies with parsed push configuration; UDP/TCP
+peer-initiated `--reneg-sec 2` and UDP server-initiated `tls-crypt` in-session
+data-channel rekey with strictly one `Initialization Sequence Completed` and
+bidirectional traffic before/after; and rekey identity-mismatch
+`AUTH_FAILED` teardown).
+
+Outbound coverage on 2.7.9 is 170/170 leaf scenarios across 8/8 suites:
+`TestControlOpenVPN26` (25 leaf scenarios; 27 PASS log lines including its
+top-level and parent `authentication` group line),
+`TestDataOpenVPN26` (120), `TestDataIPv6OpenVPN26` (1),
+`TestDataRekeyOpenVPN26` (2), `TestTLSAuthVariantsOpenVPN26` (8),
+`TestNegotiationPolicyOpenVPN26` (5 leaf scenarios; 7 PASS log lines including
+its top-level and parent `optional_transport_hints` group line),
+`TestNativeUDPFrameLimitInAuthenticatedMTU` (7), and
+`TestCommunity27EpochPolicy` (2). The earlier per-suite listing of 23 for
+`TestControlOpenVPN26` and 4 for `TestNegotiationPolicyOpenVPN26` counted
+4-space result lines (including the parent group lines and omitting deeper
+nested leaf cases); the leaf totals reconcile to 170 as listed here. On
+2.6.23 the same 7 applicable outbound suites pass 168/168 applicable leaf
+scenarios; `TestCommunity27EpochPolicy` is a single version-gated SKIP leaf
+requiring 2.7.9 and is not counted as a 2.6.23 pass, so the 2.6.23 log has
+241 PASS lines and 1 SKIP line. `TestLegacyCommunityAEADPolicy` also reports
+SKIP on this host because the pinned OpenVPN 2.4.12/2.5.11 reference binaries
+are not installed; it is not counted as a pass. Focused P2 corrections on
+this code add deterministic TCP/UDP early-rekey ordering and replay checks,
+genuine sealed client-reset and wrapped-key admission fixtures, bounded
+token-bucket and IP-table isolation checks, and race-clean supervisor/
+rekey-denial lifecycle coverage.
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with disposable TUN addresses configured from parsed, verified `PUSH_REPLY`

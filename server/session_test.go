@@ -461,27 +461,27 @@ func runEarlyRekeyOrderingTest(t *testing.T, udp, reorder bool) {
 	// Hold plane.mu so the inbound worker receives the newer normal frame
 	// from the mux and retains it while waiting to open it. Promotion then
 	// publishes the early batch coherently under the same lock.
-	plane.mu.Lock()
-	if err := injectRaw.WritePacket(t.Context(), normalFrame); err != nil {
-		plane.mu.Unlock()
-		t.Fatal(err)
-	}
-	waitForTestCondition(t, 3*time.Second, "normal inbound frame retained before promotion", func() bool {
-		return mux.DataQueueStats().HighWater >= 1 && len(mux.Data()) == 0
-	})
-	if err := plane.promoteLocked(
-		1, nextKeys.Peer(), time.Now().Add(time.Minute), time.Time{},
-		tlscontrol.Negotiation{}, sessionCtx.Done(), time.Now(),
-	); err != nil {
-		plane.mu.Unlock()
-		t.Fatal(err)
-	}
-	if plane.pendingKeyID != 0 || len(plane.early.frames) != 0 || len(plane.promoted) != 1 {
-		plane.mu.Unlock()
-		t.Fatalf("incoherent promotion state: pending=%d early=%d promoted=%d",
-			plane.pendingKeyID, len(plane.early.frames), len(plane.promoted))
-	}
-	plane.mu.Unlock()
+	func() {
+		plane.mu.Lock()
+		defer plane.mu.Unlock()
+
+		if err := injectRaw.WritePacket(t.Context(), normalFrame); err != nil {
+			t.Fatal(err)
+		}
+		waitForTestCondition(t, 3*time.Second, "normal inbound frame retained before promotion", func() bool {
+			return mux.DataQueueStats().HighWater >= 1 && len(mux.Data()) == 0
+		})
+		if err := plane.promoteLocked(
+			1, nextKeys.Peer(), time.Now().Add(time.Minute), time.Time{},
+			tlscontrol.Negotiation{}, sessionCtx.Done(), time.Now(),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if plane.pendingKeyID != 0 || len(plane.early.frames) != 0 || len(plane.promoted) != 1 {
+			t.Fatalf("incoherent promotion state: pending=%d early=%d promoted=%d",
+				plane.pendingKeyID, len(plane.early.frames), len(plane.promoted))
+		}
+	}()
 
 	readPayload := func() string {
 		t.Helper()
