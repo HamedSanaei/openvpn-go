@@ -22,7 +22,6 @@ import (
 
 type runningAuthServer struct {
 	server *Server
-	port   uint16
 	cancel context.CancelFunc
 	done   <-chan error
 	joined atomic.Bool
@@ -79,12 +78,74 @@ func authTestServer(t *testing.T, network string, cfg Config) (*Server, uint16) 
 	return server, port
 }
 
-func startAuthTestServer(t *testing.T, server *Server, port uint16, device transport.PacketConn) *runningAuthServer {
+func closeServerBounded(t *testing.T, server *Server, cancel context.CancelFunc, done <-chan error, want error, joined *atomic.Bool, emergency func()) {
+	t.Helper()
+	closeResult := make(chan error, 1)
+	go func() { closeResult <- server.Close() }()
+	var closeErr error
+	select {
+	case closeErr = <-closeResult:
+	case <-time.After(5 * time.Second):
+		if cancel != nil {
+			cancel()
+		}
+		if emergency != nil {
+			emergency()
+		}
+		if joined != nil {
+			joined.Store(true)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+		t.Fatalf("server Close did not finish within 5s")
+	}
+	var startErr error
+	select {
+	case startErr = <-done:
+	case <-time.After(5 * time.Second):
+		if cancel != nil {
+			cancel()
+		}
+		if emergency != nil {
+			emergency()
+		}
+		if joined != nil {
+			joined.Store(true)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+		}
+		t.Fatalf("server Start did not finish within 5s after Close")
+	}
+	if joined != nil {
+		joined.Store(true)
+	}
+	if closeErr != nil {
+		t.Fatalf("server Close: %v", closeErr)
+	}
+	if want != nil {
+		if !errors.Is(startErr, want) {
+			t.Fatalf("server terminal = %v, want %v", startErr, want)
+		}
+	} else if startErr == nil {
+		t.Fatal("server Start returned nil")
+	}
+}
+
+func (r *runningAuthServer) closeBounded(t *testing.T, want error, emergency func()) {
+	t.Helper()
+	closeServerBounded(t, r.server, r.cancel, r.done, want, &r.joined, emergency)
+}
+
+func startAuthTestServer(t *testing.T, server *Server, device transport.PacketConn) *runningAuthServer {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- server.Start(ctx, device) }()
-	running := &runningAuthServer{server: server, port: port, cancel: cancel, done: done}
+	running := &runningAuthServer{server: server, cancel: cancel, done: done}
 	t.Cleanup(func() {
 		if !running.joined.CompareAndSwap(false, true) {
 			return
@@ -136,9 +197,11 @@ func connectAndCheckPayload(t *testing.T, cfg client.Config, serverApp transport
 	stop := func() {
 		stopOnce.Do(func() {
 			cancel()
-			_ = c.Close()
 			select {
 			case <-runDone:
+				if err := c.Close(); err != nil {
+					t.Errorf("client Close: %v", err)
+				}
 			case <-time.After(5 * time.Second):
 				t.Errorf("client Run did not finish within 5s")
 			}
@@ -216,7 +279,7 @@ func TestAuthModesEndToEnd(t *testing.T) {
 				device := &countedTunnel{PacketConn: deviceRaw}
 				identities := make(chan tlscontrol.ServerIdentity, 1)
 				server.identityDone = func(id tlscontrol.ServerIdentity) { identities <- id }
-				running := startAuthTestServer(t, server, port, device)
+				running := startAuthTestServer(t, server, device)
 				clientCfg := testClientConfig(pki, network, port)
 				if tc.mode == CertificateOnly {
 					clientCfg.Credentials = nil
@@ -291,7 +354,7 @@ func TestAuthRejectsWrongCredentialsWithoutLeaking(t *testing.T) {
 			device := &countedTunnel{PacketConn: deviceRaw}
 			candidateErrs := make(chan error, 4)
 			server.candidateDone = func(err error) { candidateErrs <- err }
-			running := startAuthTestServer(t, server, port, device)
+			running := startAuthTestServer(t, server, device)
 
 			bad, err := client.New(passwordClientConfig(pki, network, port, "alice", "wrong-synthetic-password", true))
 			if err != nil {
@@ -355,7 +418,7 @@ func TestAuthCallbackFailuresAndCancellation(t *testing.T) {
 			})
 			candidateErrs := make(chan error, 1)
 			server.candidateDone = func(err error) { candidateErrs <- err }
-			running := startAuthTestServer(t, server, port, deviceRaw)
+			running := startAuthTestServer(t, server, deviceRaw)
 			bad, err := client.New(passwordClientConfig(pki, "tcp", port, "alice", "secret", true))
 			if err != nil {
 				t.Fatal(err)
@@ -395,7 +458,7 @@ func TestAuthCallbackFailuresAndCancellation(t *testing.T) {
 			_ = deviceRaw.Close()
 			_ = app.Close()
 		})
-		running := startAuthTestServer(t, server, port, deviceRaw)
+		running := startAuthTestServer(t, server, deviceRaw)
 		bad, err := client.New(passwordClientConfig(pki, "tcp", port, "alice", "secret", true))
 		if err != nil {
 			t.Fatal(err)
@@ -421,11 +484,10 @@ func TestAuthCallbackFailuresAndCancellation(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("callback not entered")
 		}
-		if err := server.Close(); err != nil {
-			t.Fatal(err)
-		}
-		running.cancel = nil
-		running.stop(t, ErrClosed)
+		running.closeBounded(t, ErrClosed, func() {
+			_ = deviceRaw.Close()
+			_ = app.Close()
+		})
 	})
 }
 
@@ -465,7 +527,7 @@ func TestAuthTrustPinsCRLAndPurpose(t *testing.T) {
 			})
 			candidateErrs := make(chan error, 1)
 			server.candidateDone = func(err error) { candidateErrs <- err }
-			running := startAuthTestServer(t, server, port, deviceRaw)
+			running := startAuthTestServer(t, server, deviceRaw)
 			clientCfg := passwordClientConfig(pki, "tcp", port, "alice", "secret", true)
 			clientCfg.TLS.Certificate, clientCfg.TLS.PrivateKey = tc.identity.Certificate, tc.identity.PrivateKey
 			c, err := client.New(clientCfg)
@@ -578,7 +640,7 @@ func TestDefaultCertIdentityIsStableAndLeafSpecific(t *testing.T) {
 				})
 				identities := make(chan tlscontrol.ServerIdentity, 1)
 				server.identityDone = func(identity tlscontrol.ServerIdentity) { identities <- identity }
-				running := startAuthTestServer(t, server, port, deviceRaw)
+				running := startAuthTestServer(t, server, deviceRaw)
 				clientCfg := testClientConfig(pki, "tcp", port)
 				clientCfg.TLS.Certificate, clientCfg.TLS.PrivateKey = id.Certificate, id.PrivateKey
 				c, err := client.New(clientCfg)
@@ -632,7 +694,7 @@ func TestOptionalCertificatePolicyAndCertOnlyCallback(t *testing.T) {
 	server, port := authTestServer(t, "tcp", cfg)
 	candidateErrs := make(chan error, 1)
 	server.candidateDone = func(err error) { candidateErrs <- err }
-	running := startAuthTestServer(t, server, port, deviceRaw)
+	running := startAuthTestServer(t, server, deviceRaw)
 	bad, err := client.New(passwordClientConfig(pki, "tcp", port, "alice", "secret", false))
 	if err != nil {
 		t.Fatal(err)
@@ -677,7 +739,7 @@ func TestOptionalCertificatePolicyAndCertOnlyCallback(t *testing.T) {
 		})
 		ids := make(chan tlscontrol.ServerIdentity, 1)
 		serverRaw.identityDone = func(id tlscontrol.ServerIdentity) { ids <- id }
-		subRunning := startAuthTestServer(t, serverRaw, port, dev)
+		subRunning := startAuthTestServer(t, serverRaw, dev)
 		clientCfg := testClientConfig(pki, network, port)
 		clientCfg.TLS.Certificate, clientCfg.TLS.PrivateKey = identity.Certificate, identity.PrivateKey
 		c, err := client.New(clientCfg)
@@ -740,7 +802,7 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 	server.candidateDone = func(err error) { candidateErrs <- err }
 	identities := make(chan tlscontrol.ServerIdentity, 2)
 	server.identityDone = func(id tlscontrol.ServerIdentity) { identities <- id }
-	running := startAuthTestServer(t, server, port, deviceRaw)
+	running := startAuthTestServer(t, server, deviceRaw)
 
 	// Actually presented untrusted certificate with good credentials must fail
 	// before the authenticator callback runs.
@@ -806,7 +868,7 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 			ids := make(chan tlscontrol.ServerIdentity, 1)
 			serverRaw.candidateDone = func(err error) { errs <- err }
 			serverRaw.identityDone = func(id tlscontrol.ServerIdentity) { ids <- id }
-			subRunning := startAuthTestServer(t, serverRaw, port, dev)
+			subRunning := startAuthTestServer(t, serverRaw, dev)
 			leaf := pki.IssueClient(t, 70, tc.edit)
 			raw, handshakeErr := dialRawClientAttempt(t, "tcp", port, pki, leaf, true)
 			if raw != nil {
@@ -877,7 +939,7 @@ func TestPasswordModesMissingCredentialsSendGenericAuthFailed(t *testing.T) {
 				server.candidateDone = func(err error) { errs <- err }
 				ids := make(chan tlscontrol.ServerIdentity, 1)
 				server.identityDone = func(id tlscontrol.ServerIdentity) { ids <- id }
-				running := startAuthTestServer(t, server, port, dev)
+				running := startAuthTestServer(t, server, dev)
 				raw := dialRawClient(t, network, port, pki)
 				raw.sendKeyMethodWithCredentials(t, network, tc.username, tc.password)
 				_ = raw.tls.SetReadDeadline(time.Now().Add(2 * time.Second))
@@ -923,7 +985,7 @@ func TestPasswordOnlyVerifiesServerIdentity(t *testing.T) {
 		_ = dev.Close()
 		_ = peer.Close()
 	})
-	running := startAuthTestServer(t, server, port, dev)
+	running := startAuthTestServer(t, server, dev)
 	for _, edit := range []func(*client.Config){
 		func(c *client.Config) { c.TLS.CA = other.CA },
 		func(c *client.Config) { c.Endpoints[0].ServerName = "wrong.example.test" },
@@ -971,24 +1033,43 @@ func TestAuthRejectionDeliversAuthFailedUnderDelayedConsumerAndBoundsStalledPeer
 			server.candidateDone = func(err error) { candidateErrs <- err }
 			identities := make(chan tlscontrol.ServerIdentity, 2)
 			server.identityDone = func(id tlscontrol.ServerIdentity) { identities <- id }
-			running := startAuthTestServer(t, server, port, device)
+			running := startAuthTestServer(t, server, device)
 
 			// Reproduce the exact Go client ordering: read KM2 reply, write
 			// PUSH_REQUEST (which piggybacks reliable ACKs for KM2 and AUTH_FAILED),
-			// then pause before reading AUTH_FAILED from TLS.
+			// synchronize the control flight and ACKs, then delay reading
+			// AUTH_FAILED from TLS while keeping the transport open.
 			raw := dialRawClient(t, network, port, pki)
 			raw.sendKeyMethodWithCredentials(t, network, "alice", "secret")
 			if _, err := raw.tls.Write([]byte("PUSH_REQUEST\x00")); err != nil {
 				raw.close()
 				t.Fatalf("write PUSH_REQUEST = %v", err)
 			}
-			time.Sleep(40 * time.Millisecond)
+			drainCtx, cancelDrain := context.WithTimeout(t.Context(), 2*time.Second)
+			drainErr := raw.stream.Drain(drainCtx)
+			cancelDrain()
+			if drainErr != nil {
+				raw.close()
+				t.Fatalf("drain PUSH_REQUEST flight = %v", drainErr)
+			}
+			select {
+			case serverErr := <-candidateErrs:
+				raw.close()
+				t.Fatalf("rejected candidate released before AUTH_FAILED consumption: %v", serverErr)
+			default:
+			}
 			_ = raw.tls.SetReadDeadline(time.Now().Add(2 * time.Second))
 			command, err := raw.reader.ReadSlice(0)
 			if err != nil || string(bytes.TrimSuffix(command, []byte{0})) != "AUTH_FAILED" {
 				streamErr := raw.stream.Err()
 				raw.close()
 				t.Fatalf("delayed consumer command = %q err=%v streamErr=%v, want generic AUTH_FAILED", command, err, streamErr)
+			}
+			select {
+			case serverErr := <-candidateErrs:
+				raw.close()
+				t.Fatalf("rejected candidate released before peer close after AUTH_FAILED consumption: %v", serverErr)
+			default:
 			}
 			raw.close()
 			select {
@@ -1078,7 +1159,7 @@ func TestAuthRejectionDeliversAuthFailedUnderDelayedConsumerAndBoundsStalledPeer
 			})
 			candidateErrs := make(chan error, 4)
 			server.candidateDone = func(err error) { candidateErrs <- err }
-			running := startAuthTestServer(t, server, port, deviceRaw)
+			running := startAuthTestServer(t, server, deviceRaw)
 
 			// Peer ACKs AUTH_FAILED (via PUSH_REQUEST) and then stalls without
 			// reading AUTH_FAILED or closing the connection. Rejection must stay
@@ -1127,7 +1208,7 @@ func TestAuthRejectionDeliversAuthFailedUnderDelayedConsumerAndBoundsStalledPeer
 		})
 		candidateErrs := make(chan error, 2)
 		server.candidateDone = func(err error) { candidateErrs <- err }
-		running := startAuthTestServer(t, server, port, deviceRaw)
+		running := startAuthTestServer(t, server, deviceRaw)
 
 		flood := dialRawClient(t, "tcp", port, pki)
 		defer flood.close()
@@ -1160,16 +1241,34 @@ func TestAuthRejectionDeliversAuthFailedUnderDelayedConsumerAndBoundsStalledPeer
 			_ = deviceRaw.Close()
 			_ = app.Close()
 		})
-		running := startAuthTestServer(t, server, port, deviceRaw)
+		candidateErrs := make(chan error, 1)
+		server.candidateDone = func(err error) { candidateErrs <- err }
+		running := startAuthTestServer(t, server, deviceRaw)
 		stalled := dialRawClient(t, "tcp", port, pki)
 		defer stalled.close()
 		stalled.sendKeyMethodWithCredentials(t, "tcp", "alice", "wrong")
-		_, _ = stalled.tls.Write([]byte("PUSH_REQUEST\x00"))
-		time.Sleep(15 * time.Millisecond)
-		if err := server.Close(); err != nil {
-			t.Fatal(err)
+		if _, err := stalled.tls.Write([]byte("PUSH_REQUEST\x00")); err != nil {
+			t.Fatalf("write PUSH_REQUEST = %v", err)
 		}
-		running.cancel = nil
-		running.stop(t, ErrClosed)
+		_ = stalled.tls.SetReadDeadline(time.Now().Add(2 * time.Second))
+		command, err := stalled.reader.ReadSlice(0)
+		if err != nil || string(bytes.TrimSuffix(command, []byte{0})) != "AUTH_FAILED" {
+			t.Fatalf("canceled rejection command = %q err=%v, want generic AUTH_FAILED", command, err)
+		}
+		drainCtx, cancelDrain := context.WithTimeout(t.Context(), 2*time.Second)
+		drainErr := stalled.stream.Drain(drainCtx)
+		cancelDrain()
+		if drainErr != nil {
+			t.Fatalf("drain AUTH_FAILED ACKs = %v", drainErr)
+		}
+		select {
+		case serverErr := <-candidateErrs:
+			t.Fatalf("rejected candidate completed before explicit Close: %v", serverErr)
+		default:
+		}
+		running.closeBounded(t, ErrClosed, func() {
+			_ = deviceRaw.Close()
+			_ = app.Close()
+		})
 	})
 }

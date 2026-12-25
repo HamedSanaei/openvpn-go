@@ -748,10 +748,10 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			server, port, device, app, done, joined := startSessionServer(t, network, testServerConfig(t, pki), ctx, cancel, nil)
 			stopClient := connectAndCheckPayload(t, testClientConfig(pki, network, port), app)
-			if err := server.Close(); err != nil {
-				t.Fatal(err)
-			}
-			awaitTerminal(t, server, done, joined, ErrClosed)
+			closeServerBounded(t, server, cancel, done, ErrClosed, joined, func() {
+				_ = device.PacketConn.Close()
+				_ = app.Close()
+			})
 			stopClient()
 			cancel()
 			if device.closes.Load() != 0 {
