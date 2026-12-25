@@ -393,7 +393,7 @@ func TestServerTLSConfigKeyUsagePurposeAndOptionalPolicy(t *testing.T) {
 }
 
 func TestServerTLSConfigSnapshotsPolicyInputs(t *testing.T) {
-	pki := testPKIForTLS(t)
+	pki := testkit.NewPKI(t)
 	root := parseTestCertificate(t, pki.CA)
 	roots := x509.NewCertPool()
 	roots.AddCert(root)
@@ -401,34 +401,77 @@ func TestServerTLSConfigSnapshotsPolicyInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	state := func(identity testkit.Identity) tls.ConnectionState {
+		leaf := parseTestCertificate(t, identity.Certificate)
+		return tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{leaf},
+			VerifiedChains:   [][]*x509.Certificate{{leaf, root}},
+		}
+	}
+	otherLeaf := pki.IssueClient(t, 8, nil)
+
+	// Pin snapshot is enforced independently of CRL/roots.
 	pins := []string{testkit.Fingerprint(pki.Client)}
-	pinBytes := []byte(pins[0])
-	revoked := pki.IssueClient(t, 7, nil)
-	crl := pki.RevocationList(t, time.Now(), 7)
-	cfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+	pinCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
 		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
-		ClientFingerprints: pins, ClientCRL: crl,
+		ClientFingerprints: pins,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	pinBytes[0] ^= 0xff
+	if err := pinCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("original allowed pin rejected: %v", err)
+	}
+	if err := pinCfg.VerifyConnection(state(otherLeaf)); !errors.Is(err, ErrCertificate) {
+		t.Fatalf("original pin did not reject other leaf: %v", err)
+	}
 	pins[0] = "00:00"
+	if err := pinCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("mutated pin array affected snapshot: %v", err)
+	}
+
+	// CRL snapshot is enforced independently of pins.
+	revoked := pki.IssueClient(t, 7, nil)
+	crl := pki.RevocationList(t, time.Now(), 7)
+	crlCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCRL: crl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := crlCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("non-revoked leaf rejected by CRL: %v", err)
+	}
+	if err := crlCfg.VerifyConnection(state(revoked)); !errors.Is(err, ErrCertificate) {
+		t.Fatalf("revoked leaf was not rejected: %v", err)
+	}
 	for i := range crl {
 		crl[i] = 0
 	}
-	other := testPKIForTLS(t)
+	if err := crlCfg.VerifyConnection(state(revoked)); !errors.Is(err, ErrCertificate) {
+		t.Fatalf("mutated CRL bytes affected snapshot: %v", err)
+	}
+	if err := crlCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("mutated CRL rejected allowed leaf: %v", err)
+	}
+
+	// The client root pool is cloned at construction.
+	rootCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := testkit.NewPKI(t)
 	roots.AddCert(parseTestCertificate(t, other.CA))
-	// Original pin and CRL snapshot still reject the revoked leaf.
-	leaf := parseTestCertificate(t, revoked.Certificate)
-	if err := cfg.VerifyConnection(tls.ConnectionState{
-		PeerCertificates: []*x509.Certificate{leaf}, VerifiedChains: [][]*x509.Certificate{{leaf, root}},
-	}); !errors.Is(err, ErrCertificate) {
-		t.Fatalf("mutated inputs affected snapshot: %v", err)
+	otherClient := parseTestCertificate(t, other.Client.Certificate)
+	if _, err := otherClient.Verify(x509.VerifyOptions{
+		Roots: rootCfg.ClientCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err == nil {
+		t.Fatal("caller root pool mutation affected cloned ServerTLSConfig trust")
 	}
 }
-
-func testPKIForTLS(t *testing.T) testkit.PKI { return testkit.NewPKI(t) }
 
 func parseTestCertificate(t *testing.T, data []byte) *x509.Certificate {
 	t.Helper()

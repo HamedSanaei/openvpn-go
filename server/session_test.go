@@ -72,6 +72,15 @@ func dialRawClient(t *testing.T, network string, port uint16, pki testkit.PKI) *
 
 func dialRawClientWithIdentity(t *testing.T, network string, port uint16, pki testkit.PKI, identityData testkit.Identity, forceCertificate bool) *rawClient {
 	t.Helper()
+	client, err := dialRawClientAttempt(t, network, port, pki, identityData, forceCertificate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+func dialRawClientAttempt(t *testing.T, network string, port uint16, pki testkit.PKI, identityData testkit.Identity, forceCertificate bool) (*rawClient, error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	tcp := network == "tcp"
@@ -130,13 +139,13 @@ func dialRawClientWithIdentity(t *testing.T, network string, port uint16, pki te
 	client.tls = tls.Client(stream.Conn(), tlsConfig)
 	if err := client.tls.HandshakeContext(ctx); err != nil {
 		client.close()
-		t.Fatal(err)
+		return nil, err
 	}
 	client.reader = bufio.NewReaderSize(client.tls, 4096)
-	return client
+	return client, nil
 }
 
-func (c *rawClient) sendKeyMethodAndPush(t *testing.T, network string) {
+func (c *rawClient) sendKeyMethodWithCredentials(t *testing.T, network, username, password string) {
 	t.Helper()
 	request := make([]byte, 5+48+32+32)
 	request[4] = 2
@@ -149,7 +158,7 @@ func (c *rawClient) sendKeyMethodAndPush(t *testing.T, network string) {
 	}
 	options := "V4,dev-type tun,link-mtu 1555,tun-mtu 1500,proto " + proto +
 		",cipher AES-256-GCM,auth SHA1,keysize 256,key-method 2,tls-client"
-	for _, value := range []string{options, "", "", "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM\n"} {
+	for _, value := range []string{options, username, password, "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM\n"} {
 		if value == "" {
 			request = binary.BigEndian.AppendUint16(request, 0)
 			continue
@@ -183,6 +192,11 @@ func (c *rawClient) sendKeyMethodAndPush(t *testing.T, network string) {
 			}
 		}
 	}
+}
+
+func (c *rawClient) sendKeyMethodAndPush(t *testing.T, network string) {
+	t.Helper()
+	c.sendKeyMethodWithCredentials(t, network, "", "")
 	if _, err := c.tls.Write([]byte("PUSH_REQUEST\x00")); err != nil {
 		t.Fatal(err)
 	}

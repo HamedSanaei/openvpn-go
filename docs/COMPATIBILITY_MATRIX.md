@@ -182,11 +182,12 @@ claim is made.
 
 A03 adds opt-in inbound authentication modes through `Config.AuthMode` and
 `Config.Authenticate`: certificate-only (zero value), certificate+password,
-optional certificate+password, and password-only. The callback receives a
-borrowed password slice, verified-certificate presence/fingerprint and the
-candidate context, and returns an opaque stable user ID; arbitrary backend
-errors and panics are redacted to generic `AUTH_FAILED` after the required
-key-method response. Certificate modes require explicit roots and support
+optional certificate+password, and password-only. The callback runs synchronously on admission, receives a
+borrowed password slice (cleared immediately after authorization), verified-
+certificate presence/fingerprint and the candidate context, and returns an
+opaque stable user ID; it must honor context and must not call Close/lifecycle
+methods on the same server. Arbitrary backend errors and panics are redacted
+to generic `AUTH_FAILED` after the required key-method response. Certificate modes require explicit roots and support
 additive leaf pins, complete signed CRL snapshots and optional explicit
 client-purpose checks; policy is snapshotted at construction, checked at
 handshake time, and not hot-reloaded. Certificate-only without a callback
