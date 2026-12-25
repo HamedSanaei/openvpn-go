@@ -1,6 +1,14 @@
-// Package server defines the experimental A01/A02 configuration contract.
-// Listener and session execution are tracked in issue #231.
-// See docs/adr/0011-server-boundaries.md for lifecycle and ownership.
+// Package server implements one experimental, mutually authenticated,
+// TLS-mode IPv4 subnet session per Server instance (A02).
+//
+// The slice accepts one client over a caller-supplied TCP listener or UDP
+// socket, verifies its certificate, negotiates key method 2 with TLS exporter
+// keys and DATA_V2, and forwards fixed IPv4 packets through a borrowed
+// tunnel.PacketConn. Plain outer control framing is used; this is not a
+// production or multi-client VPN server. Unsupported tls-auth, tls-crypt,
+// tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password
+// authentication, IPv6 tunnel addresses, floating and rekey are rejected or
+// closed safely. See docs/adr/0011-server-boundaries.md.
 package server
 
 import (

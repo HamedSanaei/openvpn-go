@@ -40,7 +40,13 @@ func NewPKI(t testing.TB) PKI {
 // NewPKIWithServer allows tests to change the server template before signing.
 func NewPKIWithServer(t testing.TB, edit func(*x509.Certificate)) PKI {
 	t.Helper()
-	return newPKI(t, time.Hour, edit)
+	return newPKIWithEdits(t, time.Hour, edit, nil)
+}
+
+// NewPKIWithClient allows tests to change the client template before signing.
+func NewPKIWithClient(t testing.TB, edit func(*x509.Certificate)) PKI {
+	t.Helper()
+	return newPKIWithEdits(t, time.Hour, nil, edit)
 }
 
 // NewPKIForDuration mints a synthetic chain whose certificates all remain
@@ -50,10 +56,10 @@ func NewPKIForDuration(t testing.TB, duration time.Duration) PKI {
 	if duration <= 0 {
 		t.Fatal("synthetic PKI validity must be positive")
 	}
-	return newPKI(t, duration, nil)
+	return newPKIWithEdits(t, duration, nil, nil)
 }
 
-func newPKI(t testing.TB, duration time.Duration, edit func(*x509.Certificate)) PKI {
+func newPKIWithEdits(t testing.TB, duration time.Duration, serverEdit, clientEdit func(*x509.Certificate)) PKI {
 	t.Helper()
 	now := time.Now()
 	rootKey := key(t)
@@ -68,13 +74,16 @@ func newPKI(t testing.TB, duration time.Duration, edit func(*x509.Certificate)) 
 	server.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 	server.DNSNames = []string{TestServerName}
 	server.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1)}
-	if edit != nil {
-		edit(server)
+	if serverEdit != nil {
+		serverEdit(server)
 	}
 
 	client := certificate(3, "OpenVPN test client", now, duration)
 	client.KeyUsage = x509.KeyUsageDigitalSignature
 	client.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	if clientEdit != nil {
+		clientEdit(client)
+	}
 
 	return PKI{
 		CA:     ca.Certificate,

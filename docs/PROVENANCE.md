@@ -38,7 +38,11 @@ repository's production imports, the public wire draft and manual, existing
 project-generated exporter vectors and black-box Community peers. The
 role inventory and guard are project-authored. The prior-exposure
 disclosure in [CLEAN_ROOM.md](CLEAN_ROOM.md) applies. A01 adds no
-third-party source, fixtures or runtime dependencies.
+third-party source, fixtures or runtime dependencies. A02 reuses those public
+references and existing generated PKI/packet helpers for an independently
+authored server implementation; it adds no third-party source, fixtures,
+runtime dependencies or database schema. Official OpenVPN executables remain
+test-only reference clients in the isolated interop harness.
 
 Protocol citations identify interoperable behavior. Keep upstream code,
 expressive text, and tests out of project code and fixtures unless a

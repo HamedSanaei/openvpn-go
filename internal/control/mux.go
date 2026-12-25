@@ -67,14 +67,18 @@ type Mux struct {
 	drops     muxDropCounters
 	resets    chan Reset
 
-	mu      sync.Mutex
-	lanes   [8]*lane
-	local   wire.SessionID
-	peer    wire.SessionID
-	expect  uint8
-	txKey   uint8
-	ackLane *lane // Previous UDP lane can finish ACKs until the next reset is received.
-	readErr error
+	mu             sync.Mutex
+	lanes          [8]*lane
+	local          wire.SessionID
+	peer           wire.SessionID
+	expect         uint8
+	txKey          uint8
+	ackLane        *lane // Previous UDP lane can finish ACKs until the next reset is received.
+	readErr        error
+	server         bool
+	initial        chan *Stream
+	serverAccepted bool
+	serverStream   *Stream
 }
 
 type Reset struct {
@@ -97,6 +101,27 @@ func NewMux(packets transport.PacketConn, protection Protection, limit int, udp 
 }
 
 func NewMuxForDataFormat(packets transport.PacketConn, protection Protection, limit int, udp bool, capacity int, dataV1 bool) (*Mux, error) {
+	m, err := newMux(packets, protection, limit, udp, capacity, dataV1)
+	if err != nil {
+		return nil, err
+	}
+	go m.read()
+	return m, nil
+}
+
+// NewServerMux prepares plain outer control framing for one inbound server
+// session. A validated client reset creates the sole initial lane.
+func NewServerMux(packets transport.PacketConn, limit int, udp bool, capacity int) (*Mux, error) {
+	m, err := newMux(packets, Protection{}, limit, udp, capacity, false)
+	if err != nil {
+		return nil, err
+	}
+	m.server, m.initial = true, make(chan *Stream, 1)
+	go m.read()
+	return m, nil
+}
+
+func newMux(packets transport.PacketConn, protection Protection, limit int, udp bool, capacity int, dataV1 bool) (*Mux, error) {
 	if capacity < 0 || capacity > MaxDataQueueSize {
 		return nil, ErrProtection
 	}
@@ -109,14 +134,12 @@ func NewMuxForDataFormat(packets transport.PacketConn, protection Protection, li
 	}
 	c := newCodec(protection, uint32(time.Now().Unix()))
 	ctx, cancel := context.WithCancel(context.Background())
-	m := &Mux{
+	return &Mux{
 		raw: packets, limit: limit, chunkSize: chunkSize, udp: udp, dataV1: dataV1,
 		protection: &frameProtection{codec: c},
 		ctx:        ctx, cancel: cancel, done: make(chan struct{}), send: make(chan struct{}, 1),
 		data: make(chan []byte, capacity), resets: make(chan Reset, 1),
-	}
-	go m.read()
-	return m, nil
+	}, nil
 }
 
 func (m *Mux) StartInitial() (*Stream, error) {
@@ -124,7 +147,38 @@ func (m *Mux) StartInitial() (*Stream, error) {
 	if _, err := rand.Read(local[:]); err != nil || local == (wire.SessionID{}) {
 		return nil, ErrReliable
 	}
-	return m.start(0, local, wire.SessionID{}, nil)
+	return m.start(0, local, wire.SessionID{}, nil, false)
+}
+
+// AcceptInitial waits for the first valid client reset and returns the server
+// reliable stream. The initial reset is installed in its lane before later
+// packets can be dispatched, including on TCP.
+func (m *Mux) AcceptInitial(ctx context.Context) (*Stream, error) {
+	if !m.server {
+		return nil, ErrReliable
+	}
+	select {
+	case stream := <-m.initial:
+		if err := stream.WaitReady(ctx); err != nil {
+			stream.Close()
+			return nil, err
+		}
+		return stream, nil
+	case <-m.done:
+		return nil, m.Err()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// Err returns the terminal transport cause once the reader has stopped.
+func (m *Mux) Err() error {
+	select {
+	case <-m.done:
+		return m.terminalError()
+	default:
+		return nil
+	}
 }
 
 func (m *Mux) Expect(stream *Stream, id uint8) {
@@ -140,7 +194,7 @@ func (m *Mux) StartRekey(id uint8, first Reset) (*Stream, error) {
 	if id == 0 || id != expect || peer == (wire.SessionID{}) || (first.KeyID != 0 && first.KeyID != id) {
 		return nil, ErrReliable
 	}
-	return m.start(id, local, peer, first.raw)
+	return m.start(id, local, peer, first.raw, false)
 }
 
 // RelayReset forwards a reset that was queued immediately before its lane was
@@ -157,7 +211,7 @@ func (m *Mux) RelayReset(reset Reset) {
 	}
 }
 
-func (m *Mux) start(id uint8, local, peer wire.SessionID, prepend []byte) (*Stream, error) {
+func (m *Mux) start(id uint8, local, peer wire.SessionID, prepend []byte, server bool) (*Stream, error) {
 	l := &lane{mux: m, id: id, input: make(chan []byte, windowSize), closed: make(chan struct{})}
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
@@ -179,6 +233,7 @@ func (m *Mux) start(id uint8, local, peer wire.SessionID, prepend []byte) (*Stre
 	m.mu.Unlock()
 
 	d := newDriver(l, m.protection, m.udp)
+	d.server = server
 	if m.dataV1 {
 		d.ackLimit = 4
 	}
@@ -205,6 +260,19 @@ func (m *Mux) Done() <-chan struct{} { return m.done }
 func (m *Mux) Close() {
 	m.cancel()
 	<-m.done
+	m.mu.Lock()
+	stream := m.serverStream
+	m.mu.Unlock()
+	if stream != nil {
+		stream.Close()
+	}
+	for {
+		select {
+		case <-m.initial:
+		default:
+			return
+		}
+	}
 }
 
 func (m *Mux) Write(ctx context.Context, packet []byte) error {
@@ -301,6 +369,8 @@ func (m *Mux) read() {
 		m.mu.Unlock()
 		if l != nil {
 			l.deliver(packet)
+		} else if m.server && h.KeyID == 0 && h.Opcode == wire.ClientReset && l == nil {
+			m.acceptServerReset(packet)
 		} else if h.KeyID != 0 && h.KeyID == expected && h.Opcode == wire.SoftReset && len(m.resets) == 0 {
 			p, counter, timestamp, err := m.protection.open(packet)
 			if err == nil && p.ID == 0 && len(p.Payload) == 0 && p.Sender == peer &&
@@ -314,6 +384,51 @@ func (m *Mux) read() {
 			}
 		}
 	}
+}
+
+func (m *Mux) acceptServerReset(packet []byte) {
+	m.mu.Lock()
+	accepted := m.serverAccepted
+	m.mu.Unlock()
+	if accepted {
+		return
+	}
+	p, counter, timestamp, err := m.protection.open(packet)
+	if err != nil || !validServerReset(p) || !m.protection.accept(counter, timestamp) {
+		return
+	}
+	var local wire.SessionID
+	if _, err := rand.Read(local[:]); err != nil || local == (wire.SessionID{}) {
+		m.mu.Lock()
+		m.readErr = ErrReliable
+		m.mu.Unlock()
+		m.cancel()
+		return
+	}
+	m.mu.Lock()
+	if m.serverAccepted {
+		m.mu.Unlock()
+		return
+	}
+	m.serverAccepted = true
+	m.mu.Unlock()
+	stream, err := m.start(0, local, p.Sender, bytes.Clone(packet), true)
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	m.serverStream = stream
+	m.mu.Unlock()
+	select {
+	case m.initial <- stream:
+	default:
+		stream.Close()
+	}
+}
+
+func validServerReset(p wire.ControlPacket) bool {
+	return p.Opcode == wire.ClientReset && p.KeyID == 0 && p.Sender != (wire.SessionID{}) &&
+		p.ID == 0 && p.ACKCount == 0 && len(p.Payload) == 0
 }
 
 type lane struct {
