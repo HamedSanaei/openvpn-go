@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"sync"
@@ -908,6 +909,33 @@ func TestUDPFloatUnitRejectsGenerationCollisionAndLifecycle(t *testing.T) {
 		}
 	})
 
+	t.Run("selection_to_commit_rechecks_collision_and_cancel", func(t *testing.T) {
+		u := newUDPFloatUnit(t, 40)
+		if !u.peer.dispatcher.floatEndpointAllowed(u.peer, u.otherAddr) {
+			t.Fatal("free target was not selectable")
+		}
+		other := newUDPPeerWithQueue(u.disp, u.otherAddr, addrKey(u.otherAddr), 4)
+		u.disp.peers[other.key] = other
+		if changed, committed := u.srv.commitUDPFloatTarget(u.session, u.peer, u.otherAddr); changed || committed {
+			t.Fatalf("commit accepted target occupied after selection: %t,%t", changed, committed)
+		}
+		if u.destination() != u.oldAddr.String() ||
+			u.disp.peers[other.key] != other || u.disp.peers[u.peer.key] != u.peer {
+			t.Fatalf("occupied commit mutated ownership: destination=%q map=%v", u.destination(), u.disp.peers)
+		}
+		delete(u.disp.peers, other.key)
+		u.cancel(ErrSessionDisconnected)
+		if changed, committed := u.srv.commitUDPFloatTarget(u.session, u.peer, u.otherAddr); changed || committed {
+			t.Fatalf("commit accepted canceled session after selection: %t,%t", changed, committed)
+		}
+		if u.destination() != u.oldAddr.String() || u.disp.peers[u.peer.key] != u.peer {
+			t.Fatalf("canceled commit mutated ownership: destination=%q map=%v", u.destination(), u.disp.peers)
+		}
+		if stats := u.srv.Stats(); stats.UDPFloatChecks != 0 || stats.UDPFloatMigrations != 0 || stats.UDPFloatDrops != 0 {
+			t.Fatalf("direct commit recheck mutated stats: %+v", stats)
+		}
+	})
+
 	t.Run("stale_canceled_stopped_and_missing_registry", func(t *testing.T) {
 		u := newUDPFloatUnit(t, 39)
 		frame := u.frame(validFloatIPv4("lifecycle"))
@@ -1038,6 +1066,18 @@ func TestUDPFloatCandidateWaitsBehindPromotedFrames(t *testing.T) {
 	recorder := &recordingTunnel{writes: make(chan []byte, 4)}
 	workerCtx, stopWorker := context.WithCancel(u.ctx)
 	workerDone := make(chan struct{})
+	var stopOnce sync.Once
+	stopAndJoin := func() {
+		stopOnce.Do(func() {
+			stopWorker()
+			select {
+			case <-workerDone:
+			case <-time.After(3 * time.Second):
+				t.Error("readNetwork worker did not stop")
+			}
+		})
+	}
+	t.Cleanup(stopAndJoin)
 	go func() {
 		defer close(workerDone)
 		u.plane.readNetwork(workerCtx, u.session, recorder, func(error) {})
@@ -1067,15 +1107,333 @@ func TestUDPFloatCandidateWaitsBehindPromotedFrames(t *testing.T) {
 	if u.destination() != u.otherAddr.String() {
 		t.Fatalf("candidate destination = %q, want %q", u.destination(), u.otherAddr)
 	}
-	if packets := u.session.rxPackets.Load(); packets != 2 {
-		t.Fatalf("readNetwork forwarded RX packets = %d, want 2", packets)
-	}
-	stopWorker()
+	waitForTestCondition(t, 3*time.Second, "readNetwork forwarded RX packets", func() bool {
+		return u.session.rxPackets.Load() == 2
+	})
+	stopAndJoin()
+}
+
+type floatFairnessGate struct {
+	entered    chan struct{}
+	release    chan struct{}
+	enterOnce  sync.Once
+	releaseOne sync.Once
+}
+
+func newFloatFairnessGate() *floatFairnessGate {
+	return &floatFairnessGate{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *floatFairnessGate) markEntered() { g.enterOnce.Do(func() { close(g.entered) }) }
+func (g *floatFairnessGate) releaseGate() { g.releaseOne.Do(func() { close(g.release) }) }
+
+func (g *floatFairnessGate) waitEntered(t *testing.T, description string) {
+	t.Helper()
 	select {
-	case <-workerDone:
+	case <-g.entered:
 	case <-time.After(3 * time.Second):
-		t.Fatal("readNetwork worker did not stop")
+		t.Fatalf("timed out waiting for %s", description)
 	}
+}
+
+type floatFairnessTunnel struct {
+	writes chan []byte
+	mu     sync.Mutex
+	gates  map[string]*floatFairnessGate
+}
+
+func newFloatFairnessTunnel() *floatFairnessTunnel {
+	return &floatFairnessTunnel{writes: make(chan []byte, 32), gates: make(map[string]*floatFairnessGate)}
+}
+
+func (t *floatFairnessTunnel) addGate(payload string) *floatFairnessGate {
+	gate := newFloatFairnessGate()
+	t.mu.Lock()
+	t.gates[payload] = gate
+	t.mu.Unlock()
+	return gate
+}
+
+func (t *floatFairnessTunnel) releaseAll() {
+	t.mu.Lock()
+	for _, gate := range t.gates {
+		gate.releaseGate()
+	}
+	t.mu.Unlock()
+}
+
+func (t *floatFairnessTunnel) ReadPacket(ctx context.Context, _ []byte) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (t *floatFairnessTunnel) WritePacket(ctx context.Context, packet []byte) error {
+	var gate *floatFairnessGate
+	if len(packet) >= 20 {
+		t.mu.Lock()
+		gate = t.gates[string(packet[20:])]
+		t.mu.Unlock()
+	}
+	if gate != nil {
+		gate.markEntered()
+		select {
+		case <-gate.release:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	select {
+	case t.writes <- bytes.Clone(packet):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (t *floatFairnessTunnel) Close() error { return nil }
+
+func startFloatFairnessWorker(t *testing.T, u *udpFloatUnit, tunnel *floatFairnessTunnel) (transport.PacketConn, func()) {
+	t.Helper()
+	pipe, peerPipe := testkit.PacketPipe(8, transport.DefaultPacketSize)
+	t.Cleanup(func() {
+		_ = pipe.Close()
+		_ = peerPipe.Close()
+	})
+	mux, err := control.NewMux(pipe, control.Protection{}, transport.DefaultPacketSize, true, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(mux.Close)
+	u.session.mux = mux
+	u.session.rotate = make(chan struct{}, 1)
+	workerCtx, stopWorker := context.WithCancel(u.ctx)
+	workerDone := make(chan struct{})
+	var stopOnce sync.Once
+	join := func() {
+		stopOnce.Do(func() {
+			stopWorker()
+			select {
+			case <-workerDone:
+			case <-time.After(3 * time.Second):
+				t.Error("readNetwork worker did not stop")
+			}
+			tunnel.releaseAll()
+		})
+	}
+	t.Cleanup(join)
+	go func() {
+		defer close(workerDone)
+		u.plane.readNetwork(workerCtx, u.session, tunnel, func(error) {})
+	}()
+	return peerPipe, join
+}
+
+func injectFloatFairnessBound(t *testing.T, u *udpFloatUnit, peerPipe transport.PacketConn, frame []byte, want int) {
+	t.Helper()
+	writeCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := peerPipe.WritePacket(writeCtx, bytes.Clone(frame)); err != nil {
+		t.Fatalf("inject ordinary bound frame: %v", err)
+	}
+	waitForTestCondition(t, 3*time.Second, "ordinary bound frame queued in mux", func() bool {
+		return len(u.session.mux.Data()) == want
+	})
+}
+
+func enqueueFloatFairnessCandidate(t *testing.T, u *udpFloatUnit, remote *net.UDPAddr, frame []byte) {
+	t.Helper()
+	select {
+	case u.session.floatCandidates <- u.candidate(frame, remote, 0):
+	default:
+		t.Fatal("fairness candidate slot unexpectedly full")
+	}
+}
+
+func readFloatFairnessWrites(t *testing.T, tunnel *floatFairnessTunnel, count int, timeout time.Duration) []string {
+	t.Helper()
+	payloads := make([]string, 0, count)
+	deadline := time.After(timeout)
+	for len(payloads) < count {
+		select {
+		case packet := <-tunnel.writes:
+			if len(packet) < 20 {
+				t.Fatalf("fairness write too short: %d", len(packet))
+			}
+			payloads = append(payloads, string(packet[20:]))
+		case <-deadline:
+			t.Fatalf("timed out waiting for fairness writes: got %v, want %d", payloads, count)
+		}
+	}
+	return payloads
+}
+
+func expectFloatFairnessOrder(t *testing.T, got []string, want ...string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("forwarded order = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("forwarded order = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestUDPFloatFairnessCoordinatesBoundAndCandidateProgress(t *testing.T) {
+	t.Run("alternating_sustained_readiness", func(t *testing.T) {
+		u := newUDPFloatUnit(t, 71)
+		tunnel := newFloatFairnessTunnel()
+		peerPipe, join := startFloatFairnessWorker(t, u, tunnel)
+		gateC1 := tunnel.addGate("c1")
+		gateB1 := tunnel.addGate("b1")
+		gateC2 := tunnel.addGate("c2")
+		gateB2 := tunnel.addGate("b2")
+		gateC3 := tunnel.addGate("c3")
+		frameC1 := u.frame(validFloatIPv4("c1"))
+		frameB1 := u.frame(validFloatIPv4("b1"))
+		frameC2 := u.frame(validFloatIPv4("c2"))
+		frameB2 := u.frame(validFloatIPv4("b2"))
+		frameC3 := u.frame(validFloatIPv4("c3"))
+
+		enqueueFloatFairnessCandidate(t, u, u.otherAddr, frameC1)
+		gateC1.waitEntered(t, "first candidate tunnel write")
+		injectFloatFairnessBound(t, u, peerPipe, frameB1, 1)
+		enqueueFloatFairnessCandidate(t, u, u.otherAddr, frameC2)
+		gateC1.releaseGate()
+		gateB1.waitEntered(t, "bound frame after first candidate")
+		if stats := u.srv.Stats(); stats.UDPFloatChecks != 1 || stats.UDPFloatMigrations != 1 || stats.UDPFloatDrops != 0 {
+			t.Fatalf("second candidate opened before ready bound frame: %+v", stats)
+		}
+		injectFloatFairnessBound(t, u, peerPipe, frameB2, 1)
+		gateB1.releaseGate()
+		gateC2.waitEntered(t, "second candidate allowed after bound frame")
+		enqueueFloatFairnessCandidate(t, u, u.otherAddr, frameC3)
+		gateC2.releaseGate()
+		gateB2.waitEntered(t, "second bound frame after second candidate")
+		if stats := u.srv.Stats(); stats.UDPFloatChecks != 2 || stats.UDPFloatDrops != 0 {
+			t.Fatalf("third candidate opened before second ready bound frame: %+v", stats)
+		}
+		gateB2.releaseGate()
+		gateC3.waitEntered(t, "candidate-only fallthrough progress")
+		gateC3.releaseGate()
+
+		expectFloatFairnessOrder(t,
+			readFloatFairnessWrites(t, tunnel, 5, 3*time.Second),
+			"c1", "b1", "c2", "b2", "c3")
+		waitFloatStats(t, u.srv, "alternating fairness stats", func(stats ServerStats) bool {
+			return stats.UDPFloatChecks == 3 && stats.UDPFloatMigrations == 1 && stats.UDPFloatDrops == 0
+		})
+		waitForTestCondition(t, 3*time.Second, "alternating fairness RX accounting", func() bool {
+			return u.session.rxPackets.Load() == 5
+		})
+		if u.destination() != u.otherAddr.String() {
+			t.Fatalf("alternating fairness destination=%q", u.destination())
+		}
+		join()
+	})
+
+	t.Run("queued_rejected_candidate_does_not_precede_bound", func(t *testing.T) {
+		u := newUDPFloatUnit(t, 72)
+		tunnel := newFloatFairnessTunnel()
+		peerPipe, join := startFloatFairnessWorker(t, u, tunnel)
+		gateC1 := tunnel.addGate("c1")
+		gateB1 := tunnel.addGate("b1")
+		frameC1 := u.frame(validFloatIPv4("c1"))
+		frameB1 := u.frame(validFloatIPv4("b1"))
+		badCandidate := u.frame([]byte("not-an-ip-payload"))
+		enqueueFloatFairnessCandidate(t, u, u.otherAddr, frameC1)
+		gateC1.waitEntered(t, "accepted candidate tunnel write")
+		injectFloatFairnessBound(t, u, peerPipe, frameB1, 1)
+		enqueueFloatFairnessCandidate(t, u, u.otherAddr, badCandidate)
+		gateC1.releaseGate()
+		gateB1.waitEntered(t, "bound frame before queued rejected candidate")
+		if stats := u.srv.Stats(); stats.UDPFloatChecks != 1 || stats.UDPFloatDrops != 0 {
+			t.Fatalf("queued rejected candidate preceded ready bound frame: %+v", stats)
+		}
+		gateB1.releaseGate()
+		waitFloatStats(t, u.srv, "queued rejected candidate processed after bound", func(stats ServerStats) bool {
+			return stats.UDPFloatChecks == 2 && stats.UDPFloatDrops == 1 && stats.UDPFloatMigrations == 1
+		})
+		expectFloatFairnessOrder(t,
+			readFloatFairnessWrites(t, tunnel, 2, 3*time.Second), "c1", "b1")
+		select {
+		case extra := <-tunnel.writes:
+			t.Fatalf("rejected candidate was forwarded: %q", extra[20:])
+		case <-time.After(100 * time.Millisecond):
+		}
+		join()
+	})
+
+	t.Run("candidate_only_progress", func(t *testing.T) {
+		u := newUDPFloatUnit(t, 73)
+		tunnel := newFloatFairnessTunnel()
+		_, join := startFloatFairnessWorker(t, u, tunnel)
+		for i := range 3 {
+			payload := fmt.Sprintf("candidate-only-%d", i)
+			enqueueFloatFairnessCandidate(t, u, u.otherAddr, u.frame(validFloatIPv4(payload)))
+			expectFloatFairnessOrder(t,
+				readFloatFairnessWrites(t, tunnel, 1, 3*time.Second), payload)
+		}
+		waitFloatStats(t, u.srv, "candidate-only progress stats", func(stats ServerStats) bool {
+			return stats.UDPFloatChecks == 3 && stats.UDPFloatMigrations == 1 && stats.UDPFloatDrops == 0
+		})
+		waitForTestCondition(t, 3*time.Second, "candidate-only RX accounting", func() bool {
+			return u.session.rxPackets.Load() == 3
+		})
+		join()
+	})
+
+	t.Run("ordinary_only_progress", func(t *testing.T) {
+		u := newUDPFloatUnit(t, 74)
+		tunnel := newFloatFairnessTunnel()
+		peerPipe, join := startFloatFairnessWorker(t, u, tunnel)
+		frames := make([][]byte, 3)
+		names := make([]string, len(frames))
+		for i := range frames {
+			names[i] = fmt.Sprintf("ordinary-only-%d", i)
+			frames[i] = u.frame(validFloatIPv4(names[i]))
+		}
+		writeCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		for _, frame := range frames {
+			if err := peerPipe.WritePacket(writeCtx, bytes.Clone(frame)); err != nil {
+				cancel()
+				t.Fatalf("inject ordinary-only frame: %v", err)
+			}
+		}
+		cancel()
+		expectFloatFairnessOrder(t,
+			readFloatFairnessWrites(t, tunnel, 3, 3*time.Second),
+			names...)
+		waitFloatStats(t, u.srv, "ordinary-only progress stats", func(stats ServerStats) bool {
+			return stats.UDPFloatChecks == 0 && stats.UDPFloatMigrations == 0 && stats.UDPFloatDrops == 0
+		})
+		waitForTestCondition(t, 3*time.Second, "ordinary-only RX accounting", func() bool {
+			return u.session.rxPackets.Load() == 3
+		})
+		join()
+	})
+
+	t.Run("promoted_before_bound_and_candidate", func(t *testing.T) {
+		u := newUDPFloatUnit(t, 75)
+		tunnel := newFloatFairnessTunnel()
+		peerPipe, join := startFloatFairnessWorker(t, u, tunnel)
+		gatePromoted := tunnel.addGate("promoted-first")
+		promotedFrame := u.frame(validFloatIPv4("promoted-first"))
+		candidateFrame := u.frame(validFloatIPv4("candidate-second"))
+		boundFrame := u.frame(validFloatIPv4("bound-third"))
+		u.plane.promoted <- bytes.Clone(promotedFrame)
+		enqueueFloatFairnessCandidate(t, u, u.otherAddr, candidateFrame)
+		gatePromoted.waitEntered(t, "promoted frame tunnel write")
+		injectFloatFairnessBound(t, u, peerPipe, boundFrame, 1)
+		gatePromoted.releaseGate()
+		expectFloatFairnessOrder(t,
+			readFloatFairnessWrites(t, tunnel, 3, 3*time.Second),
+			"promoted-first", "candidate-second", "bound-third")
+		waitFloatStats(t, u.srv, "promoted-before-either stats", func(stats ServerStats) bool {
+			return stats.UDPFloatChecks == 1 && stats.UDPFloatMigrations == 1 && stats.UDPFloatDrops == 0
+		})
+		join()
+	})
 }
 
 func TestUDPFloatRekeyRolloverUsesFloatedEndpoint(t *testing.T) {
@@ -1836,6 +2194,206 @@ func TestUDPFloatActiveSessionIsolation(t *testing.T) {
 	waitEmptySessionState(t, srv, "isolation sessions cleanup")
 }
 
+func TestUDPFloatControlledPressureProgressAndBounds(t *testing.T) {
+	pki := testPKI(t)
+	staticKey := generateStaticKeyV1(t)
+	cfg := testServerConfig(t, pki)
+	cfg.Gateway = netip.MustParsePrefix("10.49.0.1/29")
+	cfg.ClientIP = netip.Addr{}
+	cfg.MaxSessions = 2
+	cfg.DuplicatePolicy = DuplicateAllow
+	cfg.AllowUDPFloat = true
+	cfg.Control = ControlProtection{Mode: ControlTLSCrypt, Key: staticKey}
+	cfg.CookiePolicy = CookieForced
+	cfg.MaxAdmissionsPerSec = 400
+	cfg.AdmissionBurst = 32
+	cfg.RekeyInterval = -1
+	finals := make(chan SessionSnapshot, 4)
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finals <- snapshot }
+	srv, port, running, serverApp := startFloatRunningServer(t, "udp", cfg)
+	dialerA := newSwitchableUDPDialer(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	clientControl := client.ControlProtection{Mode: client.ControlTLSCrypt, Key: staticKey}
+	cfgA := testClientConfig(pki, "udp", port)
+	cfgA.Control = clientControl
+	cfgA.Dialer = dialerA
+	a := startRunningClient(t, cfgA)
+	cfgB := testClientConfig(pki, "udp", port)
+	cfgB.Control = clientControl
+	b := startRunningClient(t, cfgB)
+	var initialA, initialB SessionSnapshot
+	waitForTestCondition(t, 3*time.Second, "two pressure sessions active", func() bool {
+		sessions := srv.Sessions()
+		if len(sessions) != 2 {
+			return false
+		}
+		for _, snapshot := range sessions {
+			switch snapshot.PeerID {
+			case a.info.PeerID:
+				initialA = snapshot
+			case b.info.PeerID:
+				initialB = snapshot
+			}
+		}
+		return initialA.Online && initialB.Online
+	})
+	sessionA, peerA := floatSessionPeer(t, srv, a.info.PeerID)
+	_, peerB := floatSessionPeer(t, srv, b.info.PeerID)
+	destA, destB := floatPeerDestination(t, peerA), floatPeerDestination(t, peerB)
+	_, peakBefore, trackedBefore, rateBefore, _ := srv.admission.stats()
+	preAuthBefore := srv.preAuthOpens.Load()
+	cookiesBefore := srv.statelessCookiesSent.Load()
+	statsBefore := srv.Stats()
+
+	targetFrame := make([]byte, 48)
+	binary.BigEndian.PutUint32(targetFrame, uint32(wire.DataV2)<<27|(a.info.PeerID&0xffffff))
+	binary.BigEndian.PutUint32(targetFrame[4:], 1_000_000)
+	unknownFrame := make([]byte, 40)
+	binary.BigEndian.PutUint32(unknownFrame, uint32(wire.DataV2)<<27|0xfffffe)
+	binary.BigEndian.PutUint32(unknownFrame[4:], 1_000_000)
+	attacker := listenFloatUDP(t, "udp4", net.IPv4(127, 0, 0, 2))
+	serverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
+	producerCtx, stopProducer := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stopProducer()
+	var sent atomic.Int64
+	started := make(chan struct{})
+	producerDone := make(chan error, 1)
+	pressureStart := time.Now()
+	go func() {
+		var startOnce sync.Once
+		for n := int64(0); ; n++ {
+			select {
+			case <-producerCtx.Done():
+				producerDone <- nil
+				return
+			default:
+			}
+			frame := targetFrame
+			if n%4 == 3 {
+				frame = unknownFrame
+			}
+			if _, err := attacker.WriteTo(frame, serverAddr); err != nil {
+				producerDone <- err
+				return
+			}
+			sent.Add(1)
+			startOnce.Do(func() { close(started) })
+			select {
+			case <-producerCtx.Done():
+				producerDone <- nil
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("controlled pressure producer did not start")
+	}
+
+	// Keep both the targeted and unrelated sessions exchanging real bound
+	// traffic while invalid candidates and unknown IDs are actively arriving.
+	for round := range 5 {
+		checkBidirectional(t, a, serverApp, fmt.Sprintf("pressure-a-%d", round))
+		checkBidirectional(t, b, serverApp, fmt.Sprintf("pressure-b-%d", round))
+		if got := len(sessionA.floatCandidates); got > cap(sessionA.floatCandidates) || got > 1 {
+			t.Fatalf("candidate slot exceeded bound during pressure: %d", got)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sentDuringRounds := sent.Load()
+	if sentDuringRounds < 2 {
+		t.Fatalf("pressure producer sent too few frames during rounds: %d", sentDuringRounds)
+	}
+	waitSessionSnapshot(t, srv, initialA.ID, "target pressure accounting", func(s SessionSnapshot) bool {
+		return s.RXPackets == 5 && s.TXPackets == 5
+	})
+	waitSessionSnapshot(t, srv, initialB.ID, "unrelated pressure accounting", func(s SessionSnapshot) bool {
+		return s.RXPackets == 5 && s.TXPackets == 5
+	})
+	select {
+	case early := <-finals:
+		t.Fatalf("unexpected session close during pressure: %+v", early)
+	default:
+	}
+	stopProducer()
+	select {
+	case err := <-producerDone:
+		if err != nil {
+			t.Fatalf("pressure producer error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("pressure producer did not join")
+	}
+	// Let the finite accepted queue drain before measuring the token budget.
+	waitForTestCondition(t, 2*time.Second, "pressure candidate queue drained", func() bool {
+		return len(sessionA.floatCandidates) == 0
+	})
+	time.Sleep(50 * time.Millisecond)
+	elapsed := time.Since(pressureStart)
+	statsAfter := srv.Stats()
+	checks := statsAfter.UDPFloatChecks - statsBefore.UDPFloatChecks
+	drops := statsAfter.UDPFloatDrops - statsBefore.UDPFloatDrops
+	if checks == 0 || drops == 0 || statsAfter.UDPFloatMigrations != statsBefore.UDPFloatMigrations {
+		t.Fatalf("controlled pressure float stats: before=%+v after=%+v", statsBefore, statsAfter)
+	}
+	maxChecks := uint64(cfg.AdmissionBurst) +
+		uint64(math.Ceil(float64(cfg.MaxAdmissionsPerSec)*elapsed.Seconds())) + 4
+	if checks > maxChecks {
+		t.Fatalf("FloatChecks=%d exceeded burst+rate*elapsed bound=%d (elapsed=%s)", checks, maxChecks, elapsed)
+	}
+	if floatPeerDestination(t, peerA) != destA || floatPeerDestination(t, peerB) != destB {
+		t.Fatal("rejected pressure candidates changed an endpoint")
+	}
+	liveA := sessionSnapshotByID(t, srv, initialA.ID)
+	liveB := sessionSnapshotByID(t, srv, initialB.ID)
+	if !liveA.Online || !liveB.Online || !sameSessionIdentity(initialA, liveA) ||
+		!sameSessionIdentity(initialB, liveB) ||
+		liveA.RXPackets != 5 || liveA.TXPackets != 5 ||
+		liveB.RXPackets != 5 || liveB.TXPackets != 5 ||
+		liveA.AuthenticationDrops != 0 || liveB.AuthenticationDrops != 0 ||
+		liveA.InvalidPayloadDrops != 0 || liveB.InvalidPayloadDrops != 0 {
+		t.Fatalf("pressure mutated session state: A=%+v B=%+v", liveA, liveB)
+	}
+	pending, peakAfter, trackedAfter, rateAfter, _ := srv.admission.stats()
+	if pending != 0 || peakAfter != peakBefore || trackedAfter != trackedBefore ||
+		rateAfter != rateBefore || srv.preAuthOpens.Load() != preAuthBefore ||
+		srv.statelessCookiesSent.Load() != cookiesBefore || len(srv.Sessions()) != 2 {
+		t.Fatalf("pressure changed admission state: pending=%d peak=%d->%d tracked=%d->%d rate=%d->%d preAuth=%d->%d cookies=%d->%d sessions=%d",
+			pending, peakBefore, peakAfter, trackedBefore, trackedAfter, rateBefore, rateAfter,
+			preAuthBefore, srv.preAuthOpens.Load(), cookiesBefore, srv.statelessCookiesSent.Load(), len(srv.Sessions()))
+	}
+
+	// After pressure stops and the existing bucket refills, genuine fresh
+	// authenticated traffic migrates the targeted session and both sessions
+	// continue bidirectional traffic cleanly.
+	tr := dialerA.controller(t)
+	if err := tr.switchEndpoint(floatFreeUDPAddr(t, "udp4", net.IPv4(127, 0, 0, 1))); err != nil {
+		t.Fatalf("switch endpoint after pressure: %v", err)
+	}
+	checkBidirectional(t, a, serverApp, "pressure-after-refill-a")
+	waitFloatStats(t, srv, "migration after pressure refill", func(stats ServerStats) bool {
+		return stats.UDPFloatMigrations == statsBefore.UDPFloatMigrations+1
+	})
+	if got := floatSessionDestination(t, srv, a.info.PeerID); got == destA {
+		t.Fatalf("target endpoint did not move after pressure: %q", got)
+	}
+	afterRefillA := waitSessionSnapshot(t, srv, initialA.ID, "after pressure refill accounting", func(s SessionSnapshot) bool {
+		return s.RXPackets == 6 && s.TXPackets == 6
+	})
+	if !sameSessionIdentity(initialA, afterRefillA) || floatSessionDestination(t, srv, b.info.PeerID) != destB {
+		t.Fatalf("post-pressure migration changed identity/isolation: %+v", afterRefillA)
+	}
+	if stats := srv.Stats(); stats.UDPFloatDrops != statsAfter.UDPFloatDrops {
+		t.Fatalf("post-pressure genuine candidate altered drop count: before=%d after=%d",
+			statsAfter.UDPFloatDrops, stats.UDPFloatDrops)
+	}
+	running.stop(t, context.Canceled)
+	a.stop()
+	b.stop()
+	waitEmptySessionState(t, srv, "pressure sessions cleanup")
+}
+
 func TestUDPFloatUnitRemoteValidation(t *testing.T) {
 	valid := []*net.UDPAddr{
 		{IP: net.IPv4(127, 0, 0, 1), Port: 1194},
@@ -2248,6 +2806,10 @@ func TestUDPFloatUnitDispatcherOwnershipAndWrites(t *testing.T) {
 		disp.peers[peerA.key] = peerB
 		if _, ok := disp.migratePeer(peerA, fourthAddr, ctx); ok {
 			t.Fatal("stale mapping peer migrated")
+		}
+		disp.release(peerA)
+		if disp.peers[peerA.key] != peerB {
+			t.Fatal("release deleted a mapping pointing to another owner")
 		}
 		disp.peers[peerA.key] = peerA
 		canceled, cancel := context.WithCancel(ctx)
@@ -2847,6 +3409,8 @@ func TestUDPFloatRejectedCandidatesDoNotRefreshLiveness(t *testing.T) {
 	alt := listenFloatUDP(t, "udp4", net.IPv4(127, 0, 0, 1))
 	serverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
 
+	deadline := time.NewTimer(4 * time.Second)
+	defer deadline.Stop()
 	for {
 		select {
 		case exit := <-exits:
@@ -2854,6 +3418,9 @@ func TestUDPFloatRejectedCandidatesDoNotRefreshLiveness(t *testing.T) {
 				t.Fatalf("liveness session exit = %+v, want ErrPeerTimeout", exit)
 			}
 			goto exited
+		case <-deadline.C:
+			t.Fatalf("liveness session did not expire within deadline; stats=%+v sessions=%+v",
+				srv.Stats(), srv.Sessions())
 		default:
 		}
 		frame := sealFloatFrame(t, raw.channel, []byte("authenticated-invalid-liveness-payload"))

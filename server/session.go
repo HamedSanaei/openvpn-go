@@ -728,6 +728,10 @@ func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, pac
 	inbound := session.mux.Data()
 	var retained []byte
 	var pendingFloat *udpFloatCandidate
+	// After a migration candidate is processed, give already-ready ordinary
+	// bound traffic one deterministic opportunity before another candidate,
+	// without blocking when only migration traffic is waiting.
+	var preferBound bool
 	defer func() {
 		if retained != nil {
 			clear(retained)
@@ -787,7 +791,19 @@ func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, pac
 			} else {
 				clear(candidate.packet)
 			}
+			preferBound = true
 			continue
+		}
+		if preferBound {
+			preferBound = false
+			select {
+			case packet := <-inbound:
+				if packet != nil {
+					retained = packet
+					continue
+				}
+			default:
+			}
 		}
 		if session.floatCandidates != nil {
 			select {
