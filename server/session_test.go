@@ -326,13 +326,18 @@ func TestBlockedTLSServerClosesCleanlyAtKM2AndPush(t *testing.T) {
 	}
 }
 
-func TestServerClosesOnMatchedSoftResetWithoutRekey(t *testing.T) {
+func TestServerTerminatesStalledSoftResetSessionWithoutClosingServer(t *testing.T) {
 	pki := testPKI(t)
 	for _, network := range []string{"tcp", "udp"} {
 		t.Run(network, func(t *testing.T) {
 			server, port, device, serverApp := startTestServer(t, network, testServerConfig(t, pki))
+			server.candidateTimeout = 250 * time.Millisecond
+			exits := make(chan sessionExit, 1)
+			server.sessionDone = func(exit sessionExit) { exits <- exit }
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- server.Start(t.Context(), device) }()
+			go func() { done <- server.Start(ctx, device) }()
 			client := dialRawClient(t, network, port, pki)
 			defer client.close()
 			client.sendKeyMethodAndPush(t, network)
@@ -343,6 +348,8 @@ func TestServerClosesOnMatchedSoftResetWithoutRekey(t *testing.T) {
 				t.Fatal(err)
 			}
 			readCancel()
+			// Start a soft-reset rekey on key ID 1 without completing TLS:
+			// the stalled rekey must time out and terminate only that session.
 			packet := wire.ControlPacket{
 				Header: wire.Header{Opcode: wire.SoftReset, KeyID: 1},
 				Sender: client.local, ID: 0,
@@ -359,12 +366,22 @@ func TestServerClosesOnMatchedSoftResetWithoutRekey(t *testing.T) {
 				t.Fatal(err)
 			}
 			select {
-			case err := <-done:
-				if !errors.Is(err, ErrRekeyUnsupported) {
-					t.Fatalf("soft reset result = %v", err)
+			case exit := <-exits:
+				if !errors.Is(exit.Err, context.DeadlineExceeded) {
+					t.Fatalf("stalled soft reset session error = %v", exit.Err)
 				}
 			case <-time.After(3 * time.Second):
-				t.Fatal("server did not reject soft reset")
+				t.Fatal("server did not terminate stalled soft-reset session")
+			}
+			// Server stays alive and releases the lease until explicit shutdown.
+			select {
+			case err := <-done:
+				t.Fatalf("server terminated prematurely: %v", err)
+			default:
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
 			}
 		})
 	}
@@ -489,13 +506,17 @@ func TestStalledWriteTimesOutAndDeadPeerExpiresUnderBackpressure(t *testing.T) {
 			server.writeDeadline = tc.writeDeadline
 			server.pingTimeout = tc.pingTimeout
 			server.pingInterval = 10 * time.Second
+			exits := make(chan sessionExit, 1)
+			server.sessionDone = func(exit sessionExit) { exits <- exit }
 			deviceRaw, serverApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
 			defer deviceRaw.Close()
 			defer serverApp.Close()
 			device := &countedTunnel{PacketConn: deviceRaw}
 			t.Cleanup(func() { server.Close() })
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- server.Start(t.Context(), device) }()
+			go func() { done <- server.Start(ctx, device) }()
 			client := dialRawClient(t, "tcp", uint16(base.Addr().(*net.TCPAddr).Port), pki)
 			defer client.close()
 			client.sendKeyMethodAndPush(t, "tcp")
@@ -519,12 +540,22 @@ func TestStalledWriteTimesOutAndDeadPeerExpiresUnderBackpressure(t *testing.T) {
 				t.Fatal("server write did not reach the stalled connection")
 			}
 			select {
-			case err := <-done:
-				if !errors.Is(err, tc.want) {
-					t.Fatalf("server terminal = %v, want %v", err, tc.want)
+			case exit := <-exits:
+				if !errors.Is(exit.Err, tc.want) {
+					t.Fatalf("session terminal = %v, want %v", exit.Err, tc.want)
 				}
 			case <-time.After(3 * time.Second):
-				t.Fatal("server did not terminate under blocked write")
+				t.Fatal("session did not terminate under blocked write")
+			}
+			// One stalled session must not bring down the server.
+			select {
+			case err := <-done:
+				t.Fatalf("server terminated for one stalled session: %v", err)
+			default:
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
 			}
 			if device.closes.Load() != 0 {
 				t.Fatal("server closed borrowed tunnel")

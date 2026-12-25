@@ -10,15 +10,18 @@ import (
 )
 
 // handshake owns raw through completion or failure. On success the returned
-// session owns it; on failure every control/stream resource is joined and raw
-// is closed exactly once.
-func (s *Server) handshake(ctx context.Context, raw transport.PacketConn, network string, udp bool, udpErr <-chan error) (*serverSession, error) {
-	mux, err := control.NewServerMux(raw, transport.DefaultPacketSize, udp, 0)
+// session owns it along with its reserved PeerID, addressLease and UserID; on
+// failure every control/stream resource is joined, reservations are rolled
+// back and raw is closed exactly once.
+func (s *Server) handshake(ctx context.Context, raw transport.PacketConn, network string, remote string, udp bool, prebound *control.ServerPrebound, udpErr <-chan error) (*serverSession, error) {
+	mux, err := control.NewServerMuxWithProtection(raw, s.controlProt, transport.DefaultPacketSize, udp, s.sessionQueue, prebound)
 	if err != nil {
 		_ = raw.Close()
 		return nil, err
 	}
 	var stream *control.Stream
+	var lease addressLease
+	var releaseReservation func()
 	opened := false
 	defer func() {
 		if !opened {
@@ -27,13 +30,25 @@ func (s *Server) handshake(ctx context.Context, raw transport.PacketConn, networ
 			}
 			mux.Close()
 			_ = raw.Close()
+			if releaseReservation != nil {
+				releaseReservation()
+			}
 		}
 	}()
 	stream, err = mux.AcceptInitial(ctx)
 	if err != nil {
 		return nil, err
 	}
-	link, err := tlscontrol.EstablishServer(ctx, stream, s.serverOptions(network))
+	admit := func(identity tlscontrol.ServerIdentity) (tlscontrol.ServerAssignment, func(), error) {
+		assignment, leased, release, admitErr := s.admitReservation(identity)
+		if admitErr != nil {
+			return tlscontrol.ServerAssignment{}, nil, admitErr
+		}
+		lease = leased
+		releaseReservation = release
+		return assignment, release, nil
+	}
+	link, err := tlscontrol.EstablishServer(ctx, stream, s.serverOptions(network, admit))
 	if err != nil {
 		return nil, err
 	}
@@ -46,12 +61,29 @@ func (s *Server) handshake(ctx context.Context, raw transport.PacketConn, networ
 		return nil, err
 	}
 	mux.Expect(stream, data.NextKeyID(channel.KeyID()))
+	sess := &serverSession{
+		peerID:             link.Info.PeerID,
+		network:            network,
+		remote:             remote,
+		udp:                udp,
+		raw:                raw,
+		mux:                mux,
+		link:               link,
+		channel:            channel,
+		info:               link.Info,
+		identity:           link.Identity,
+		lease:              lease,
+		mtu:                s.mtu,
+		outbound:           make(chan []byte, s.sessionQueue),
+		rotate:             make(chan struct{}, 1),
+		udpErr:             udpErr,
+		writeDeadline:      s.writeDeadline,
+		releaseReservation: releaseReservation,
+	}
+	s.registerSession(sess)
 	if s.identityDone != nil {
 		s.identityDone(link.Identity)
 	}
 	opened = true
-	return &serverSession{
-		raw: raw, mux: mux, link: link, channel: channel,
-		info: link.Info, identity: link.Identity, mtu: tunnelMTU, udpErr: udpErr, writeDeadline: s.writeDeadline,
-	}, nil
+	return sess, nil
 }

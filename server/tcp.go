@@ -9,83 +9,79 @@ import (
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
-type acceptResult struct {
-	conn net.Conn
-	err  error
-}
+const (
+	initialAcceptBackoff = 5 * time.Millisecond
+	maxAcceptBackoff     = 100 * time.Millisecond
+)
 
-func (s *Server) serveTCP(runCtx, parentCtx, admissionCtx context.Context, packets tunnel.PacketConn) error {
+func (s *Server) serveTCP(runCtx context.Context, packets tunnel.PacketConn) error {
+	var backoff time.Duration
 	for {
-		if err := admissionResult(parentCtx, runCtx, admissionCtx); err != nil {
-			return err
+		if runCtx.Err() != nil {
+			return nil
 		}
-		conn, err := s.acceptOne(runCtx, admissionCtx)
+		conn, err := s.listener.Accept()
 		if err != nil {
-			if result := admissionResult(parentCtx, runCtx, admissionCtx); result != nil {
-				return result
+			if runCtx.Err() != nil {
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return nil
+			}
+			if conn != nil {
+				_ = conn.Close()
+			}
+			if isTransientNetError(err) {
+				if backoff == 0 {
+					backoff = initialAcceptBackoff
+				} else {
+					backoff = min(backoff*2, maxAcceptBackoff)
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-runCtx.Done():
+					timer.Stop()
+					return nil
+				case <-timer.C:
+				}
+				continue
 			}
 			return err
 		}
-		candidateCtx, cancelCandidate := s.candidateContext(admissionCtx)
-		session, err := s.handshakeTCP(candidateCtx, conn)
-		cancelCandidate()
-		if err == nil {
-			_ = s.closeOwnedTransport()
-			return runServerSession(runCtx, packets, session)
+		backoff = 0
+		if !s.admission.allowRate(conn.RemoteAddr(), time.Now()) ||
+			!s.hasSessionCapacity() ||
+			!s.admission.tryAcquirePending() {
+			_ = conn.Close()
+			continue
 		}
+		s.sessionWG.Go(func() {
+			s.handleTCPCandidate(runCtx, packets, conn)
+		})
+	}
+}
+
+func (s *Server) handleTCPCandidate(runCtx context.Context, packets tunnel.PacketConn, conn net.Conn) {
+	candidateCtx, cancelCandidate := s.candidateContext(runCtx)
+	session, err := s.handshakeTCP(candidateCtx, conn)
+	cancelCandidate()
+	s.admission.releasePending()
+	if err != nil {
 		s.candidateFailed(err)
-		if result := admissionResult(parentCtx, runCtx, admissionCtx); result != nil {
-			return result
-		}
+		return
 	}
-}
-
-func (s *Server) acceptOne(runCtx, admissionCtx context.Context) (net.Conn, error) {
-	result := make(chan acceptResult, 1)
-	listener := s.listener
-	go func() {
-		conn, err := listener.Accept()
-		result <- acceptResult{conn: conn, err: err}
-	}()
-	timer := time.NewTimer(time.Until(deadlineOf(admissionCtx)))
-	defer timer.Stop()
-	select {
-	case res := <-result:
-		if res.err != nil && res.conn != nil {
-			_ = res.conn.Close()
-			res.conn = nil
-		}
-		return res.conn, res.err
-	case <-runCtx.Done():
-		_ = s.closeOwnedTransport()
-		res := <-result
-		if res.conn != nil {
-			_ = res.conn.Close()
-		}
-		if err := admissionResult(nil, runCtx, admissionCtx); err != nil {
-			return nil, err
-		}
-		return nil, context.Cause(runCtx)
-	case <-timer.C:
-		_ = s.closeOwnedTransport()
-		res := <-result
-		if res.conn != nil {
-			_ = res.conn.Close()
-		}
-		return nil, ErrAdmissionTimeout
-	}
-}
-
-func deadlineOf(ctx context.Context) time.Time {
-	deadline, _ := ctx.Deadline()
-	return deadline
+	s.runSession(runCtx, packets, session)
 }
 
 func (s *Server) handshakeTCP(ctx context.Context, conn net.Conn) (*serverSession, error) {
+	remote := ""
+	if addr := conn.RemoteAddr(); addr != nil {
+		remote = addr.String()
+	}
 	raw, err := transport.NewStreamPacketConn(conn, transport.DefaultPacketSize)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return s.handshake(ctx, raw, "tcp", false, nil)
+	return s.handshake(ctx, raw, "tcp", remote, false, nil, nil)
 }

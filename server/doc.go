@@ -1,47 +1,70 @@
-// Package server implements one experimental, mutually authenticated or
-// explicitly policy-authenticated, TLS-mode IPv4 subnet session per Server
-// instance (A03).
+// Package server implements an embeddable, bounded multi-client TLS-mode
+// OpenVPN server over a caller-supplied TCP listener or UDP socket (A03–A06).
 //
-// The slice accepts one client over a caller-supplied TCP listener or UDP
-// socket, verifies TLS identity and any configured client policy, authorizes
-// one bounded key-method-2 request, negotiates exporter keys and DATA_V2, and
-// forwards fixed IPv4 packets through a borrowed tunnel.PacketConn. The caller
-// owns account lookup and password verification through Authenticate. Partial
-// single-session admission is deliberate: an authenticated session is never
-// replaced by another candidate, and soft-reset/rekey terminates this slice.
-// Plain outer control framing is used; this is not a production or
-// multi-client VPN server. Unsupported tls-auth, tls-crypt, tls-crypt-v2,
-// classic key method 2, DATA_V1, compression, epoch, IPv6 tunnel addresses
-// and floating are rejected or closed safely. CRL/pin snapshots are checked
-// at handshake time and are not hot-reloaded or continuous session revocation.
-// See docs/adr/0011-server-boundaries.md.
+// The server enforces explicit authentication modes (certificate-only default,
+// certificate+password, optional certificate+password, password-only) via a
+// caller-owned context-aware Authenticator, verifies additive client pins,
+// construction-time CRL snapshots and optional explicit client-purpose policy,
+// enforces duplicate-identity rules and immutable identity continuity across
+// soft-reset rekeys, allocates unique IPv4/IPv6 addresses from bounded
+// in-memory pools (subnet, net30 or p2p), protects outer control traffic with
+// plain, tls-auth, tls-crypt or tls-crypt-v2 framing and stateless UDP cookies,
+// bounds pre-authentication concurrency and admission rates, and runs
+// independent per-session keepalive, rekey and forwarding through a borrowed
+// tunnel.PacketConn.
+//
+// Host TUN creation, routing, NAT, storage and panel policy remain with the
+// embedding application. Classic key method 2, DATA_V1, compression, epoch,
+// UDP address migration (floating) and continuous CRL reloading remain outside
+// this slice. See docs/adr/0011-server-boundaries.md.
 package server
 
 import (
 	"crypto/tls"
 	"crypto/x509"
 	"net/netip"
+	"time"
+
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
-// Config describes one IPv4 subnet-mode server session. The caller supplies
-// an immutable certificate chain with its private key and, for certificate
-// modes, an explicit client trust pool. Gateway is the server address with its
-// subnet length; ClientIP is a distinct host in that subnet. Fixed ClientIP is
-// an A02 constraint. AuthMode controls certificate/password policy; the zero
-// value is certificate-only. PasswordOnly requires Authenticate and rejects
-// ClientCAs/pins/CRL/purpose settings. In OptionalCertificateAndPassword,
-// absence of a certificate is accepted only when no pin, CRL or explicit
-// client-purpose policy is configured. Calls to Authenticate are synchronous
-// on the admission path and require context cooperation; CRL/pin snapshots are
-// checked at handshake time. Address assignment and multi-client policy will
-// evolve later. Host network setup belongs to the caller.
+// Config describes one inbound OpenVPN server instance.
+//
+// Certificate must contain an immutable certificate chain with its matching
+// private key. Certificate-enabled AuthModes require an explicit ClientCAs
+// pool. At least one of Gateway (IPv4) or GatewayIPv6 (IPv6) must be set.
+// When ClientIP (or ClientIPv6) is set, the pool is fixed to that single host;
+// when unset, unique client addresses are allocated dynamically from the
+// configured gateway prefix(es) using Topology (default tunnel.TopologySubnet;
+// also tunnel.TopologyNet30 and tunnel.TopologyP2P for IPv4).
+//
+// AuthMode defaults to CertificateOnly. PasswordOnly requires Authenticate and
+// rejects ClientCAs, pins, CRL and RequireClientPurpose. In
+// OptionalCertificateAndPassword, an absent certificate is permitted only when
+// no pin, CRL or explicit client-purpose policy is configured. DuplicatePolicy
+// defaults to DuplicateReject.
+//
+// Control selects optional outer control protection (plain, tls-auth,
+// tls-crypt, or tls-crypt-v2). CookiePolicy defaults to CookieAuto (activating
+// stateless UDP cookies automatically under pre-authentication load); set
+// CookieForced to always require stateless UDP cookies before allocating
+// pending handshake state.
+//
+// Zero-valued resource and timing limits use safe bounded defaults. Host
+// network setup belongs to the caller.
 type Config struct {
 	Certificate  tls.Certificate
 	ClientCAs    *x509.CertPool
 	Gateway      netip.Prefix
 	ClientIP     netip.Addr
+	GatewayIPv6  netip.Prefix
+	ClientIPv6   netip.Addr
+	Topology     tunnel.Topology
 	AuthMode     AuthMode
 	Authenticate Authenticator
+	// DuplicatePolicy controls whether multiple concurrent sessions may share
+	// the same authenticated UserID. The zero value rejects duplicates.
+	DuplicatePolicy DuplicatePolicy
 	// ClientFingerprints optionally pins verified client leaf SHA-256
 	// fingerprints (colon-separated hex). Pins are additive to chain trust.
 	ClientFingerprints []string
@@ -51,4 +74,36 @@ type Config struct {
 	// RequireClientPurpose requires explicit DigitalSignature KU and
 	// ClientAuth EKU extensions on client certificates when set.
 	RequireClientPurpose bool
+	// Control configures optional outer control protection (tls-auth,
+	// tls-crypt, or tls-crypt-v2). The zero value uses plain control framing.
+	Control ControlProtection
+	// CookiePolicy selects stateless UDP cookie enforcement during
+	// pre-authentication admission. The zero value is CookieAuto.
+	CookiePolicy CookiePolicy
+	// MaxSessions bounds concurrent authenticated sessions. Zero selects a
+	// safe bounded default (1 when fixed ClientIP/ClientIPv6 is set; otherwise
+	// min(poolCapacity, 64)).
+	MaxSessions int
+	// MaxPending bounds concurrent in-flight pre-authentication handshakes.
+	MaxPending int
+	// MaxAdmissionsPerSec bounds initial handshake attempts per second.
+	MaxAdmissionsPerSec int
+	// AdmissionBurst bounds short initial handshake bursts.
+	AdmissionBurst int
+	// HandshakeTimeout bounds each candidate initial handshake and rekey.
+	// Zero uses 8 seconds.
+	HandshakeTimeout time.Duration
+	// TunnelMTU sets the pushed and enforced inner IP MTU. Zero uses 1500.
+	TunnelMTU int
+	// PingInterval and PingTimeout configure keepalive and dead-peer timeouts
+	// enforced independently per session. Zero uses 10s and 60s.
+	PingInterval time.Duration
+	PingTimeout  time.Duration
+	// RekeyInterval sets the server-initiated soft-reset rekey interval per
+	// session. Zero uses 1 hour; a negative duration disables timed server
+	// rekeys (peer-initiated and key-usage rekeys remain active).
+	RekeyInterval time.Duration
+	// SessionQueueSize bounds per-session inbound/outbound packet queues.
+	// Zero uses 32 packets (capped at 128).
+	SessionQueueSize int
 }
