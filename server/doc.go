@@ -116,8 +116,11 @@ type Config struct {
 	// activation, and again after rekey authentication and identity
 	// continuity verification. Nil preserves previous behavior. Returning an
 	// error denies with the existing generic authenticated AUTH_FAILED path;
-	// arbitrary error text is never exposed to the peer. The callback may be
-	// invoked concurrently and must honor context cancellation, return
+	// arbitrary error text is never exposed to the peer. A successful callback
+	// return is accepted only while the supplied context remains live;
+	// cancellation or expiry fails closed with its preserved cause, and a
+	// rekey canceled before key promotion cannot install new keys. The callback
+	// may be invoked concurrently and must honor context cancellation, return
 	// promptly, and not call blocking Server lifecycle methods. Ongoing
 	// expiry/quota changes between handshakes require the application to call
 	// DisconnectUser.
@@ -131,7 +134,9 @@ type Config struct {
 	// must return promptly, must not call blocking/reentrant server shutdown
 	// operations, and must not retain internal server references. A recovered
 	// panic increments ServerStats.SessionCallbackFailures without skipping
-	// resource cleanup. Persistence, idempotency and retries remain caller-owned.
+	// resource cleanup. The snapshot is immutable; stale closed-owner route
+	// rejections are server-level misses and never mutate session counters.
+	// Persistence, idempotency and retries remain caller-owned.
 	OnSessionClosed func(SessionSnapshot)
 	// ClientFingerprints optionally pins verified client leaf SHA-256
 	// fingerprints (colon-separated hex). Pins are additive to chain trust.

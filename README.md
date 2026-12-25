@@ -230,6 +230,94 @@ require an explicitly authorized filesystem root or resolver. Inspect a
 profile locally with `go run ./cmd/ovpn-inspect client.ovpn`.
 [Supported directives and examples](docs/PROFILE.md)
 
+## Server API (experimental)
+
+`server.NewTCP` and `server.NewUDP` take a validated `server.Config` and own
+the listener or socket after successful construction. `Server.Start` borrows
+a caller-owned, context-cancelable `tunnel.PacketConn` and runs until
+shutdown. Host TUN creation, route/DNS application, firewall rules, storage
+and panel policy remain caller-owned. Typed routes, DNS, redirects and metric
+bounds are validated before transport ownership; metric-bearing IPv6 routes
+without an explicit gateway are normalized once to the assigned numeric IPv6
+gateway for stock OpenVPN compatibility.
+
+The example below shows the ownership boundary for authentication, policy,
+snapshots and final accounting. It is illustrative; adapt storage and error
+handling to the embedding service.
+
+```go
+var policyMu sync.RWMutex
+disabled := make(map[string]bool)
+
+cfg := server.Config{
+	Certificate: cert,
+	ClientCAs:   roots,
+	Gateway:     netip.MustParsePrefix("10.49.0.1/24"),
+	GatewayIPv6: netip.MustParsePrefix("fd00:49::1/64"),
+	Routes: []tunnel.Route{
+		{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 10, HasMetric: true},
+		{Destination: netip.MustParsePrefix("fd55::/48"), Metric: 10, HasMetric: true},
+	},
+	DNS: tunnel.DNSConfig{Domain: "corp.example", SearchDomains: []string{"corp.example"}},
+	Authenticate: func(ctx context.Context, req server.AuthRequest) (string, error) {
+		// Verify credentials with the application's account store.
+		return "account:" + req.Username, nil
+	},
+	SessionPolicy: func(ctx context.Context, userID string) error {
+		policyMu.RLock()
+		blocked := disabled[userID]
+		policyMu.RUnlock()
+		if blocked {
+			return errors.New("disabled")
+		}
+		return nil
+	},
+	OnSessionClosed: func(snapshot server.SessionSnapshot) {
+		// Called synchronously and exactly once per activated session after
+		// workers exit and with immutable final counters. Persist idempotently
+		// keyed by the caller's server-instance identity + snapshot.ID and allow
+		// external retry/reconciliation; callback delivery itself is not a
+		// durable persistence guarantee.
+		store.Finalize(instanceID, snapshot)
+	},
+}
+```
+
+`SessionSnapshot` values returned by `Server.Sessions()` are detached and
+sorted by stable local session ID (`O(N log N)`). Session IDs are unique
+during one server instance lifetime, not across different server instances;
+identify persisted records by both the caller's server-instance identity and
+the session ID. Session lifecycle states are pending, active and closing;
+only activated sessions produce `OnSessionClosed`. Live counter fields are
+independently sampled, while final snapshots freeze RX/TX and drop counters.
+Cumulative counters must be aggregated per field with a caller-owned high-water
+mark; ignore stale or out-of-order snapshots and never subtract an older value
+from an unsigned counter:
+
+```go
+previous := store.LoadRXBytes(instanceID, snapshot.ID)
+if snapshot.RXBytes >= previous {
+	store.AddRXBytes(instanceID, snapshot.ID, snapshot.RXBytes-previous)
+	store.StoreRXBytes(instanceID, snapshot.ID, snapshot.RXBytes)
+}
+```
+
+`DisconnectSession(id)` and `DisconnectUser(userID)` only request
+termination; they are not completion notifications. Completion is the final
+`OnSessionClosed` callback (for an activated session) or lifecycle-record
+removal from `Sessions()`. To disable an identity, mark it disabled in the
+application-owned policy before calling `DisconnectUser`; the policy hook is
+checked on initial admission and rekey, and any change between handshakes
+requires a caller-driven disconnect. The library keeps no account blacklist,
+database or persistent statistics history.
+
+Callbacks may run concurrently for different sessions and execute outside
+internal locks, but they are synchronous and must return promptly. Do not make
+blocking or reentrant `Server.Close`/lifecycle calls, retain internal server
+references, or treat callback invocation as a durable commit. Persistence,
+idempotency, retries and quota/expiry decisions belong to the caller.
+[Server configuration and API contract](server/doc.go)
+
 ## Build checks
 
 Use Go 1.26.11, the version pinned in `go.mod`. Use a supported C compiler

@@ -196,18 +196,24 @@ separate).
   packet-local failures increment per-session drop counters without terminating
   the session. Outbound packets route by the currently registered destination
   owner through bounded nonblocking queues; old/closing sessions cannot accept
-  enqueues and leases are released only after worker exit. Host packets newly
-  supplied after a destination address is reused have no previous-session
-  identity and cannot be distinguished by the library (host routing remains
-  caller-owned).
+  enqueues and leases are released only after worker exit. A closed-owner
+  rejection after route selection is counted once as a server-level route
+  miss and never mutates the finalized session counters or redirects to a new
+  lease owner. Host packets newly supplied after a destination address is
+  reused have no previous-session identity and cannot be distinguished by the
+  library (host routing remains caller-owned).
 - A08 adds `Config.Routes`, `Config.DNS`, `RedirectIPv4` and `RedirectIPv6`.
   Options are validated and detached at construction time before transport
-  ownership transfer; `PUSH_REPLY` output is deterministic from typed tunnel
-  settings, uses legacy or modern DNS directives as appropriate, and uses
-  bounded continuation (at most 16 NUL-terminated parts, 1024 bytes per
-  encoded command including marker and NUL, aggregate command budget).
-  Duplicate `PUSH_REQUEST` resends the identical sequence; raw option strings
-  are not accepted.
+  ownership transfer; route metrics are bounded to the interoperable signed
+  32-bit range (`0..2147483647`), and metric-bearing IPv6 routes with no
+  explicit gateway are normalized once to the assigned numeric IPv6 gateway
+  (stock OpenVPN does not accept the IPv4-only `vpn_gateway` token for IPv6).
+  `PUSH_REPLY` output is deterministic from typed tunnel settings, uses legacy
+  or modern DNS directives as appropriate, and uses bounded continuation (at
+  most 16 NUL-terminated parts, 1024 bytes per encoded command including
+  marker and NUL, aggregate command budget) with conservative worst-case
+  numeric gateway sizing. Duplicate `PUSH_REQUEST` resends the identical
+  sequence; raw option strings are not accepted.
 - A09 adds detached `Server.Sessions()` snapshots (pending/active/closing
   lifecycle records, stable local session ID, online state, assigned addresses,
   monotonic RX/TX plaintext packet/byte counters and fixed drop counters),
@@ -216,7 +222,11 @@ separate).
   `SessionPolicy` hook checked on initial admission and on rekey before new keys
   are installed, and a panic-safe exactly-once `OnSessionClosed` final callback
   delivered outside internal locks after worker join and queue accounting.
-  Policy persistence, quota/expiry decisions and aggregation remain caller-owned.
+  Policy results are fail-closed on pre/post context cancellation (late success
+  cannot authorize a canceled candidate), and observed cancellation prevents
+  new rekey key promotion. Final session accounting is immutable after snapshot
+  production. Policy persistence, quota/expiry decisions and aggregation remain
+  caller-owned.
 
 **Historical A02/A03 baseline:** A02 introduced a single-session plain-control
 IPv4 subnet slice with 1500-byte MTU and matched-soft-reset disconnect. A03
@@ -242,9 +252,12 @@ server-only EKU), key-method/push bounds, first-reset retention, duplicate and
 out-of-window reliable control, stalled write/dead-peer expiry, blocked
 borrowed tunnel reads/writes, matched soft-reset shutdown, invalid/spoofed/
 IPv6 data rejection while a session remains active, bounded queue isolation
-and lease reuse, typed push validation/continuation and duplicate requests,
-dual-stack accounting and rekey continuity, concurrent snapshots/disconnect,
-policy admission/rekey rechecks, callback panic isolation and final snapshots.
+and lease reuse, typed push validation/continuation (including metric bounds
+and implicit IPv6 gateway normalization) and duplicate requests, dual-stack
+accounting and rekey continuity, stale selected-owner rejection without
+post-final counter mutation, concurrent snapshots/disconnect, policy
+admission/rekey cancellation and disable races, canceled rekey promotion
+rejection, callback panic isolation and final snapshots.
 
 The official-client-to-Go-server harness is `TestNativeServerOpenVPN*`,
 including `TestNativeServerOpenVPNPushConfiguration` and
@@ -276,24 +289,24 @@ for 2.6.23 (`Control/Data/DataRekey/TLSAuthVariants/NegotiationPolicy`, 31.10s)
 and 2.7.9 (including `Community27EpochPolicy`, 26.05s).
 
 On 2026-12-26 in the same isolated `unshare --net` Ubuntu x86_64 namespace on
-code commit `85b2091c5eb2d483a8b4bce836e4b3a78cbe3c13` with Go 1.26.11
+code commit `9a7808deffc5a0ad029ef27bca0f91e86c7a099f` with Go 1.26.11
 and `-race`, the combined inbound (`TestNativeServerOpenVPN*`) and outbound Go
 client regression suite passed against both pinned Community peers, including
 the `TestCommunity27EpochPolicy` cases on 2.7.9:
 
 | Peer | Executable SHA-256 | Inbound leaf scenarios | Outbound leaf scenarios | Top-level suites | PASS log lines | Result |
 |---|---|---|---|---|---|---|
-| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | 62/62 pass (8/8 suites) | 170/170 pass (8/8 suites) | 16/16 pass | 250 PASS, 0 FAIL, 0 SKIP | PASS in 96.21s (test package; 102s wall). |
-| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | 62/62 pass (8/8 suites) | 168/168 applicable pass (7/7 applicable suites; 1 version-gated skip) | 15/15 applicable pass; 1 skip | 247 PASS, 0 FAIL, 1 SKIP | Applicable suites PASS in 104.25s (test package; 106s wall). |
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | 63/63 pass (8/8 suites) | 170/170 pass (8/8 suites) | 16/16 pass | 251 PASS, 0 FAIL, 0 SKIP | PASS in 97.997s (test package; 103s wall). |
+| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | 63/63 pass (8/8 suites) | 168/168 applicable pass (7/7 applicable suites; 1 version-gated skip) | 15/15 applicable pass; 1 skip | 248 PASS, 0 FAIL, 1 SKIP | Applicable suites PASS in 103.875s (test package; 105s wall). |
 
 Counts are separated as follows: top-level suites are the
 `go test -run` test functions; leaf scenarios are tests with no child
 subtests, each counted once; PASS log lines additionally include parent group
 lines emitted after their children pass. A skipped test is never counted as
-passed. On 2.7.9 there are 232 PASS leaf scenarios (62 inbound + 170 outbound);
-on 2.6.23 there are 230 PASS leaf scenarios plus one version-gated SKIP leaf.
+passed. On 2.7.9 there are 233 PASS leaf scenarios (63 inbound + 170 outbound);
+on 2.6.23 there are 231 PASS leaf scenarios plus one version-gated SKIP leaf.
 
-Inbound coverage is 62/62 leaf scenarios across 8/8 suites: 12/12 cert-only
+Inbound coverage is 63/63 leaf scenarios across 8/8 suites: 12/12 cert-only
 transport/TLS/cipher combinations, 2/2 untrusted-client rejections, 16/16
 positive and 6/6 negative auth-mode cases, 4/4 pin/CRL policy denials, 10/10
 outer control protection and forced-cookie modes (UDP/TCP ×
@@ -306,13 +319,17 @@ payload; `net30` and `p2p` topologies with parsed push configuration; UDP/TCP
 peer-initiated `--reneg-sec 2` and UDP server-initiated `tls-crypt` in-session
 data-channel rekey with strictly one `Initialization Sequence Completed` and
 bidirectional traffic before/after; and rekey identity-mismatch
-`AUTH_FAILED` teardown), 2/2 typed push configuration cases (official parsed
-typed routes, DNS/redirect and modern DNS with multi-part continuation, each
-with bidirectional IPv4/IPv6 payloads), and 2/2 accounting/targeted-disconnect
-cases on TCP/UDP (same-user concurrent official sessions plus a separate
-identity, exact RX/TX payload accounting, targeted session disconnect
-isolation, per-user revocation leaving the other identity's traffic intact,
-and exactly-once final callbacks).
+`AUTH_FAILED` teardown), 3/3 typed push configuration cases (official parsed
+typed routes including a metric-bearing IPv6 route with no explicit gateway
+receiving the assigned numeric gateway, DNS/redirect, an isolated full-exec
+route initialization check where the stock peer logged the numeric gateway and
+installed the route with metric 17 in the isolated network namespace, and
+modern DNS with multi-part continuation including the corrected IPv6 route,
+each with bidirectional IPv4/IPv6 payloads), and 2/2
+accounting/targeted-disconnect cases on TCP/UDP (same-user concurrent official
+sessions plus a separate identity, exact RX/TX payload accounting, targeted
+session disconnect isolation, per-user revocation leaving the other identity's
+traffic intact, and exactly-once final callbacks).
 
 Outbound coverage on 2.7.9 is 170/170 leaf scenarios across 8/8 suites:
 `TestControlOpenVPN26` (25 leaf scenarios; 27 PASS log lines including its
@@ -329,13 +346,17 @@ nested leaf cases); the leaf totals reconcile to 170 as listed here. On
 2.6.23 the same 7 applicable outbound suites pass 168/168 applicable leaf
 scenarios; `TestCommunity27EpochPolicy` is a single version-gated SKIP leaf
 requiring 2.7.9 and is not counted as a 2.6.23 pass, so the 2.6.23 log has
-247 PASS lines and 1 SKIP line. `TestLegacyCommunityAEADPolicy` also reports
+248 PASS lines and 1 SKIP line. `TestLegacyCommunityAEADPolicy` also reports
 SKIP on this host because the pinned OpenVPN 2.4.12/2.5.11 reference binaries
 are not installed; it is not counted as a pass. Earlier A04–A06 P2 validation
 added deterministic TCP/UDP early-rekey ordering and replay checks, genuine
 sealed client-reset and wrapped-key admission fixtures, bounded token-bucket
 and IP-table isolation checks, and race-clean supervisor/rekey-denial
-lifecycle coverage.
+lifecycle coverage. Review-follow-up stress on the corrected code also
+repeated the new metric/gateway test 30 times without CGO and 20 times under
+`-race`, the stale-route final-accounting regression 30 times without CGO and
+20 times under `-race`, and the canceled-ready-rekey regression 30 times
+without CGO and 20 times under `-race`; all passed.
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with disposable TUN addresses configured from parsed, verified `PUSH_REPLY`
