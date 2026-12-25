@@ -34,11 +34,13 @@ const (
 	serverAlertFlushTimeout = 250 * time.Millisecond
 )
 
-// ServerAssignment carries the unique peer ID and tunnel configuration
-// allocated for one authorized inbound session.
+// ServerAssignment carries the unique peer ID, tunnel configuration and typed
+// redirect policy allocated for one authorized inbound session.
 type ServerAssignment struct {
-	PeerID uint32
-	Tunnel tunnel.Configuration
+	PeerID       uint32
+	Tunnel       tunnel.Configuration
+	RedirectIPv4 bool
+	RedirectIPv6 bool
 }
 
 // ServerOptions selects the tunnel parameters, authentication policy and
@@ -56,6 +58,10 @@ type ServerOptions struct {
 	PingTimeout  time.Duration
 	AuthMode     ServerAuthMode
 	Authenticate ServerAuthenticator
+	// CheckSession optionally revalidates caller-owned account policy after
+	// rekey authentication and identity continuity verification, before new
+	// keys are installed. Its error text is never exposed to the peer.
+	CheckSession func(context.Context, string) error
 	// Admit optionally reserves the authenticated identity, unique peer ID
 	// and tunnel addresses after authorization succeeds and before KM2/PUSH
 	// replies are written. If EstablishServer fails afterward, release is run.
@@ -243,6 +249,15 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 	if err := validateServerAssignment(assignment, opts.TunnelMTU); err != nil {
 		return nil, err
 	}
+	normalizedRoutes, changedRoutes, err := normalizeServerPushRoutes(
+		assignment.Tunnel.Routes(), assignment.Tunnel.GatewayIPv6,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if changedRoutes {
+		assignment.Tunnel = assignment.Tunnel.WithNetworkOptions(normalizedRoutes, assignment.Tunnel.DNS())
+	}
 
 	observability.Enter(ctx, observability.PhaseKeyMethodWrite)
 	if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
@@ -312,6 +327,19 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 	if authErr == nil && identity.UserID != originalIdentity.UserID {
 		authErr = ErrAuth
 	}
+	if authErr == nil && opts.CheckSession != nil {
+		policyErr := callServerSessionCheck(ctx, opts.CheckSession, identity.UserID)
+		if policyErr != nil {
+			if ctx.Err() != nil {
+				authErr = context.Cause(ctx)
+				if authErr == nil {
+					authErr = ctx.Err()
+				}
+			} else {
+				authErr = ErrAuth
+			}
+		}
+	}
 	if authErr != nil {
 		return nil, denyServerAuth(ctx, conn, reader, stream, opts, previous.Cipher, authErr)
 	}
@@ -331,6 +359,27 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 	return &ServerLink{
 		Info: info, Identity: originalIdentity, stream: stream, reader: reader, conn: conn,
 	}, nil
+}
+
+func callServerSessionCheck(ctx context.Context, check func(context.Context, string) error, userID string) (err error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	func() {
+		defer func() {
+			if recover() != nil {
+				err = ErrAuth
+			}
+		}()
+		err = check(ctx, userID)
+	}()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if err != nil {
+		return ErrAuth
+	}
+	return nil
 }
 
 func validateServerAuthAndTLS(opts ServerOptions) error {
@@ -711,45 +760,29 @@ func buildServerPushReply(opts ServerOptions, cipher string) ([]byte, error) {
 }
 
 func buildServerPushReplyForAssignment(assignment ServerAssignment, opts ServerOptions, cipher string) ([]byte, error) {
-	mtu := effectiveServerMTU(opts.TunnelMTU, assignment.Tunnel.MTU)
-	t := assignment.Tunnel
-	var parts []string
-	parts = append(parts, "PUSH_REPLY")
-	if t.IPv4.IsValid() {
-		top := t.Topology
-		if top == "" {
-			top = tunnel.TopologySubnet
+	directives, err := buildServerPushDirectives(assignment, opts, cipher)
+	if err != nil {
+		return nil, err
+	}
+	return encodeServerPushMessages(directives)
+}
+
+// writeServerPushReply writes each complete NUL-terminated command in its own
+// TLS write. OpenVPN's control-channel plaintext buffer is bounded to 2048
+// bytes per read, so coalescing several continuation commands into one larger
+// TLS record can split a command at the buffer boundary.
+func writeServerPushReply(conn net.Conn, reply []byte) error {
+	for len(reply) > 0 {
+		index := bytes.IndexByte(reply, 0)
+		if index < 0 {
+			return ErrNegotiation
 		}
-		parts = append(parts, "route-gateway "+t.GatewayIPv4.String())
-		parts = append(parts, "topology "+string(top))
-		switch top {
-		case tunnel.TopologySubnet:
-			mask := net.CIDRMask(t.IPv4.Bits(), 32)
-			parts = append(parts, "ifconfig "+t.IPv4.Addr().String()+" "+net.IP(mask).String())
-		case tunnel.TopologyNet30, tunnel.TopologyP2P:
-			parts = append(parts, "ifconfig "+t.IPv4.Addr().String()+" "+t.IPv4Peer.String())
-		default:
-			return nil, ErrConfig
+		if _, err := conn.Write(reply[:index+1]); err != nil {
+			return err
 		}
+		reply = reply[index+1:]
 	}
-	if t.IPv6.IsValid() {
-		parts = append(parts, "tun-ipv6")
-		parts = append(parts, "ifconfig-ipv6 "+t.IPv6.String()+" "+t.IPv6Peer.String())
-		parts = append(parts, "route-ipv6-gateway "+t.GatewayIPv6.String())
-	}
-	parts = append(parts,
-		"ping "+strconv.FormatInt(int64(opts.PingInterval/time.Second), 10),
-		"ping-restart "+strconv.FormatInt(int64(opts.PingTimeout/time.Second), 10),
-		"peer-id "+strconv.FormatUint(uint64(assignment.PeerID), 10),
-		"cipher "+cipher,
-		"protocol-flags tls-ekm",
-		"tun-mtu "+strconv.Itoa(mtu),
-	)
-	message := strings.Join(parts, ",")
-	if len(message)+1 > maxCommand {
-		return nil, ErrNegotiation
-	}
-	return append([]byte(message), 0), nil
+	return nil
 }
 
 func readServerPushRequest(ctx context.Context, conn net.Conn, reader *bufio.Reader, reply []byte) error {
@@ -769,7 +802,7 @@ func readServerPushRequest(ctx context.Context, conn net.Conn, reader *bufio.Rea
 				return ErrNegotiation
 			}
 			clear(message)
-			if _, err := conn.Write(reply); err != nil {
+			if err := writeServerPushReply(conn, reply); err != nil {
 				return err
 			}
 			return nil
@@ -839,7 +872,7 @@ func (l *ServerLink) ReadUntilClosed() error {
 			if err := l.conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
 				return streamError(l.stream, err)
 			}
-			if _, err := l.conn.Write(l.pushReply); err != nil {
+			if err := writeServerPushReply(l.conn, l.pushReply); err != nil {
 				return streamError(l.stream, err)
 			}
 			if err := l.conn.SetWriteDeadline(time.Time{}); err != nil {

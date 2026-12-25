@@ -432,6 +432,11 @@ type nativeClientProcess struct {
 
 func launchNativeClientProcess(t *testing.T, peer, profile, device string, extraArgs ...string) *nativeClientProcess {
 	t.Helper()
+	return launchNativeClientProcessWithExec(t, peer, profile, device, true, extraArgs...)
+}
+
+func launchNativeClientProcessWithExec(t *testing.T, peer, profile, device string, noExec bool, extraArgs ...string) *nativeClientProcess {
+	t.Helper()
 	dir := t.TempDir()
 	file := filepath.Join(dir, "client.ovpn")
 	if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
@@ -442,7 +447,11 @@ func launchNativeClientProcess(t *testing.T, peer, profile, device string, extra
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	args := append([]string{"--config", file, "--disable-dco", "--ifconfig-noexec", "--route-noexec", "--verb", "4"}, extraArgs...)
+	args := []string{"--config", file, "--disable-dco", "--verb", "4"}
+	if noExec {
+		args = append(args, "--ifconfig-noexec", "--route-noexec")
+	}
+	args = append(args, extraArgs...)
 	cmd := exec.CommandContext(ctx, peer, args...)
 	cmd.Stdout, cmd.Stderr = log, log
 	if err := cmd.Start(); err != nil {
@@ -695,6 +704,12 @@ func TestNativeServerOpenVPNAuth(t *testing.T) {
 
 func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) (uint16, transport.PacketConn) {
 	t.Helper()
+	_, port, serverApp := startNativeTestServerFull(t, network, cfg)
+	return port, serverApp
+}
+
+func startNativeTestServerFull(t *testing.T, network string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn) {
+	t.Helper()
 	var server *openserver.Server
 	var port uint16
 	var err error
@@ -741,7 +756,7 @@ func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) 
 		_ = serverDevice.Close()
 		_ = serverApp.Close()
 	})
-	return port, serverApp
+	return server, port, serverApp
 }
 
 func expectNativeAuthFailure(t *testing.T, peer, profile, device string, wantAuth bool) {
@@ -1209,6 +1224,473 @@ func checkBoundUDP6(t *testing.T, dev string, clientIP, serverIP netip.Addr, ser
 	n, _, err := sock.ReadFromUDP(buf)
 	if err != nil || string(buf[:n]) != "ok6:"+tag {
 		t.Fatalf("client %s IPv6 reply = %q %v", tag, buf[:n], err)
+	}
+}
+
+func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
+	peer := interopPeer(t)
+	pki := testkit.NewPKI(t)
+
+	t.Run("typed_routes_dns_redirect", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		cfg.Routes = []tunnel.Route{
+			{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 11, HasMetric: true},
+			{Destination: netip.MustParsePrefix("192.0.2.0/24"), Gateway: netip.MustParseAddr("10.49.0.1"), Metric: 5, HasMetric: true},
+			{Destination: netip.MustParsePrefix("fd55::/48"), Gateway: netip.MustParseAddr("fd00:49::1"), Metric: 7, HasMetric: true},
+			{Destination: netip.MustParsePrefix("fd66::/48"), Metric: 13, HasMetric: true},
+		}
+		cfg.DNS = tunnel.DNSConfig{
+			Domain:        "example.test",
+			SearchDomains: []string{"corp.example"},
+			Servers: []tunnel.DNSServer{{
+				Addresses: []netip.AddrPort{
+					netip.MustParseAddrPort("1.1.1.1:53"),
+					netip.MustParseAddrPort("[2606:4700:4700::1111]:53"),
+				},
+			}},
+		}
+		cfg.RedirectIPv4, cfg.RedirectIPv6 = true, true
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
+		device := "tunpush1"
+		profile := nativeProtectedProfile(pki, pki.Client, "tcp", port, device, "plain", nil, nil, "")
+		proc := launchNativeClientProcess(t, peer, profile, device)
+		raw := waitNativeConnected(t, proc, 8*time.Second)
+		push := parseNativePushReply(t, raw)
+		if push.topology != "subnet" || !push.ip4.IsValid() || !push.ip6.IsValid() || !push.hasPeer ||
+			push.cipher != "AES-256-GCM" || push.gw4 != netip.MustParseAddr("10.49.0.1") ||
+			push.gw6 != netip.MustParseAddr("fd00:49::1") {
+			t.Fatalf("unexpected typed push assignment: %+v", push)
+		}
+		for _, want := range []string{
+			"route 10.20.0.0 255.255.0.0 vpn_gateway 11",
+			"route 192.0.2.0 255.255.255.0 10.49.0.1 5",
+			"route-ipv6 fd55::/48 fd00:49::1 7",
+			"route-ipv6 fd66::/48 fd00:49::1 13",
+			"dhcp-option DNS 1.1.1.1",
+			"dhcp-option DNS6 2606:4700:4700::1111",
+			"dhcp-option DOMAIN example.test",
+			"dhcp-option DOMAIN-SEARCH corp.example",
+			"redirect-gateway def1 ipv6",
+		} {
+			if !bytes.Contains(raw, []byte(want)) {
+				t.Fatalf("official client output missing pushed directive %q:\n%s", want, raw)
+			}
+		}
+		if bytes.Contains(raw, []byte("route-ipv6 fd66::/48 vpn_gateway")) {
+			t.Fatalf("official client received invalid IPv6 vpn_gateway token:\n%s", raw)
+		}
+		assertNoRouteDiagnostics(t, raw)
+		configureLinkFromPush(t, device, push)
+		checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "typed-v4")
+		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "typed-v6")
+		proc.stop(t)
+	})
+
+	t.Run("ipv6_implicit_gateway_metric_applied", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		cfg.Routes = []tunnel.Route{
+			{Destination: netip.MustParsePrefix("fd68::/48"), Metric: 17, HasMetric: true},
+		}
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
+		device := "tunpush6"
+		profile := nativeProtectedProfile(pki, pki.Client, "tcp", port, device, "plain", nil, nil, "")
+		proc := launchNativeClientProcessWithExec(t, peer, profile, device, false)
+		raw := waitNativeConnected(t, proc, 8*time.Second)
+		push := parseNativePushReply(t, raw)
+		if !push.ip6.IsValid() || push.gw6 != netip.MustParseAddr("fd00:49::1") {
+			t.Fatalf("unexpected IPv6 implicit-route assignment: %+v", push)
+		}
+		if !bytes.Contains(raw, []byte("route-ipv6 fd68::/48 fd00:49::1 17")) ||
+			bytes.Contains(raw, []byte("route-ipv6 fd68::/48 vpn_gateway")) {
+			t.Fatalf("official client did not receive numeric implicit IPv6 gateway/metric:\n%s", raw)
+		}
+		assertNoRouteDiagnostics(t, raw)
+		if !bytes.Contains(raw, []byte("add_route_ipv6(fd68::/48 -> fd00:49::1 metric 17) dev "+device)) {
+			t.Fatalf("official client did not initialize implicit IPv6 route with numeric gateway/metric:\n%s", raw)
+		}
+		routeOut, err := exec.CommandContext(t.Context(), "ip", "-6", "route", "show", "dev", device).CombinedOutput()
+		if err != nil {
+			t.Fatalf("inspect isolated applied IPv6 route: %v: %s", err, routeOut)
+		}
+		routeLine := ""
+		for _, line := range strings.Split(string(routeOut), "\n") {
+			if strings.Contains(line, "fd68::/48") {
+				routeLine = line
+				break
+			}
+		}
+		// OpenVPN intentionally omits a via gateway when installing a route on
+		// a Linux TUN device; the initialized gateway above and applied route
+		// metric below are both verified inside the isolated namespace.
+		if routeLine == "" || !strings.Contains(routeLine, "metric 17") ||
+			strings.Contains(routeLine, "unreachable") || strings.Contains(routeLine, "blackhole") {
+			t.Fatalf("applied isolated IPv6 route = %q; full output:\n%s", routeLine, routeOut)
+		}
+		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "implicit-v6-route")
+		proc.stop(t)
+	})
+
+	t.Run("modern_dns_and_continuation", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		for i := 0; i < 48; i++ {
+			cfg.Routes = append(cfg.Routes, tunnel.Route{
+				Destination: netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 20, byte(i), 0}), 24),
+				Gateway:     netip.MustParseAddr("10.49.0.1"),
+			})
+		}
+		for i := 0; i < 24; i++ {
+			var raw [16]byte
+			raw[0], raw[1], raw[7] = 0xfd, 0x55, byte(i+1)
+			cfg.Routes = append(cfg.Routes, tunnel.Route{
+				Destination: netip.PrefixFrom(netip.AddrFrom16(raw), 64),
+				Gateway:     netip.MustParseAddr("fd00:49::1"),
+			})
+		}
+		cfg.Routes = append(cfg.Routes, tunnel.Route{
+			Destination: netip.MustParsePrefix("fd69::/48"), Metric: 19, HasMetric: true,
+		})
+		cfg.DNS = tunnel.DNSConfig{
+			Domain:        "example.test",
+			SearchDomains: []string{"corp.example"},
+			Servers: []tunnel.DNSServer{
+				{
+					Index:          1,
+					Addresses:      []netip.AddrPort{netip.MustParseAddrPort("10.49.0.53:853")},
+					Transport:      tunnel.DNSDoT,
+					DNSSEC:         tunnel.DNSSECRequired,
+					ServerName:     "dot.example",
+					ResolveDomains: []string{"corp.example"},
+				},
+				{
+					Index:      3,
+					Addresses:  []netip.AddrPort{netip.MustParseAddrPort("9.9.9.9:443")},
+					Transport:  tunnel.DNSDoH,
+					DNSSEC:     tunnel.DNSSECOptional,
+					ServerName: "doh.example",
+				},
+			},
+		}
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
+		device := "tunpush2"
+		profile := nativeProtectedProfile(pki, pki.Client, "tcp", port, device, "plain", nil, nil, "")
+		proc := launchNativeClientProcess(t, peer, profile, device)
+		raw := waitNativeConnected(t, proc, 10*time.Second)
+		push := parseNativePushReply(t, raw)
+		if push.topology != "subnet" || !push.ip4.IsValid() || !push.ip6.IsValid() || !push.hasPeer {
+			t.Fatalf("unexpected continued push assignment: %+v", push)
+		}
+		for _, want := range []string{
+			"push-continuation 2", "push-continuation 1",
+			"dns server 1 address 10.49.0.53:853",
+			"dns server 1 transport DoT",
+			"dns server 1 dnssec yes",
+			"dns server 1 sni dot.example",
+			"dns server 1 resolve-domains corp.example",
+			"dns server 3 address 9.9.9.9:443",
+			"dns server 3 transport DoH",
+			"dns server 3 dnssec optional",
+			"dns server 3 sni doh.example",
+			"dns search-domains corp.example",
+			"route 10.20.0.0 255.255.255.0 10.49.0.1",
+			"route-ipv6 fd55:0:0:1::/64 fd00:49::1",
+			"route-ipv6 fd69::/48 fd00:49::1 19",
+		} {
+			if !bytes.Contains(raw, []byte(want)) {
+				t.Fatalf("official client output missing continued directive %q:\n%s", want, raw)
+			}
+		}
+		if bytes.Contains(raw, []byte("route-ipv6 fd69::/48 vpn_gateway")) {
+			t.Fatalf("official client received invalid continued IPv6 vpn_gateway token:\n%s", raw)
+		}
+		assertNoRouteDiagnostics(t, raw)
+		configureLinkFromPush(t, device, push)
+		checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "continued-v4")
+		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "continued-v6")
+		proc.stop(t)
+	})
+}
+
+func assertNoRouteDiagnostics(t *testing.T, raw []byte) {
+	t.Helper()
+	for _, marker := range []string{
+		"ROUTE6: cannot parse gateway spec",
+		"route metric for network",
+		"failed to parse/resolve route",
+	} {
+		if bytes.Contains(raw, []byte(marker)) {
+			t.Fatalf("official client logged route diagnostic %q:\n%s", marker, raw)
+		}
+	}
+}
+
+func waitNativeSessions(t *testing.T, server *openserver.Server, description string, predicate func([]openserver.SessionSnapshot) bool) []openserver.SessionSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sessions := server.Sessions()
+		if predicate(sessions) {
+			return sessions
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s; sessions=%+v stats=%+v", description, sessions, server.Stats())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func waitNativeSessionSnapshot(t *testing.T, server *openserver.Server, description string, predicate func(openserver.SessionSnapshot) bool) openserver.SessionSnapshot {
+	t.Helper()
+	var found openserver.SessionSnapshot
+	waitNativeSessions(t, server, description, func(sessions []openserver.SessionSnapshot) bool {
+		for _, snapshot := range sessions {
+			if predicate(snapshot) {
+				found = snapshot
+				return true
+			}
+		}
+		return false
+	})
+	return found
+}
+
+func waitNativeFinalSnapshot(t *testing.T, finals <-chan openserver.SessionSnapshot, id uint64) openserver.SessionSnapshot {
+	t.Helper()
+	select {
+	case snapshot := <-finals:
+		if snapshot.ID != id {
+			t.Fatalf("final snapshot for session %d arrived while waiting for %d", snapshot.ID, id)
+		}
+		return snapshot
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for final snapshot of session %d", id)
+		return openserver.SessionSnapshot{}
+	}
+}
+
+func TestNativeServerOpenVPNAccountingAndDisconnect(t *testing.T) {
+	peer := interopPeer(t)
+	pki := testkit.NewPKI(t)
+
+	for index, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			finalSnapshots := make(chan openserver.SessionSnapshot, 8)
+			cfg := nativeServerConfig(t, pki)
+			cfg.Gateway = netip.MustParsePrefix("10.49.0.1/29")
+			cfg.ClientIP = netip.Addr{}
+			cfg.AuthMode = openserver.CertificateAndPassword
+			cfg.DuplicatePolicy = openserver.DuplicateAllow
+			cfg.MaxSessions = 4
+			cfg.PingInterval = time.Second
+			cfg.PingTimeout = 2 * time.Second
+			cfg.RekeyInterval = -1
+			cfg.Authenticate = func(ctx context.Context, req openserver.AuthRequest) (string, error) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				if string(req.Password) != "secret" {
+					return "", errors.New("denied")
+				}
+				switch req.Username {
+				case "alice", "bob":
+					return "acct:" + req.Username, nil
+				default:
+					return "", errors.New("denied")
+				}
+			}
+			cfg.OnSessionClosed = func(snapshot openserver.SessionSnapshot) {
+				finalSnapshots <- snapshot
+			}
+			server, port, serverApp := startNativeTestServerFull(t, network, cfg)
+
+			dir := t.TempDir()
+			aliceCreds := filepath.Join(dir, "alice.txt")
+			if err := os.WriteFile(aliceCreds, []byte("alice\nsecret\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			bobCreds := filepath.Join(dir, "bob.txt")
+			if err := os.WriteFile(bobCreds, []byte("bob\nsecret\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			profile := func(device, creds string) string {
+				return nativeAuthProfile(pki, pki, network, port, device, "1.3", "AES-256-GCM", creds, true) +
+					"auth-nocache\nreneg-sec 3600\n"
+			}
+			devA1 := fmt.Sprintf("tunac%02d1", index)
+			devA2 := fmt.Sprintf("tunac%02d2", index)
+			devBob := fmt.Sprintf("tunac%02d3", index)
+			procA1 := launchNativeClientProcess(t, peer, profile(devA1, aliceCreds), devA1,
+				"--connect-retry-max", "1", "--connect-retry", "1", "1")
+			procA2 := launchNativeClientProcess(t, peer, profile(devA2, aliceCreds), devA2,
+				"--connect-retry-max", "1", "--connect-retry", "1", "1")
+			procBob := launchNativeClientProcess(t, peer, profile(devBob, bobCreds), devBob,
+				"--connect-retry-max", "1", "--connect-retry", "1", "1")
+			pushA1 := parseNativePushReply(t, waitNativeConnected(t, procA1, 8*time.Second))
+			pushA2 := parseNativePushReply(t, waitNativeConnected(t, procA2, 8*time.Second))
+			pushBob := parseNativePushReply(t, waitNativeConnected(t, procBob, 8*time.Second))
+			if !pushA1.hasPeer || !pushA2.hasPeer || !pushBob.hasPeer ||
+				!pushA1.ip4.IsValid() || !pushA2.ip4.IsValid() || !pushBob.ip4.IsValid() {
+				t.Fatalf("incomplete accounting push: a1=%+v a2=%+v bob=%+v", pushA1, pushA2, pushBob)
+			}
+			configureLinkFromPush(t, devA1, pushA1)
+			configureLinkFromPush(t, devA2, pushA2)
+			configureLinkFromPush(t, devBob, pushBob)
+
+			sessions := waitNativeSessions(t, server, "three online accounting sessions", func(sessions []openserver.SessionSnapshot) bool {
+				if len(sessions) != 3 {
+					return false
+				}
+				for _, snapshot := range sessions {
+					if !snapshot.Online {
+						return false
+					}
+				}
+				return true
+			})
+			var a1, a2, bob openserver.SessionSnapshot
+			found := map[uint32]bool{}
+			for _, snapshot := range sessions {
+				if !snapshot.Online || snapshot.Network != network || snapshot.ConnectedAt.IsZero() ||
+					!snapshot.EndedAt.IsZero() || snapshot.TerminalReason != "" ||
+					snapshot.RXPackets != 0 || snapshot.RXBytes != 0 ||
+					snapshot.TXPackets != 0 || snapshot.TXBytes != 0 ||
+					snapshot.OutboundQueueDrops != 0 || snapshot.EarlyRekeyDrops != 0 ||
+					snapshot.ForwardingWriteDrops != 0 || snapshot.ShutdownQueueDrops != 0 {
+					t.Fatalf("initial official accounting snapshot = %+v", snapshot)
+				}
+				if found[snapshot.PeerID] || snapshot.ID == 0 || !snapshot.IPv4.IsValid() {
+					t.Fatalf("invalid/duplicate official accounting identity: %+v", sessions)
+				}
+				found[snapshot.PeerID] = true
+				switch snapshot.PeerID {
+				case pushA1.peerID:
+					a1 = snapshot
+				case pushA2.peerID:
+					a2 = snapshot
+				case pushBob.peerID:
+					bob = snapshot
+				}
+			}
+			if a1.ID == 0 || a2.ID == 0 || bob.ID == 0 ||
+				a1.ID == a2.ID || a1.ID == bob.ID || a2.ID == bob.ID ||
+				a1.UserID != "acct:alice" || a2.UserID != "acct:alice" || bob.UserID != "acct:bob" ||
+				a1.IPv4 == a2.IPv4 || a1.IPv4 == bob.IPv4 || a2.IPv4 == bob.IPv4 ||
+				a1.IPv4 != pushA1.ip4 || a2.IPv4 != pushA2.ip4 || bob.IPv4 != pushBob.ip4 {
+				t.Fatalf("official session identity mismatch: a1=%+v a2=%+v bob=%+v", a1, a2, bob)
+			}
+
+			const tagA1 = "acct-a1"
+			checkBoundUDP4(t, devA1, pushA1.ip4, pushA1.gw4, serverApp, tagA1)
+			a1Live := waitNativeSessionSnapshot(t, server, "official alice1 accounting", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == a1.ID && snapshot.RXPackets == 1 &&
+					snapshot.RXBytes == uint64(28+len(tagA1)) &&
+					snapshot.TXPackets == 1 && snapshot.TXBytes == uint64(28+len("ok4:"+tagA1))
+			})
+			if !server.DisconnectSession(a1.ID) || server.DisconnectSession(a1.ID) {
+				t.Fatal("targeted DisconnectSession acceptance was not exactly once")
+			}
+			a1Final := waitNativeFinalSnapshot(t, finalSnapshots, a1.ID)
+			if a1Final.Online || a1Final.EndedAt.IsZero() || a1Final.TerminalReason != "disconnected" ||
+				a1Final.UserID != "acct:alice" || a1Final.PeerID != pushA1.peerID ||
+				a1Final.IPv4 != a1Live.IPv4 || !a1Final.ConnectedAt.Equal(a1Live.ConnectedAt) ||
+				a1Final.RXPackets != a1Live.RXPackets || a1Final.RXBytes != a1Live.RXBytes ||
+				a1Final.TXPackets != a1Live.TXPackets || a1Final.TXBytes != a1Live.TXBytes ||
+				a1Final.InvalidPayloadDrops < a1Live.InvalidPayloadDrops ||
+				a1Final.SourceOwnershipDrops < a1Live.SourceOwnershipDrops ||
+				a1Final.AuthenticationDrops < a1Live.AuthenticationDrops ||
+				a1Final.OutboundQueueDrops < a1Live.OutboundQueueDrops ||
+				a1Final.EarlyRekeyDrops < a1Live.EarlyRekeyDrops ||
+				a1Final.ForwardingWriteDrops < a1Live.ForwardingWriteDrops ||
+				a1Final.ShutdownQueueDrops < a1Live.ShutdownQueueDrops {
+				t.Fatalf("official alice1 final snapshot = %+v (live=%+v)", a1Final, a1Live)
+			}
+			procA1.stop(t)
+			waitNativeSessions(t, server, "alice1 session removal", func(sessions []openserver.SessionSnapshot) bool {
+				return len(sessions) == 2
+			})
+
+			const tagA2 = "acct-a2-after-a1"
+			checkBoundUDP4(t, devA2, pushA2.ip4, pushA2.gw4, serverApp, tagA2)
+			a2Live := waitNativeSessionSnapshot(t, server, "official alice2 accounting", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == a2.ID && snapshot.Online && snapshot.RXPackets == 1 &&
+					snapshot.RXBytes == uint64(28+len(tagA2)) &&
+					snapshot.TXPackets == 1 && snapshot.TXBytes == uint64(28+len("ok4:"+tagA2))
+			})
+			const tagBob1 = "acct-bob-after-a1"
+			checkBoundUDP4(t, devBob, pushBob.ip4, pushBob.gw4, serverApp, tagBob1)
+			bobLive := waitNativeSessionSnapshot(t, server, "official bob accounting after alice1 disconnect", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == bob.ID && snapshot.Online && snapshot.RXPackets == 1 &&
+					snapshot.RXBytes == uint64(28+len(tagBob1)) &&
+					snapshot.TXPackets == 1 && snapshot.TXBytes == uint64(28+len("ok4:"+tagBob1))
+			})
+
+			if got := server.DisconnectUser(""); got != 0 {
+				t.Fatalf("DisconnectUser(empty) = %d, want 0", got)
+			}
+			if got := server.DisconnectUser("acct:alice"); got != 1 {
+				t.Fatalf("DisconnectUser(acct:alice) = %d, want 1", got)
+			}
+			if got := server.DisconnectUser("acct:alice"); got != 0 {
+				t.Fatalf("repeated DisconnectUser(acct:alice) = %d, want 0", got)
+			}
+			a2Final := waitNativeFinalSnapshot(t, finalSnapshots, a2.ID)
+			if a2Final.Online || a2Final.EndedAt.IsZero() || a2Final.TerminalReason != "disconnected" ||
+				a2Final.UserID != "acct:alice" || a2Final.PeerID != pushA2.peerID ||
+				a2Final.RXPackets != a2Live.RXPackets || a2Final.RXBytes != a2Live.RXBytes ||
+				a2Final.TXPackets != a2Live.TXPackets || a2Final.TXBytes != a2Live.TXBytes ||
+				a2Final.InvalidPayloadDrops < a2Live.InvalidPayloadDrops ||
+				a2Final.SourceOwnershipDrops < a2Live.SourceOwnershipDrops ||
+				a2Final.AuthenticationDrops < a2Live.AuthenticationDrops {
+				t.Fatalf("official alice2 final snapshot = %+v (live=%+v)", a2Final, a2Live)
+			}
+			procA2.stop(t)
+			waitNativeSessions(t, server, "alice2 session removal", func(sessions []openserver.SessionSnapshot) bool {
+				return len(sessions) == 1
+			})
+
+			const tagBob2 = "acct-bob-after-user-disconnect"
+			checkBoundUDP4(t, devBob, pushBob.ip4, pushBob.gw4, serverApp, tagBob2)
+			bobSecond := waitNativeSessionSnapshot(t, server, "official bob accounting after alice user disconnect", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == bob.ID && snapshot.Online && snapshot.RXPackets == 2 &&
+					snapshot.RXBytes == uint64(28+len(tagBob1)+28+len(tagBob2)) &&
+					snapshot.TXPackets == 2 &&
+					snapshot.TXBytes == uint64(28+len("ok4:"+tagBob1)+28+len("ok4:"+tagBob2))
+			})
+			if bobSecond.UserID != "acct:bob" || bobSecond.PeerID != pushBob.peerID ||
+				bobSecond.ID != bob.ID || bobSecond.IPv4 != bobLive.IPv4 {
+				t.Fatalf("bob identity changed across alice revocation: before=%+v after=%+v", bobLive, bobSecond)
+			}
+			if !server.DisconnectSession(bob.ID) {
+				t.Fatal("bob DisconnectSession rejected")
+			}
+			bobFinal := waitNativeFinalSnapshot(t, finalSnapshots, bob.ID)
+			if bobFinal.Online || bobFinal.EndedAt.IsZero() || bobFinal.TerminalReason != "disconnected" ||
+				bobFinal.UserID != "acct:bob" || bobFinal.PeerID != pushBob.peerID ||
+				bobFinal.RXPackets != bobSecond.RXPackets || bobFinal.RXBytes != bobSecond.RXBytes ||
+				bobFinal.TXPackets != bobSecond.TXPackets || bobFinal.TXBytes != bobSecond.TXBytes ||
+				bobFinal.InvalidPayloadDrops < bobSecond.InvalidPayloadDrops ||
+				bobFinal.SourceOwnershipDrops < bobSecond.SourceOwnershipDrops ||
+				bobFinal.AuthenticationDrops < bobSecond.AuthenticationDrops {
+				t.Fatalf("official bob final snapshot = %+v (live=%+v)", bobFinal, bobSecond)
+			}
+			procBob.stop(t)
+			waitNativeSessions(t, server, "all official accounting sessions removed", func(sessions []openserver.SessionSnapshot) bool {
+				return len(sessions) == 0
+			})
+			select {
+			case extra := <-finalSnapshots:
+				t.Fatalf("duplicate final snapshot after official accounting test: %+v", extra)
+			default:
+			}
+			if stats := server.Stats(); stats.SessionCallbackFailures != 0 {
+				t.Fatalf("official accounting callback failures = %d", stats.SessionCallbackFailures)
+			}
+		})
 	}
 }
 

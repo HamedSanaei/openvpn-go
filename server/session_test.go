@@ -32,18 +32,20 @@ import (
 )
 
 type rawClient struct {
-	raw       transport.PacketConn
-	mux       *control.Mux
-	stream    *control.Stream
-	tls       *tls.Conn
-	reader    *bufio.Reader
-	tlsConfig *tls.Config
-	local     wire.SessionID
-	peer      wire.SessionID
-	channel   *data.Channel
-	peerID    uint32
-	clientIP  string
-	gatewayIP string
+	raw         transport.PacketConn
+	mux         *control.Mux
+	stream      *control.Stream
+	tls         *tls.Conn
+	reader      *bufio.Reader
+	tlsConfig   *tls.Config
+	local       wire.SessionID
+	peer        wire.SessionID
+	channel     *data.Channel
+	peerID      uint32
+	clientIP    string
+	gatewayIP   string
+	clientIPv6  string
+	gatewayIPv6 string
 }
 
 func (c *rawClient) close() {
@@ -249,8 +251,20 @@ func (c *rawClient) sendKeyMethodAndPushWithCredentials(t *testing.T, network, u
 					if len(fields) != 0 {
 						c.clientIP = fields[0]
 					}
+				case "ifconfig-ipv6":
+					fields := strings.Fields(value)
+					if len(fields) != 0 {
+						if prefix, parseErr := netip.ParsePrefix(fields[0]); parseErr == nil {
+							c.clientIPv6 = prefix.Addr().String()
+						}
+						if len(fields) > 1 {
+							c.gatewayIPv6 = fields[1]
+						}
+					}
 				case "route-gateway":
 					c.gatewayIP = value
+				case "route-ipv6-gateway":
+					c.gatewayIPv6 = value
 				}
 			}
 			state := c.tls.ConnectionState()
@@ -369,6 +383,62 @@ func TestEarlyRekeyFramesPreservePromotionOrder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			runEarlyRekeyOrderingTest(t, tc.udp, tc.reorder)
 		})
+	}
+}
+
+func TestRekeyPromotionRejectsCanceledReadyResult(t *testing.T) {
+	const peerID = 7
+	oldKeys := earlyRekeyTestKeys(t, 11)
+	nextKeys := earlyRekeyTestKeys(t, 12)
+	clientChannel, err := data.NewChannel(peerID, false, oldKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverChannel, err := data.NewChannel(peerID, false, oldKeys.Peer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := clientChannel.Promote(1, nextKeys, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	earlyFrame, err := clientChannel.Seal(ipv4Packet("10.49.0.2", "10.49.0.1", []byte("ready-before-cancel")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plane := &dataPlane{
+		channel:      serverChannel,
+		lease:        addressLease{IPv4: netip.MustParsePrefix("10.49.0.2/24")},
+		mtu:          1500,
+		pendingKeyID: 1,
+		promoted:     make(chan []byte, maxEarlyRekeyFrames),
+	}
+	plane.mu.Lock()
+	buffered := plane.openInboundLocked(bytes.Clone(earlyFrame), time.Now())
+	plane.mu.Unlock()
+	if !buffered.buffered || len(plane.early.frames) != 1 {
+		t.Fatalf("ready rekey early frame not buffered: %+v early=%d", buffered, len(plane.early.frames))
+	}
+
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(ErrSessionDisconnected)
+	readyResult := serverRekeyResult{keyID: 1, keys: nextKeys.Peer()}
+	promoted, err := plane.promoteRekeyResult(
+		ctx, readyResult.keyID, readyResult.keys, time.Now().Add(time.Minute),
+		time.Time{}, tlscontrol.Negotiation{}, time.Now(),
+	)
+	if err != nil || promoted {
+		t.Fatalf("canceled ready result promotion = (%t, %v), want rejected", promoted, err)
+	}
+	if plane.channel.KeyID() != 0 || plane.pendingKeyID != 1 ||
+		len(plane.early.frames) != 1 || len(plane.promoted) != 0 {
+		t.Fatalf("canceled ready result mutated data generation: key=%d pending=%d early=%d promoted=%d",
+			plane.channel.KeyID(), plane.pendingKeyID, len(plane.early.frames), len(plane.promoted))
+	}
+	if !errors.Is(context.Cause(ctx), ErrSessionDisconnected) {
+		t.Fatalf("cancellation cause = %v, want ErrSessionDisconnected", context.Cause(ctx))
+	}
+	if discarded := plane.early.discard(); discarded != 1 {
+		t.Fatalf("canceled ready early frames discarded = %d, want 1", discarded)
 	}
 }
 
@@ -1219,8 +1289,11 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("did not accept key-limit test connection")
 		}
-		session, err := srv.handshakeTCP(t.Context(), serverConn)
+		sessionCtx, cancelSession := context.WithCancelCause(t.Context())
+		t.Cleanup(func() { cancelSession(context.Canceled) })
+		session, err := srv.handshakeTCPWithContext(t.Context(), sessionCtx, cancelSession, serverConn)
 		if err != nil {
+			cancelSession(err)
 			t.Fatal(err)
 		}
 		var raw *rawClient

@@ -1,5 +1,5 @@
 // Package server implements an embeddable, bounded multi-client TLS-mode
-// OpenVPN server over a caller-supplied TCP listener or UDP socket (A03–A06).
+// OpenVPN server over a caller-supplied TCP listener or UDP socket (A03–A09).
 //
 // The server enforces explicit authentication modes (certificate-only default,
 // certificate+password, optional certificate+password, password-only) via a
@@ -22,6 +22,28 @@
 // tunnel device is a shared bottleneck across sessions. Classic key method 2,
 // DATA_V1, compression, epoch, UDP address migration (floating) and continuous
 // CRL reloading remain outside this slice. See docs/adr/0011-server-boundaries.md.
+//
+// Authenticated client-to-server packets are decrypted and replay-checked
+// before inner IP validation and exact assigned-source ownership checks; only
+// packets that pass all checks are written to the borrowed tunnel. Server-to-
+// client packets are routed by the currently registered destination address.
+// Old sessions reject enqueues after shutdown marks them closed without
+// mutating their final accounting; a packet whose selected owner has already
+// closed is counted as a server-level route miss and is never redirected to a
+// newer owner of the same address. Leases are released only after all session
+// workers exit. This prevents delivery of packets attributed to an old session
+// or retained in its internal queues. A
+// plain IP packet newly supplied by the host adapter after an address has been
+// reused has no previous-session identity; the library cannot distinguish
+// externally delayed host traffic solely from its destination address. Host
+// routing, connection tracking, NAT and firewall policy remain caller-owned.
+//
+// Authenticated PUSH_REPLY output is generated from typed tunnel routes, DNS
+// settings and redirect flags with construction-time validation and bounded
+// continuation. Sessions are exposed as detached snapshots with monotonic
+// payload and explicit drop counters; targeted session/user disconnect,
+// caller-owned admission policy and panic-safe final accounting callbacks are
+// provided without an embedded database or per-packet callback overhead.
 package server
 
 import (
@@ -70,6 +92,52 @@ type Config struct {
 	// DuplicatePolicy controls whether multiple concurrent sessions may share
 	// the same authenticated UserID. The zero value rejects duplicates.
 	DuplicatePolicy DuplicatePolicy
+	// Routes are authenticated typed routes pushed to clients after a
+	// successful admission and reservation. Destinations must be canonical
+	// prefixes for an enabled address family, gateways (optional) must match
+	// the destination family, and duplicate destinations are rejected. An
+	// unset gateway requests the default VPN gateway. Routes describe client
+	// routing configuration and never expand authenticated source ownership.
+	Routes []tunnel.Route
+	// DNS configures authenticated DNS metadata pushed to clients. Plain DNS
+	// and search-domain settings use legacy dhcp-option directives; structured
+	// groups use the existing modern dns directives. Unsupported advanced
+	// combinations are rejected instead of flattened or discarded.
+	DNS tunnel.DNSConfig
+	// RedirectIPv4 and RedirectIPv6 emit compatible redirect-gateway
+	// directives for the selected families. Each requires a configured gateway
+	// for that family. The Go client validates the directive; host routing and
+	// default-route changes remain caller/OS-owned.
+	RedirectIPv4 bool
+	RedirectIPv6 bool
+	// SessionPolicy optionally applies caller-owned account policy (disabled,
+	// expired, quota exhausted, administrative revocation) after successful
+	// authentication and reservation, before initial PUSH_REPLY/data
+	// activation, and again after rekey authentication and identity
+	// continuity verification. Nil preserves previous behavior. Returning an
+	// error denies with the existing generic authenticated AUTH_FAILED path;
+	// arbitrary error text is never exposed to the peer. A successful callback
+	// return is accepted only while the supplied context remains live;
+	// cancellation or expiry fails closed with its preserved cause, and a
+	// rekey canceled before key promotion cannot install new keys. The callback
+	// may be invoked concurrently and must honor context cancellation, return
+	// promptly, and not call blocking Server lifecycle methods. Ongoing
+	// expiry/quota changes between handshakes require the application to call
+	// DisconnectUser.
+	SessionPolicy SessionPolicy
+	// OnSessionClosed optionally receives one detached final SessionSnapshot
+	// for each session that successfully activated. It is invoked after all
+	// forwarding/rekey/control workers exit and remaining queues are accounted,
+	// before reservation release and lifecycle cleanup. A pending candidate
+	// that never activated produces no callback. Callbacks may run
+	// concurrently for different sessions, execute without internal locks,
+	// must return promptly, must not call blocking/reentrant server shutdown
+	// operations, and must not retain internal server references. A recovered
+	// panic increments ServerStats.SessionCallbackFailures without skipping
+	// resource cleanup. The snapshot is immutable; stale closed-owner route
+	// rejections are server-level misses and never mutate session counters.
+	// Persistence, idempotency and retries remain caller-owned.
+	OnSessionClosed func(SessionSnapshot)
 	// ClientFingerprints optionally pins verified client leaf SHA-256
 	// fingerprints (colon-separated hex). Pins are additive to chain trust.
 	ClientFingerprints []string

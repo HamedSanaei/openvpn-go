@@ -69,7 +69,7 @@ external test tools. [Interop test guide](tests/interop/README.md)
 
 ## Production deployment target
 
-OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. An experimental bounded server package implements slices A02–A06 for evaluation only; production server qualification and panel/accounting layers (#236+) remain separate roadmap milestones. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
+OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. An experimental bounded server package implements slices A02–A09 for evaluation only; production server qualification and the remaining optional network/panel adapter milestones (#239–#241 and release gates) remain separate. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
 
 That makes performance and operational stability product requirements, not optional polish. The design and release gates prioritize bounded memory and queues, low allocation rates, predictable CPU cost, packet throughput and latency, session fairness, and safe cancellation, reconnect, and rekey behavior under sustained load. High-concurrency and long-duration readiness must be demonstrated on independent client/peer hosts; loopback or same-host benchmarks are development evidence only.
 
@@ -99,7 +99,7 @@ The project does **not** claim a production capacity number until the 24h/72h so
 
 ## Explicit non-goals for the first release
 
-- Production server release qualification. The `server` package currently implements the experimental bounded A02–A06 server slices: TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, and persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience. Classic key method 2, DATA_V1, compression, epoch, UDP peer address migration (floating), continuous CRL reloading, per-user accounting/disconnect API (#238) and production capacity qualification (#236+) remain separate roadmap work.
+- Production server release qualification. The `server` package currently implements the experimental bounded A02–A09 server slices: TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook and a panic-safe exactly-once final accounting callback. Classic key method 2, DATA_V1, compression, epoch, UDP peer address migration (floating), continuous CRL reloading, an embedded database/panel policy, host route/DNS application and production capacity qualification remain separate roadmap work (remaining server adapters #239–#241).
 - TAP / layer-2 bridging.
 - Legacy compression.
 - Weak or obsolete non-AEAD data ciphers.
@@ -229,6 +229,112 @@ Use `profile.Parse` to load an OVPN profile into `client.Config`. References
 require an explicitly authorized filesystem root or resolver. Inspect a
 profile locally with `go run ./cmd/ovpn-inspect client.ovpn`.
 [Supported directives and examples](docs/PROFILE.md)
+
+## Server API (experimental)
+
+`server.NewTCP` and `server.NewUDP` take a validated `server.Config` and own
+the listener or socket after successful construction. `Server.Start` borrows
+a caller-owned, context-cancelable `tunnel.PacketConn` and runs until
+shutdown. Host TUN creation, route/DNS application, firewall rules, storage
+and panel policy remain caller-owned. Typed routes, DNS, redirects and metric
+bounds are validated before transport ownership; metric-bearing IPv6 routes
+without an explicit gateway are normalized once to the assigned numeric IPv6
+gateway for stock OpenVPN compatibility.
+
+The example below shows the ownership boundary for authentication, policy,
+snapshots and final accounting. It is illustrative; adapt storage and error
+handling to the embedding service.
+
+```go
+var policyMu sync.RWMutex
+disabled := make(map[string]bool)
+
+cfg := server.Config{
+	Certificate: cert,
+	ClientCAs:   roots,
+	AuthMode:    server.CertificateAndPassword,
+	Gateway:     netip.MustParsePrefix("10.49.0.1/24"),
+	GatewayIPv6: netip.MustParsePrefix("fd00:49::1/64"),
+	Routes: []tunnel.Route{
+		{Destination: netip.MustParsePrefix("10.20.0.0/16"), Metric: 10, HasMetric: true},
+		{Destination: netip.MustParsePrefix("fd55::/48"), Metric: 10, HasMetric: true},
+	},
+	DNS: tunnel.DNSConfig{Domain: "corp.example", SearchDomains: []string{"corp.example"}},
+	Authenticate: func(ctx context.Context, req server.AuthRequest) (string, error) {
+		// Application-owned credential verification. Return a stable opaque
+		// account ID on success or an error on failure. Never retain req.Password:
+		// the password slice is borrowed for this call only.
+		return accounts.VerifyCredentials(ctx, req.Username, req.Password)
+	},
+	SessionPolicy: func(ctx context.Context, userID string) error {
+		policyMu.RLock()
+		blocked := disabled[userID]
+		policyMu.RUnlock()
+		if blocked {
+			return errors.New("disabled")
+		}
+		return nil
+	},
+	OnSessionClosed: func(snapshot server.SessionSnapshot) {
+		// Called synchronously and exactly once per activated session after
+		// workers exit and with immutable final counters. Apply the same
+		// caller-owned cumulative operation used for periodic snapshots below.
+		// Callback delivery itself is not a durable persistence guarantee;
+		// persistence, idempotency and retries remain caller-owned.
+		store.ApplyCumulativeSnapshot(instanceID, snapshot)
+	},
+}
+```
+
+The library's secure default remains `CertificateOnly`; the example opts into
+`CertificateAndPassword` explicitly while preserving certificate and CA
+validation. `accounts.VerifyCredentials` is application-owned and is not
+implemented by this SDK: it must verify the supplied credentials, return a
+stable opaque account ID on success or an error on failure, and never retain
+the borrowed `req.Password` slice.
+
+`SessionSnapshot` values returned by `Server.Sessions()` are detached and
+sorted by stable local session ID (`O(N log N)`). Session IDs are unique
+during one server instance lifetime, not across different server instances;
+identify persisted records by both the caller's server-instance identity and
+the session ID. Session lifecycle states are pending, active and closing;
+only activated sessions produce `OnSessionClosed`. Live counter fields are
+independently sampled, while final snapshots freeze RX/TX and drop counters.
+Cumulative counters must be aggregated per field with a caller-owned high-water
+mark; ignore stale or out-of-order snapshots and never subtract an older value
+from an unsigned counter. Apply the same caller-owned operation to periodic
+snapshots and final session callbacks:
+
+```go
+for _, snapshot := range srv.Sessions() {
+	store.ApplyCumulativeSnapshot(instanceID, snapshot)
+}
+```
+
+`store.ApplyCumulativeSnapshot` is illustrative application code, not a
+library API. It must identify sessions by server-instance identity and session
+ID, calculate each counter delta against its previous high-water mark, ignore
+stale or out-of-order values, and update aggregate traffic and the high-water
+mark atomically in one caller-owned transaction or equivalent synchronized
+operation. This prevents double counting during concurrent polling, final
+callbacks and retries. Actual persistence, idempotency and retry/reconciliation
+remain caller-owned.
+
+`DisconnectSession(id)` and `DisconnectUser(userID)` only request
+termination; they are not completion notifications. Completion is the final
+`OnSessionClosed` callback (for an activated session) or lifecycle-record
+removal from `Sessions()`. To disable an identity, mark it disabled in the
+application-owned policy before calling `DisconnectUser`; the policy hook is
+checked on initial admission and rekey, and any change between handshakes
+requires a caller-driven disconnect. The library keeps no account blacklist,
+database or persistent statistics history.
+
+Callbacks may run concurrently for different sessions and execute outside
+internal locks, but they are synchronous and must return promptly. Do not make
+blocking or reentrant `Server.Close`/lifecycle calls, retain internal server
+references, or treat callback invocation as a durable commit. Persistence,
+idempotency, retries and quota/expiry decisions belong to the caller.
+[Server configuration and API contract](server/doc.go)
 
 ## Build checks
 

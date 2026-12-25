@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/control"
@@ -21,6 +22,14 @@ const (
 	maxEarlyRekeyFrames = 16
 	maxEarlyRekeyBytes  = 64 << 10
 	maxEarlyRekeyAge    = time.Second
+)
+
+type sessionState uint8
+
+const (
+	sessionPending sessionState = iota
+	sessionActive
+	sessionClosing
 )
 
 type serverSession struct {
@@ -43,27 +52,57 @@ type serverSession struct {
 	writeDeadline      time.Duration
 	releaseReservation func()
 
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+
+	// Lifecycle metadata is protected by Server.sessionsMu.
+	state          sessionState
+	activated      bool
+	connectedAt    time.Time
+	endedAt        time.Time
+	terminalReason string
+	releaseOnce    sync.Once
+
+	// Fixed-size per-session counters use atomics on the forwarding hot path.
+	rxPackets            atomic.Uint64
+	rxBytes              atomic.Uint64
+	txPackets            atomic.Uint64
+	txBytes              atomic.Uint64
+	invalidPayloadDrops  atomic.Uint64
+	sourceOwnershipDrops atomic.Uint64
+	authenticationDrops  atomic.Uint64
+	outboundQueueDrops   atomic.Uint64
+	earlyRekeyDrops      atomic.Uint64
+	forwardingWriteDrops atomic.Uint64
+	shutdownQueueDrops   atomic.Uint64
+
 	outMu     sync.Mutex
 	outClosed bool
 }
 
-func (s *serverSession) enqueueOutbound(packet []byte) {
+// enqueueOutbound reports whether the selected session was still open for
+// routing. A closed session rejects the packet without copying it or changing
+// any session-local accounting after its final snapshot. An open session with
+// a full queue accounts one queue-full drop and returns true so the caller does
+// not misclassify it as a stale route miss.
+func (s *serverSession) enqueueOutbound(packet []byte) bool {
 	s.outMu.Lock()
+	defer s.outMu.Unlock()
 	if s.outClosed {
-		s.outMu.Unlock()
-		return
+		return false
 	}
 	if len(s.outbound) == cap(s.outbound) {
-		s.outMu.Unlock()
-		return // bounded nonblocking enqueue: one slow peer never stalls others
+		s.outboundQueueDrops.Add(1)
+		return true // bounded nonblocking enqueue: one slow peer never stalls others
 	}
 	owned := bytes.Clone(packet)
 	select {
 	case s.outbound <- owned:
 	default:
 		clear(owned)
+		s.outboundQueueDrops.Add(1)
 	}
-	s.outMu.Unlock()
+	return true
 }
 
 func (s *serverSession) markOutboundClosed() {
@@ -72,29 +111,36 @@ func (s *serverSession) markOutboundClosed() {
 	s.outMu.Unlock()
 }
 
-func (s *serverSession) drainOutbound() {
+func (s *serverSession) drainOutbound() int {
 	s.markOutboundClosed()
+	dropped := 0
 	for {
 		select {
 		case packet := <-s.outbound:
 			if packet != nil {
 				clear(packet)
+				dropped++
 			}
 		default:
-			return
+			if dropped != 0 {
+				s.shutdownQueueDrops.Add(uint64(dropped))
+			}
+			return dropped
 		}
 	}
 }
 
-func drainPacketChan(ch chan []byte) {
+func drainPacketChan(ch <-chan []byte) int {
+	dropped := 0
 	for {
 		select {
 		case packet := <-ch:
 			if packet != nil {
 				clear(packet)
+				dropped++
 			}
 		default:
-			return
+			return dropped
 		}
 	}
 }
@@ -116,7 +162,7 @@ type serverEarlyData struct {
 	bytes  int
 }
 
-func (q *serverEarlyData) expire(now time.Time) {
+func (q *serverEarlyData) expire(now time.Time) int {
 	n := 0
 	for n < len(q.frames) && !now.Before(q.frames[n].deadline) {
 		q.bytes -= len(q.frames[n].packet)
@@ -128,23 +174,26 @@ func (q *serverEarlyData) expire(now time.Time) {
 		clear(q.frames[remaining:])
 		q.frames = q.frames[:remaining]
 	}
+	return n
 }
 
-func (q *serverEarlyData) discard() {
+func (q *serverEarlyData) discard() int {
+	dropped := len(q.frames)
 	for _, frame := range q.frames {
 		clear(frame.packet)
 	}
 	*q = serverEarlyData{}
+	return dropped
 }
 
-func (q *serverEarlyData) add(packet []byte, now time.Time) bool {
-	q.expire(now)
+func (q *serverEarlyData) add(packet []byte, now time.Time) (bool, int) {
+	expired := q.expire(now)
 	if len(q.frames) >= maxEarlyRekeyFrames || len(packet) > maxEarlyRekeyBytes-q.bytes {
-		return false
+		return false, expired
 	}
 	q.frames = append(q.frames, earlyFrame{packet: packet, deadline: now.Add(maxEarlyRekeyAge)})
 	q.bytes += len(packet)
-	return true
+	return true, expired
 }
 
 type serverControlEnd struct {
@@ -164,6 +213,7 @@ type serverRekeyResult struct {
 type dataPlane struct {
 	mu           sync.Mutex
 	server       *Server
+	session      *serverSession
 	channel      *data.Channel
 	info         tlscontrol.Negotiation
 	lease        addressLease
@@ -177,7 +227,10 @@ type dataPlane struct {
 }
 
 func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, session *serverSession) {
-	sessionCtx, cancel := context.WithCancelCause(ctx)
+	sessionCtx, cancel := session.ctx, session.cancel
+	if sessionCtx == nil {
+		sessionCtx, cancel = context.WithCancelCause(ctx)
+	}
 	defer cancel(context.Canceled)
 	fail := func(err error) {
 		if err != nil {
@@ -187,6 +240,7 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 	now := time.Now()
 	plane := &dataPlane{
 		server:   s,
+		session:  session,
 		channel:  session.channel,
 		info:     session.info,
 		lease:    session.lease,
@@ -220,6 +274,15 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 		})
 	}
 	watch(active)
+
+	closeUnusedRekey := func(res serverRekeyResult) {
+		if res.link != nil {
+			res.link.Close()
+		} else if res.stream != nil {
+			res.stream.Close()
+		}
+		pending = nil
+	}
 
 	workers.Go(func() {
 		plane.readNetwork(sessionCtx, session, packets, fail)
@@ -327,17 +390,23 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 				fail(res.err)
 				continue
 			}
+			if sessionCtx.Err() != nil {
+				closeUnusedRekey(res)
+				goto shutdown
+			}
 			promoteNow := time.Now()
 			var holdPreviousUntil time.Time
 			if !res.peerInitiated && !session.udp {
 				holdPreviousUntil = promoteNow.Add(min(timedTCPTransmitHandoff, s.candidateLimit()))
 			}
-			plane.mu.Lock()
-			err := plane.promoteLocked(
-				res.keyID, res.keys, promoteNow.Add(serverRekeyOverlap),
-				holdPreviousUntil, res.link.Info, sessionCtx.Done(), promoteNow,
+			promoted, err := plane.promoteRekeyResult(
+				sessionCtx, res.keyID, res.keys, promoteNow.Add(serverRekeyOverlap),
+				holdPreviousUntil, res.link.Info, promoteNow,
 			)
-			plane.mu.Unlock()
+			if !promoted && err == nil {
+				closeUnusedRekey(res)
+				goto shutdown
+			}
 			if err != nil {
 				res.link.Close()
 				pending = nil
@@ -366,9 +435,12 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 		case tickNow := <-maintenance.C:
 			plane.mu.Lock()
 			plane.channel.Retire(tickNow)
-			plane.early.expire(tickNow)
+			expiredEarly := plane.early.expire(tickNow)
 			expired := plane.info.PingTimeout > 0 && tickNow.Sub(plane.lastRecv) >= plane.info.PingTimeout
 			plane.mu.Unlock()
+			if expiredEarly != 0 {
+				session.earlyRekeyDrops.Add(uint64(expiredEarly))
+			}
 			if expired {
 				fail(ErrPeerTimeout)
 				continue
@@ -398,7 +470,7 @@ shutdown:
 	// Stop tunnel routing and outbound enqueueing immediately while retaining
 	// reservedCount, activeUsers, peerID, address lease and UDP endpoint
 	// ownership until every session/rekey/forwarding worker has exited.
-	s.unrouteSession(session)
+	s.unrouteSession(session, terminal)
 	if pending != nil {
 		pending.Close()
 	}
@@ -437,11 +509,29 @@ shutdown:
 	}
 	session.drainOutbound()
 	plane.mu.Lock()
-	plane.early.discard()
+	earlyDiscarded := plane.early.discard()
 	plane.mu.Unlock()
-	drainPacketChan(plane.promoted)
+	promotedDiscarded := drainPacketChan(plane.promoted)
+	if earlyDiscarded+promotedDiscarded != 0 {
+		session.earlyRekeyDrops.Add(uint64(earlyDiscarded + promotedDiscarded))
+	}
+	inboundQueuedDiscarded := drainPacketChan(session.mux.Data())
+	if inboundQueuedDiscarded != 0 {
+		session.shutdownQueueDrops.Add(uint64(inboundQueuedDiscarded))
+	}
 	if peer, ok := session.raw.(*udpPeer); ok {
 		_ = peer.Close()
+	}
+	s.sessionsMu.Lock()
+	if session.endedAt.IsZero() {
+		session.endedAt = time.Now()
+	}
+	session.terminalReason = sessionTerminalReason(terminal)
+	finalSnapshot := sessionSnapshotLocked(session)
+	activated := session.activated
+	s.sessionsMu.Unlock()
+	if activated {
+		s.deliverSessionClosed(finalSnapshot)
 	}
 	if session.releaseReservation != nil {
 		session.releaseReservation()
@@ -454,6 +544,21 @@ shutdown:
 			Err:    terminal,
 		})
 	}
+}
+
+// promoteRekeyResult checks cancellation under the same plane lock that
+// serializes key promotion, rejecting an already-observed canceled session
+// without installing new keys or draining its early-frame queue for promotion.
+func (d *dataPlane) promoteRekeyResult(ctx context.Context, keyID uint8, keys crypt.DataKeys, expires, holdPreviousUntil time.Time, info tlscontrol.Negotiation, now time.Time) (bool, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if err := d.promoteLocked(keyID, keys, expires, holdPreviousUntil, info, ctx.Done(), now); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // promoteLocked promotes one data generation and publishes its bounded batch
@@ -469,12 +574,17 @@ func (d *dataPlane) promoteLocked(keyID uint8, keys crypt.DataKeys, expires, hol
 		d.info = info
 		d.pendingKeyID = 0
 	}
-	d.early.expire(now)
+	expired := d.early.expire(now)
 	earlyFrames := d.early.frames
 	d.early = serverEarlyData{}
+	dropped := expired
 	if err != nil {
 		for i := range earlyFrames {
 			clear(earlyFrames[i].packet)
+		}
+		dropped += len(earlyFrames)
+		if d.session != nil && dropped != 0 {
+			d.session.earlyRekeyDrops.Add(uint64(dropped))
 		}
 		return err
 	}
@@ -483,6 +593,7 @@ func (d *dataPlane) promoteLocked(keyID uint8, keys crypt.DataKeys, expires, hol
 		select {
 		case <-canceled:
 			clear(packet)
+			dropped++
 			continue
 		default:
 		}
@@ -490,10 +601,23 @@ func (d *dataPlane) promoteLocked(keyID uint8, keys crypt.DataKeys, expires, hol
 		case d.promoted <- packet:
 		default:
 			clear(packet)
+			dropped++
 		}
+	}
+	if d.session != nil && dropped != 0 {
+		d.session.earlyRekeyDrops.Add(uint64(dropped))
 	}
 	return nil
 }
+
+type inboundDropKind uint8
+
+const (
+	inboundDropNone inboundDropKind = iota
+	inboundDropAuthentication
+	inboundDropInvalidPayload
+	inboundDropSourceOwnership
+)
 
 type inboundOpenResult struct {
 	plain     []byte
@@ -502,6 +626,7 @@ type inboundOpenResult struct {
 	due       bool
 	err       error
 	buffered  bool
+	drop      inboundDropKind
 }
 
 // openInboundLocked authenticates and decodes packet while holding d.mu so
@@ -509,24 +634,40 @@ type inboundOpenResult struct {
 func (d *dataPlane) openInboundLocked(packet []byte, now time.Time) inboundOpenResult {
 	plain, _, err := d.channel.OpenOwned(packet, now)
 	if errors.Is(err, data.ErrKeyID) && d.pendingKeyID != 0 && len(packet) > 0 && packet[0]&7 == d.pendingKeyID {
-		if !d.early.add(packet, now) {
+		buffered, expired := d.early.add(packet, now)
+		if d.session != nil {
+			if expired != 0 {
+				d.session.earlyRekeyDrops.Add(uint64(expired))
+			}
+			if !buffered {
+				d.session.earlyRekeyDrops.Add(1)
+			}
+		}
+		if !buffered {
 			clear(packet)
 		}
 		return inboundOpenResult{buffered: true}
 	}
 	if err != nil {
-		return inboundOpenResult{err: err}
+		return inboundOpenResult{err: err, drop: inboundDropAuthentication}
 	}
 	keepalive := data.IsKeepalive(plain)
-	deliver := !keepalive && validServerInbound(plain, d.mtu, d.lease)
-	if keepalive || deliver {
+	due := d.channel.RekeyDue()
+	if keepalive {
 		d.lastRecv = now
+		return inboundOpenResult{keepalive: true, due: due}
 	}
+	switch classifyServerInbound(plain, d.mtu, d.lease) {
+	case inboundInvalidPayload:
+		return inboundOpenResult{due: due, drop: inboundDropInvalidPayload}
+	case inboundSourceOwnership:
+		return inboundOpenResult{due: due, drop: inboundDropSourceOwnership}
+	}
+	d.lastRecv = now
 	return inboundOpenResult{
-		plain:     plain,
-		keepalive: keepalive,
-		deliver:   deliver,
-		due:       d.channel.RekeyDue(),
+		plain:   plain,
+		deliver: true,
+		due:     due,
 	}
 }
 
@@ -549,23 +690,33 @@ func (d *dataPlane) finishInbound(ctx context.Context, session *serverSession, p
 		return
 	}
 	if result.err != nil {
+		session.authenticationDrops.Add(1)
 		clear(packet)
 		return // packet-local data drop; transport/control failures are terminal
 	}
 	if result.due {
 		session.requestRekey()
 	}
+	switch result.drop {
+	case inboundDropInvalidPayload:
+		session.invalidPayloadDrops.Add(1)
+	case inboundDropSourceOwnership:
+		session.sourceOwnershipDrops.Add(1)
+	}
 	if result.keepalive || !result.deliver {
 		clear(packet)
 		return
 	}
 	if err := d.server.writeToTunnel(ctx, packets, result.plain); err != nil {
+		session.forwardingWriteDrops.Add(1)
 		clear(packet)
 		if ctx.Err() == nil {
 			fail(err)
 		}
 		return
 	}
+	session.rxPackets.Add(1)
+	session.rxBytes.Add(uint64(len(result.plain)))
 	clear(packet)
 }
 
@@ -575,6 +726,7 @@ func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, pac
 	defer func() {
 		if retained != nil {
 			clear(retained)
+			session.shutdownQueueDrops.Add(1)
 		}
 	}()
 	for {
@@ -582,6 +734,7 @@ func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, pac
 			if ctx.Err() != nil {
 				clear(retained)
 				retained = nil
+				session.shutdownQueueDrops.Add(1)
 				return
 			}
 			// Re-check promoted frames under the same lock used for
@@ -609,6 +762,7 @@ func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, pac
 			}
 			if ctx.Err() != nil {
 				clear(packet)
+				session.shutdownQueueDrops.Add(1)
 				return
 			}
 			d.mu.Lock()
@@ -636,14 +790,18 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, wr
 			if packet == nil {
 				continue
 			}
+			plainBytes := len(packet)
 			err := d.writePacket(ctx, session, writeDeadline, packet)
 			clear(packet)
 			if err != nil {
+				session.forwardingWriteDrops.Add(1)
 				if ctx.Err() == nil {
 					fail(err)
 				}
 				return
 			}
+			session.txPackets.Add(1)
+			session.txBytes.Add(uint64(plainBytes))
 		case now := <-ticker.C:
 			d.mu.Lock()
 			pingDue := d.info.PingInterval > 0 && now.Sub(d.lastSent) >= d.info.PingInterval
@@ -689,26 +847,44 @@ func (d *dataPlane) writePacket(ctx context.Context, session *serverSession, wri
 	return nil
 }
 
-func validServerInbound(packet []byte, mtu int, lease addressLease) bool {
+type inboundValidation uint8
+
+const (
+	inboundValid inboundValidation = iota
+	inboundInvalidPayload
+	inboundSourceOwnership
+)
+
+func classifyServerInbound(packet []byte, mtu int, lease addressLease) inboundValidation {
 	if len(packet) < 20 || len(packet) > mtu || !data.IsIP(packet) {
-		return false
+		return inboundInvalidPayload
 	}
 	switch packet[0] >> 4 {
 	case 4:
 		if !lease.IPv4.IsValid() {
-			return false
+			return inboundSourceOwnership
 		}
 		var source [4]byte
 		copy(source[:], packet[12:16])
-		return netip.AddrFrom4(source) == lease.IPv4.Addr()
+		if netip.AddrFrom4(source) != lease.IPv4.Addr() {
+			return inboundSourceOwnership
+		}
+		return inboundValid
 	case 6:
 		if !lease.IPv6.IsValid() || len(packet) < 40 {
-			return false
+			return inboundSourceOwnership
 		}
 		var source [16]byte
 		copy(source[:], packet[8:24])
-		return netip.AddrFrom16(source) == lease.IPv6.Addr()
+		if netip.AddrFrom16(source) != lease.IPv6.Addr() {
+			return inboundSourceOwnership
+		}
+		return inboundValid
 	default:
-		return false
+		return inboundInvalidPayload
 	}
+}
+
+func validServerInbound(packet []byte, mtu int, lease addressLease) bool {
+	return classifyServerInbound(packet, mtu, lease) == inboundValid
 }

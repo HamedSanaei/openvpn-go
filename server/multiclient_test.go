@@ -332,11 +332,17 @@ func TestIndependentRekeyRolloverAndSimultaneousClose(t *testing.T) {
 			c2 := startRunningClient(t, passwordClientConfig(pki, network, port, "steady", "pw", true))
 
 			var rolledID uint64
-			select {
-			case rolledID = <-rolledOver:
-			case <-time.After(15 * time.Second):
-				mu.Lock()
-				t.Fatalf("key-ID rollover did not complete; seen=%v", perSession)
+			deadline := time.Now().Add(15 * time.Second)
+			for exchanged := 0; rolledID == 0; exchanged++ {
+				checkBidirectional(t, c1, serverApp, fmt.Sprintf("during-rollover-%d", exchanged))
+				select {
+				case rolledID = <-rolledOver:
+				default:
+					if time.Now().After(deadline) {
+						mu.Lock()
+						t.Fatalf("key-ID rollover did not complete; seen=%v", perSession)
+					}
+				}
 			}
 
 			mu.Lock()
@@ -749,7 +755,13 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 			waitForTestCondition(t, 3*time.Second, "old session routes unpublished while worker remains gated", func() bool {
 				srv.sessionsMu.RLock()
 				defer srv.sessionsMu.RUnlock()
-				return len(srv.sessions) == 0 && len(srv.byIP) == 0 && len(srv.byPeerID) == 0
+				if len(srv.sessions) != 1 || len(srv.byIP) != 0 || len(srv.byPeerID) != 0 {
+					return false
+				}
+				for _, session := range srv.sessions {
+					return session.state == sessionClosing && !session.endedAt.IsZero()
+				}
+				return false
 			})
 			if srv.activeSessionCount() != 0 {
 				t.Fatalf("activeSessionCount while draining = %d, want 0", srv.activeSessionCount())
@@ -768,10 +780,18 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 				t.Fatalf("lease released before worker exited: pool=%d peerIDs=%d",
 					srv.pool.InUse(), srv.peerIDs.InUse())
 			}
-			if _, _, _, err := srv.admitReservation(tlscontrol.ServerIdentity{UserID: "user:bob"}); !errors.Is(err, ErrPoolExhausted) {
+			probeReserve := func(identity tlscontrol.ServerIdentity) error {
+				candidate := &serverSession{identity: identity}
+				if _, err := srv.reserveSession(identity, candidate); err != nil {
+					return err
+				}
+				srv.releaseSession(candidate)
+				return nil
+			}
+			if err := probeReserve(tlscontrol.ServerIdentity{UserID: "user:bob"}); !errors.Is(err, ErrPoolExhausted) {
 				t.Fatalf("new identity admitted before old worker exited: err=%v", err)
 			}
-			if _, _, _, err := srv.admitReservation(tlscontrol.ServerIdentity{UserID: "user:alice"}); err == nil {
+			if err := probeReserve(tlscontrol.ServerIdentity{UserID: "user:alice"}); err == nil {
 				t.Fatal("duplicate identity admitted before old worker exited")
 			}
 			select {
@@ -796,11 +816,12 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 			usersLen := len(srv.activeUsers)
 			byIPLen = len(srv.byIP)
 			byPeerLen = len(srv.byPeerID)
+			sessionRecords := len(srv.sessions)
 			srv.sessionsMu.RUnlock()
-			if reserved != 0 || usersLen != 0 || byIPLen != 0 || byPeerLen != 0 ||
+			if reserved != 0 || usersLen != 0 || byIPLen != 0 || byPeerLen != 0 || sessionRecords != 0 ||
 				srv.pool.InUse() != 0 || srv.peerIDs.InUse() != 0 {
-				t.Fatalf("post-exit state not clean: reserved=%d users=%d byIP=%d byPeer=%d pool=%d peerIDs=%d",
-					reserved, usersLen, byIPLen, byPeerLen, srv.pool.InUse(), srv.peerIDs.InUse())
+				t.Fatalf("post-exit state not clean: reserved=%d users=%d byIP=%d byPeer=%d sessions=%d pool=%d peerIDs=%d",
+					reserved, usersLen, byIPLen, byPeerLen, sessionRecords, srv.pool.InUse(), srv.peerIDs.InUse())
 			}
 
 			// A different account now safely reuses the same IP and peer ID.
