@@ -695,6 +695,12 @@ func TestNativeServerOpenVPNAuth(t *testing.T) {
 
 func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) (uint16, transport.PacketConn) {
 	t.Helper()
+	_, port, serverApp := startNativeTestServerFull(t, network, cfg)
+	return port, serverApp
+}
+
+func startNativeTestServerFull(t *testing.T, network string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn) {
+	t.Helper()
 	var server *openserver.Server
 	var port uint16
 	var err error
@@ -741,7 +747,7 @@ func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) 
 		_ = serverDevice.Close()
 		_ = serverApp.Close()
 	})
-	return port, serverApp
+	return server, port, serverApp
 }
 
 func expectNativeAuthFailure(t *testing.T, peer, profile, device string, wantAuth bool) {
@@ -1339,6 +1345,271 @@ func TestNativeServerOpenVPNPushConfiguration(t *testing.T) {
 		checkBoundUDP6(t, device, push.ip6.Addr(), push.gw6, serverApp, "continued-v6")
 		proc.stop(t)
 	})
+}
+
+func waitNativeSessions(t *testing.T, server *openserver.Server, description string, predicate func([]openserver.SessionSnapshot) bool) []openserver.SessionSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sessions := server.Sessions()
+		if predicate(sessions) {
+			return sessions
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s; sessions=%+v stats=%+v", description, sessions, server.Stats())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func waitNativeSessionSnapshot(t *testing.T, server *openserver.Server, description string, predicate func(openserver.SessionSnapshot) bool) openserver.SessionSnapshot {
+	t.Helper()
+	var found openserver.SessionSnapshot
+	waitNativeSessions(t, server, description, func(sessions []openserver.SessionSnapshot) bool {
+		for _, snapshot := range sessions {
+			if predicate(snapshot) {
+				found = snapshot
+				return true
+			}
+		}
+		return false
+	})
+	return found
+}
+
+func waitNativeFinalSnapshot(t *testing.T, finals <-chan openserver.SessionSnapshot, id uint64) openserver.SessionSnapshot {
+	t.Helper()
+	select {
+	case snapshot := <-finals:
+		if snapshot.ID != id {
+			t.Fatalf("final snapshot for session %d arrived while waiting for %d", snapshot.ID, id)
+		}
+		return snapshot
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for final snapshot of session %d", id)
+		return openserver.SessionSnapshot{}
+	}
+}
+
+func TestNativeServerOpenVPNAccountingAndDisconnect(t *testing.T) {
+	peer := interopPeer(t)
+	pki := testkit.NewPKI(t)
+
+	for index, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			finalSnapshots := make(chan openserver.SessionSnapshot, 8)
+			cfg := nativeServerConfig(t, pki)
+			cfg.Gateway = netip.MustParsePrefix("10.49.0.1/29")
+			cfg.ClientIP = netip.Addr{}
+			cfg.AuthMode = openserver.CertificateAndPassword
+			cfg.DuplicatePolicy = openserver.DuplicateAllow
+			cfg.MaxSessions = 4
+			cfg.PingInterval = time.Second
+			cfg.PingTimeout = 2 * time.Second
+			cfg.RekeyInterval = -1
+			cfg.Authenticate = func(ctx context.Context, req openserver.AuthRequest) (string, error) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				if string(req.Password) != "secret" {
+					return "", errors.New("denied")
+				}
+				switch req.Username {
+				case "alice", "bob":
+					return "acct:" + req.Username, nil
+				default:
+					return "", errors.New("denied")
+				}
+			}
+			cfg.OnSessionClosed = func(snapshot openserver.SessionSnapshot) {
+				finalSnapshots <- snapshot
+			}
+			server, port, serverApp := startNativeTestServerFull(t, network, cfg)
+
+			dir := t.TempDir()
+			aliceCreds := filepath.Join(dir, "alice.txt")
+			if err := os.WriteFile(aliceCreds, []byte("alice\nsecret\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			bobCreds := filepath.Join(dir, "bob.txt")
+			if err := os.WriteFile(bobCreds, []byte("bob\nsecret\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			profile := func(device, creds string) string {
+				return nativeAuthProfile(pki, pki, network, port, device, "1.3", "AES-256-GCM", creds, true) +
+					"auth-nocache\nreneg-sec 3600\n"
+			}
+			devA1 := fmt.Sprintf("tunac%02d1", index)
+			devA2 := fmt.Sprintf("tunac%02d2", index)
+			devBob := fmt.Sprintf("tunac%02d3", index)
+			procA1 := launchNativeClientProcess(t, peer, profile(devA1, aliceCreds), devA1,
+				"--connect-retry-max", "1", "--connect-retry", "1", "1")
+			procA2 := launchNativeClientProcess(t, peer, profile(devA2, aliceCreds), devA2,
+				"--connect-retry-max", "1", "--connect-retry", "1", "1")
+			procBob := launchNativeClientProcess(t, peer, profile(devBob, bobCreds), devBob,
+				"--connect-retry-max", "1", "--connect-retry", "1", "1")
+			pushA1 := parseNativePushReply(t, waitNativeConnected(t, procA1, 8*time.Second))
+			pushA2 := parseNativePushReply(t, waitNativeConnected(t, procA2, 8*time.Second))
+			pushBob := parseNativePushReply(t, waitNativeConnected(t, procBob, 8*time.Second))
+			if !pushA1.hasPeer || !pushA2.hasPeer || !pushBob.hasPeer ||
+				!pushA1.ip4.IsValid() || !pushA2.ip4.IsValid() || !pushBob.ip4.IsValid() {
+				t.Fatalf("incomplete accounting push: a1=%+v a2=%+v bob=%+v", pushA1, pushA2, pushBob)
+			}
+			configureLinkFromPush(t, devA1, pushA1)
+			configureLinkFromPush(t, devA2, pushA2)
+			configureLinkFromPush(t, devBob, pushBob)
+
+			sessions := waitNativeSessions(t, server, "three online accounting sessions", func(sessions []openserver.SessionSnapshot) bool {
+				if len(sessions) != 3 {
+					return false
+				}
+				for _, snapshot := range sessions {
+					if !snapshot.Online {
+						return false
+					}
+				}
+				return true
+			})
+			var a1, a2, bob openserver.SessionSnapshot
+			found := map[uint32]bool{}
+			for _, snapshot := range sessions {
+				if !snapshot.Online || snapshot.Network != network || snapshot.ConnectedAt.IsZero() ||
+					!snapshot.EndedAt.IsZero() || snapshot.TerminalReason != "" ||
+					snapshot.RXPackets != 0 || snapshot.RXBytes != 0 ||
+					snapshot.TXPackets != 0 || snapshot.TXBytes != 0 ||
+					snapshot.OutboundQueueDrops != 0 || snapshot.EarlyRekeyDrops != 0 ||
+					snapshot.ForwardingWriteDrops != 0 || snapshot.ShutdownQueueDrops != 0 {
+					t.Fatalf("initial official accounting snapshot = %+v", snapshot)
+				}
+				if found[snapshot.PeerID] || snapshot.ID == 0 || !snapshot.IPv4.IsValid() {
+					t.Fatalf("invalid/duplicate official accounting identity: %+v", sessions)
+				}
+				found[snapshot.PeerID] = true
+				switch snapshot.PeerID {
+				case pushA1.peerID:
+					a1 = snapshot
+				case pushA2.peerID:
+					a2 = snapshot
+				case pushBob.peerID:
+					bob = snapshot
+				}
+			}
+			if a1.ID == 0 || a2.ID == 0 || bob.ID == 0 ||
+				a1.ID == a2.ID || a1.ID == bob.ID || a2.ID == bob.ID ||
+				a1.UserID != "acct:alice" || a2.UserID != "acct:alice" || bob.UserID != "acct:bob" ||
+				a1.IPv4 == a2.IPv4 || a1.IPv4 == bob.IPv4 || a2.IPv4 == bob.IPv4 ||
+				a1.IPv4 != pushA1.ip4 || a2.IPv4 != pushA2.ip4 || bob.IPv4 != pushBob.ip4 {
+				t.Fatalf("official session identity mismatch: a1=%+v a2=%+v bob=%+v", a1, a2, bob)
+			}
+
+			const tagA1 = "acct-a1"
+			checkBoundUDP4(t, devA1, pushA1.ip4, pushA1.gw4, serverApp, tagA1)
+			a1Live := waitNativeSessionSnapshot(t, server, "official alice1 accounting", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == a1.ID && snapshot.RXPackets == 1 &&
+					snapshot.RXBytes == uint64(28+len(tagA1)) &&
+					snapshot.TXPackets == 1 && snapshot.TXBytes == uint64(28+len("ok4:"+tagA1))
+			})
+			if !server.DisconnectSession(a1.ID) || server.DisconnectSession(a1.ID) {
+				t.Fatal("targeted DisconnectSession acceptance was not exactly once")
+			}
+			a1Final := waitNativeFinalSnapshot(t, finalSnapshots, a1.ID)
+			if a1Final.Online || a1Final.EndedAt.IsZero() || a1Final.TerminalReason != "disconnected" ||
+				a1Final.UserID != "acct:alice" || a1Final.PeerID != pushA1.peerID ||
+				a1Final.IPv4 != a1Live.IPv4 || !a1Final.ConnectedAt.Equal(a1Live.ConnectedAt) ||
+				a1Final.RXPackets != a1Live.RXPackets || a1Final.RXBytes != a1Live.RXBytes ||
+				a1Final.TXPackets != a1Live.TXPackets || a1Final.TXBytes != a1Live.TXBytes ||
+				a1Final.InvalidPayloadDrops < a1Live.InvalidPayloadDrops ||
+				a1Final.SourceOwnershipDrops < a1Live.SourceOwnershipDrops ||
+				a1Final.AuthenticationDrops < a1Live.AuthenticationDrops ||
+				a1Final.OutboundQueueDrops < a1Live.OutboundQueueDrops ||
+				a1Final.EarlyRekeyDrops < a1Live.EarlyRekeyDrops ||
+				a1Final.ForwardingWriteDrops < a1Live.ForwardingWriteDrops ||
+				a1Final.ShutdownQueueDrops < a1Live.ShutdownQueueDrops {
+				t.Fatalf("official alice1 final snapshot = %+v (live=%+v)", a1Final, a1Live)
+			}
+			procA1.stop(t)
+			waitNativeSessions(t, server, "alice1 session removal", func(sessions []openserver.SessionSnapshot) bool {
+				return len(sessions) == 2
+			})
+
+			const tagA2 = "acct-a2-after-a1"
+			checkBoundUDP4(t, devA2, pushA2.ip4, pushA2.gw4, serverApp, tagA2)
+			a2Live := waitNativeSessionSnapshot(t, server, "official alice2 accounting", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == a2.ID && snapshot.Online && snapshot.RXPackets == 1 &&
+					snapshot.RXBytes == uint64(28+len(tagA2)) &&
+					snapshot.TXPackets == 1 && snapshot.TXBytes == uint64(28+len("ok4:"+tagA2))
+			})
+			const tagBob1 = "acct-bob-after-a1"
+			checkBoundUDP4(t, devBob, pushBob.ip4, pushBob.gw4, serverApp, tagBob1)
+			bobLive := waitNativeSessionSnapshot(t, server, "official bob accounting after alice1 disconnect", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == bob.ID && snapshot.Online && snapshot.RXPackets == 1 &&
+					snapshot.RXBytes == uint64(28+len(tagBob1)) &&
+					snapshot.TXPackets == 1 && snapshot.TXBytes == uint64(28+len("ok4:"+tagBob1))
+			})
+
+			if got := server.DisconnectUser(""); got != 0 {
+				t.Fatalf("DisconnectUser(empty) = %d, want 0", got)
+			}
+			if got := server.DisconnectUser("acct:alice"); got != 1 {
+				t.Fatalf("DisconnectUser(acct:alice) = %d, want 1", got)
+			}
+			if got := server.DisconnectUser("acct:alice"); got != 0 {
+				t.Fatalf("repeated DisconnectUser(acct:alice) = %d, want 0", got)
+			}
+			a2Final := waitNativeFinalSnapshot(t, finalSnapshots, a2.ID)
+			if a2Final.Online || a2Final.EndedAt.IsZero() || a2Final.TerminalReason != "disconnected" ||
+				a2Final.UserID != "acct:alice" || a2Final.PeerID != pushA2.peerID ||
+				a2Final.RXPackets != a2Live.RXPackets || a2Final.RXBytes != a2Live.RXBytes ||
+				a2Final.TXPackets != a2Live.TXPackets || a2Final.TXBytes != a2Live.TXBytes ||
+				a2Final.InvalidPayloadDrops < a2Live.InvalidPayloadDrops ||
+				a2Final.SourceOwnershipDrops < a2Live.SourceOwnershipDrops ||
+				a2Final.AuthenticationDrops < a2Live.AuthenticationDrops {
+				t.Fatalf("official alice2 final snapshot = %+v (live=%+v)", a2Final, a2Live)
+			}
+			procA2.stop(t)
+			waitNativeSessions(t, server, "alice2 session removal", func(sessions []openserver.SessionSnapshot) bool {
+				return len(sessions) == 1
+			})
+
+			const tagBob2 = "acct-bob-after-user-disconnect"
+			checkBoundUDP4(t, devBob, pushBob.ip4, pushBob.gw4, serverApp, tagBob2)
+			bobSecond := waitNativeSessionSnapshot(t, server, "official bob accounting after alice user disconnect", func(snapshot openserver.SessionSnapshot) bool {
+				return snapshot.ID == bob.ID && snapshot.Online && snapshot.RXPackets == 2 &&
+					snapshot.RXBytes == uint64(28+len(tagBob1)+28+len(tagBob2)) &&
+					snapshot.TXPackets == 2 &&
+					snapshot.TXBytes == uint64(28+len("ok4:"+tagBob1)+28+len("ok4:"+tagBob2))
+			})
+			if bobSecond.UserID != "acct:bob" || bobSecond.PeerID != pushBob.peerID ||
+				bobSecond.ID != bob.ID || bobSecond.IPv4 != bobLive.IPv4 {
+				t.Fatalf("bob identity changed across alice revocation: before=%+v after=%+v", bobLive, bobSecond)
+			}
+			if !server.DisconnectSession(bob.ID) {
+				t.Fatal("bob DisconnectSession rejected")
+			}
+			bobFinal := waitNativeFinalSnapshot(t, finalSnapshots, bob.ID)
+			if bobFinal.Online || bobFinal.EndedAt.IsZero() || bobFinal.TerminalReason != "disconnected" ||
+				bobFinal.UserID != "acct:bob" || bobFinal.PeerID != pushBob.peerID ||
+				bobFinal.RXPackets != bobSecond.RXPackets || bobFinal.RXBytes != bobSecond.RXBytes ||
+				bobFinal.TXPackets != bobSecond.TXPackets || bobFinal.TXBytes != bobSecond.TXBytes ||
+				bobFinal.InvalidPayloadDrops < bobSecond.InvalidPayloadDrops ||
+				bobFinal.SourceOwnershipDrops < bobSecond.SourceOwnershipDrops ||
+				bobFinal.AuthenticationDrops < bobSecond.AuthenticationDrops {
+				t.Fatalf("official bob final snapshot = %+v (live=%+v)", bobFinal, bobSecond)
+			}
+			procBob.stop(t)
+			waitNativeSessions(t, server, "all official accounting sessions removed", func(sessions []openserver.SessionSnapshot) bool {
+				return len(sessions) == 0
+			})
+			select {
+			case extra := <-finalSnapshots:
+				t.Fatalf("duplicate final snapshot after official accounting test: %+v", extra)
+			default:
+			}
+			if stats := server.Stats(); stats.SessionCallbackFailures != 0 {
+				t.Fatalf("official accounting callback failures = %d", stats.SessionCallbackFailures)
+			}
+		})
+	}
 }
 
 func TestNativeServerOpenVPNMultiClientPoolAndRekey(t *testing.T) {

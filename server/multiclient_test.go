@@ -755,7 +755,13 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 			waitForTestCondition(t, 3*time.Second, "old session routes unpublished while worker remains gated", func() bool {
 				srv.sessionsMu.RLock()
 				defer srv.sessionsMu.RUnlock()
-				return len(srv.sessions) == 0 && len(srv.byIP) == 0 && len(srv.byPeerID) == 0
+				if len(srv.sessions) != 1 || len(srv.byIP) != 0 || len(srv.byPeerID) != 0 {
+					return false
+				}
+				for _, session := range srv.sessions {
+					return session.state == sessionClosing && !session.endedAt.IsZero()
+				}
+				return false
 			})
 			if srv.activeSessionCount() != 0 {
 				t.Fatalf("activeSessionCount while draining = %d, want 0", srv.activeSessionCount())
@@ -802,11 +808,12 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 			usersLen := len(srv.activeUsers)
 			byIPLen = len(srv.byIP)
 			byPeerLen = len(srv.byPeerID)
+			sessionRecords := len(srv.sessions)
 			srv.sessionsMu.RUnlock()
-			if reserved != 0 || usersLen != 0 || byIPLen != 0 || byPeerLen != 0 ||
+			if reserved != 0 || usersLen != 0 || byIPLen != 0 || byPeerLen != 0 || sessionRecords != 0 ||
 				srv.pool.InUse() != 0 || srv.peerIDs.InUse() != 0 {
-				t.Fatalf("post-exit state not clean: reserved=%d users=%d byIP=%d byPeer=%d pool=%d peerIDs=%d",
-					reserved, usersLen, byIPLen, byPeerLen, srv.pool.InUse(), srv.peerIDs.InUse())
+				t.Fatalf("post-exit state not clean: reserved=%d users=%d byIP=%d byPeer=%d sessions=%d pool=%d peerIDs=%d",
+					reserved, usersLen, byIPLen, byPeerLen, sessionRecords, srv.pool.InUse(), srv.peerIDs.InUse())
 			}
 
 			// A different account now safely reuses the same IP and peer ID.

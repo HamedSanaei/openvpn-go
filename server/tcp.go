@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
 	"time"
 
@@ -62,11 +63,16 @@ func (s *Server) serveTCP(runCtx context.Context, packets tunnel.PacketConn) err
 }
 
 func (s *Server) handleTCPCandidate(runCtx context.Context, packets tunnel.PacketConn, conn net.Conn) {
-	candidateCtx, cancelCandidate := s.candidateContext(runCtx)
-	session, err := s.handshakeTCP(candidateCtx, conn)
+	sessionCtx, cancelSession := context.WithCancelCause(runCtx)
+	candidateCtx, cancelCandidate := s.candidateContext(sessionCtx)
+	session, err := s.handshakeTCPWithContext(candidateCtx, sessionCtx, cancelSession, conn)
 	cancelCandidate()
 	s.admission.releasePending()
 	if err != nil {
+		if errors.Is(context.Cause(sessionCtx), ErrSessionDisconnected) {
+			err = ErrSessionDisconnected
+		}
+		cancelSession(err)
 		s.candidateFailed(err)
 		return
 	}
@@ -74,6 +80,16 @@ func (s *Server) handleTCPCandidate(runCtx context.Context, packets tunnel.Packe
 }
 
 func (s *Server) handshakeTCP(ctx context.Context, conn net.Conn) (*serverSession, error) {
+	sessionCtx, cancelSession := context.WithCancelCause(ctx)
+	session, err := s.handshakeTCPWithContext(ctx, sessionCtx, cancelSession, conn)
+	if err != nil {
+		cancelSession(err)
+		return nil, err
+	}
+	return session, nil
+}
+
+func (s *Server) handshakeTCPWithContext(ctx, sessionCtx context.Context, cancelSession context.CancelCauseFunc, conn net.Conn) (*serverSession, error) {
 	remote := ""
 	if addr := conn.RemoteAddr(); addr != nil {
 		remote = addr.String()
@@ -83,5 +99,5 @@ func (s *Server) handshakeTCP(ctx context.Context, conn net.Conn) (*serverSessio
 		_ = conn.Close()
 		return nil, err
 	}
-	return s.handshake(ctx, raw, "tcp", remote, false, nil, nil)
+	return s.handshake(ctx, sessionCtx, cancelSession, raw, "tcp", remote, false, nil, nil)
 }

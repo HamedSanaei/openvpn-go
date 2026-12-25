@@ -16,6 +16,7 @@ import (
 	"github.com/hamedsanaei/openvpn-go/internal/control"
 	"github.com/hamedsanaei/openvpn-go/internal/data"
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
+	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
@@ -61,33 +62,35 @@ type sessionExit struct {
 // Server owns one listener or UDP socket after successful construction and
 // manages bounded concurrent authenticated sessions.
 type Server struct {
-	mu           sync.Mutex
-	state        state
-	done         chan struct{}
-	cancel       context.CancelCauseFunc
-	terminal     error
-	closeErr     error
-	tlsConfig    *tls.Config
-	authMode     tlscontrol.ServerAuthMode
-	authenticate tlscontrol.ServerAuthenticator
-	dupPolicy    DuplicatePolicy
-	controlProt  control.ServerProtection
-	cookies      *cookieEngine
-	admission    *admissionLimiter
-	pool         *addressPool
-	peerIDs      *peerIDPool
-	routes       []tunnel.Route
-	dns          tunnel.DNSConfig
-	redirectIPv4 bool
-	redirectIPv6 bool
-	maxSessions  int
-	network      string
-	mtu          int
-	sessionQueue int
-	listener     net.Listener
-	socket       net.PacketConn
-	closeOnce    sync.Once
-	transportErr error
+	mu              sync.Mutex
+	state           state
+	done            chan struct{}
+	cancel          context.CancelCauseFunc
+	terminal        error
+	closeErr        error
+	tlsConfig       *tls.Config
+	authMode        tlscontrol.ServerAuthMode
+	authenticate    tlscontrol.ServerAuthenticator
+	sessionPolicy   SessionPolicy
+	onSessionClosed func(SessionSnapshot)
+	dupPolicy       DuplicatePolicy
+	controlProt     control.ServerProtection
+	cookies         *cookieEngine
+	admission       *admissionLimiter
+	pool            *addressPool
+	peerIDs         *peerIDPool
+	routes          []tunnel.Route
+	dns             tunnel.DNSConfig
+	redirectIPv4    bool
+	redirectIPv6    bool
+	maxSessions     int
+	network         string
+	mtu             int
+	sessionQueue    int
+	listener        net.Listener
+	socket          net.PacketConn
+	closeOnce       sync.Once
+	transportErr    error
 
 	sessionsMu    sync.RWMutex
 	nextSessionID uint64
@@ -100,8 +103,11 @@ type Server struct {
 	tunnelWriteGate chan struct{}
 	sessionWG       sync.WaitGroup
 
-	statelessCookiesSent atomic.Uint64
-	preAuthOpens         atomic.Uint64
+	statelessCookiesSent    atomic.Uint64
+	preAuthOpens            atomic.Uint64
+	invalidTunnelInputDrops atomic.Uint64
+	routeMissDrops          atomic.Uint64
+	sessionCallbackFailures atomic.Uint64
 
 	// Timing parameters; package tests may override them without expanding
 	// the public API.
@@ -234,6 +240,8 @@ func newServer(cfg Config, network string) (*Server, error) {
 		tlsConfig:        tlsConfig,
 		authMode:         authMode,
 		authenticate:     authenticate,
+		sessionPolicy:    cfg.SessionPolicy,
+		onSessionClosed:  cfg.OnSessionClosed,
 		dupPolicy:        cfg.DuplicatePolicy,
 		controlProt:      controlProt,
 		cookies:          cookies,
@@ -377,6 +385,8 @@ func (s *Server) clearConfigLocked() {
 	}
 	s.tlsConfig = nil
 	s.authenticate = nil
+	s.sessionPolicy = nil
+	s.onSessionClosed = nil
 	s.listener = nil
 	s.socket = nil
 	s.cancel = nil
@@ -492,12 +502,14 @@ func (s *Server) readTunnelLoop(ctx context.Context, cancel context.CancelCauseF
 				return
 			}
 			if errors.Is(err, io.ErrShortBuffer) {
+				s.invalidTunnelInputDrops.Add(1)
 				continue
 			}
 			cancel(err)
 			return
 		}
 		if n <= 0 || n > s.mtu {
+			s.invalidTunnelInputDrops.Add(1)
 			continue
 		}
 		s.routeFromTunnel(buffer[:n])
@@ -507,12 +519,14 @@ func (s *Server) readTunnelLoop(ctx context.Context, cancel context.CancelCauseF
 func (s *Server) routeFromTunnel(packet []byte) {
 	dst, ok := packetDestination(packet, s.mtu)
 	if !ok {
+		s.invalidTunnelInputDrops.Add(1)
 		return
 	}
 	s.sessionsMu.RLock()
 	sess := s.byIP[dst]
 	s.sessionsMu.RUnlock()
 	if sess == nil {
+		s.routeMissDrops.Add(1)
 		return
 	}
 	sess.enqueueOutbound(packet)
@@ -540,36 +554,55 @@ func (s *Server) hasSessionCapacity() bool {
 
 func (s *Server) activeSessionCount() int {
 	s.sessionsMu.RLock()
-	n := len(s.sessions)
+	n := 0
+	for _, session := range s.sessions {
+		if session.state == sessionActive {
+			n++
+		}
+	}
 	s.sessionsMu.RUnlock()
 	return n
 }
 
-func (s *Server) admitReservation(identity tlscontrol.ServerIdentity) (tlscontrol.ServerAssignment, addressLease, func(), error) {
-	s.sessionsMu.Lock()
+// admitReservationLocked reserves capacity, identity, peer ID and address
+// lease. The caller holds s.sessionsMu.
+func (s *Server) admitReservationLocked(identity tlscontrol.ServerIdentity) (uint32, addressLease, error) {
 	if s.reservedCount >= s.maxSessions {
-		s.sessionsMu.Unlock()
-		return tlscontrol.ServerAssignment{}, addressLease{}, nil, errors.Join(tlscontrol.ErrAuth, ErrPoolExhausted)
+		return 0, addressLease{}, errors.Join(tlscontrol.ErrAuth, ErrPoolExhausted)
 	}
 	if s.dupPolicy == DuplicateReject && s.activeUsers[identity.UserID] > 0 {
-		s.sessionsMu.Unlock()
-		return tlscontrol.ServerAssignment{}, addressLease{}, nil, errors.Join(tlscontrol.ErrAuth, ErrDuplicateIdentity)
+		return 0, addressLease{}, errors.Join(tlscontrol.ErrAuth, ErrDuplicateIdentity)
 	}
 	peerID, err := s.peerIDs.Allocate()
 	if err != nil {
-		s.sessionsMu.Unlock()
-		return tlscontrol.ServerAssignment{}, addressLease{}, nil, errors.Join(tlscontrol.ErrAuth, ErrPoolExhausted)
+		return 0, addressLease{}, errors.Join(tlscontrol.ErrAuth, ErrPoolExhausted)
 	}
 	lease, err := s.pool.Allocate()
 	if err != nil {
 		s.peerIDs.Release(peerID)
-		s.sessionsMu.Unlock()
-		return tlscontrol.ServerAssignment{}, addressLease{}, nil, errors.Join(tlscontrol.ErrAuth, ErrPoolExhausted)
+		return 0, addressLease{}, errors.Join(tlscontrol.ErrAuth, ErrPoolExhausted)
 	}
 	s.reservedCount++
 	s.activeUsers[identity.UserID]++
-	s.sessionsMu.Unlock()
+	return peerID, lease, nil
+}
 
+func (s *Server) serverAssignment(peerID uint32, lease addressLease) tlscontrol.ServerAssignment {
+	return tlscontrol.ServerAssignment{
+		PeerID:       peerID,
+		Tunnel:       lease.tunnelConfig(uint16(s.mtu)).WithNetworkOptions(s.routes, s.dns),
+		RedirectIPv4: s.redirectIPv4,
+		RedirectIPv6: s.redirectIPv6,
+	}
+}
+
+func (s *Server) admitReservation(identity tlscontrol.ServerIdentity) (tlscontrol.ServerAssignment, addressLease, func(), error) {
+	s.sessionsMu.Lock()
+	peerID, lease, err := s.admitReservationLocked(identity)
+	s.sessionsMu.Unlock()
+	if err != nil {
+		return tlscontrol.ServerAssignment{}, addressLease{}, nil, err
+	}
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
@@ -589,39 +622,100 @@ func (s *Server) admitReservation(identity tlscontrol.ServerIdentity) (tlscontro
 			s.sessionsMu.Unlock()
 		})
 	}
-	assignment := tlscontrol.ServerAssignment{
-		PeerID:       peerID,
-		Tunnel:       lease.tunnelConfig(uint16(s.mtu)).WithNetworkOptions(s.routes, s.dns),
-		RedirectIPv4: s.redirectIPv4,
-		RedirectIPv6: s.redirectIPv6,
-	}
-	return assignment, lease, release, nil
+	return s.serverAssignment(peerID, lease), lease, release, nil
 }
 
-func (s *Server) registerSession(sess *serverSession) {
+// reserveSession atomically reserves bounded resources and publishes one
+// authorized pending lifecycle record. It is called only after authentication
+// has produced a valid identity. Routing indexes are not populated until
+// activateSession succeeds.
+func (s *Server) reserveSession(identity tlscontrol.ServerIdentity, session *serverSession) (tlscontrol.ServerAssignment, error) {
 	s.sessionsMu.Lock()
+	peerID, lease, err := s.admitReservationLocked(identity)
+	if err != nil {
+		s.sessionsMu.Unlock()
+		return tlscontrol.ServerAssignment{}, err
+	}
+	session.peerID = peerID
+	session.lease = lease
+	session.state = sessionPending
+	session.activated = false
 	s.nextSessionID++
-	sess.id = s.nextSessionID
-	s.sessions[sess.id] = sess
-	s.byPeerID[sess.peerID] = sess
-	if sess.lease.IPv4.IsValid() {
-		s.byIP[sess.lease.IPv4.Addr()] = sess
-	}
-	if sess.lease.IPv6.IsValid() {
-		s.byIP[sess.lease.IPv6.Addr()] = sess
-	}
+	session.id = s.nextSessionID
+	s.sessions[session.id] = session
 	s.sessionsMu.Unlock()
+	return s.serverAssignment(peerID, lease), nil
+}
+
+// activateSession publishes routing ownership only if targeted disconnect did
+// not mark the pending record closing or cancel its lifetime context first.
+// Link-owned fields are assigned under sessionsMu so concurrent snapshots see
+// either the pending placeholder or the fully populated active session.
+func (s *Server) activateSession(session *serverSession, raw transport.PacketConn, mux *control.Mux, link *tlscontrol.ServerLink, channel *data.Channel, info tlscontrol.Negotiation) error {
+	s.sessionsMu.Lock()
+	defer s.sessionsMu.Unlock()
+	if s.sessions[session.id] != session || session.state != sessionPending {
+		if cause := context.Cause(session.ctx); cause != nil {
+			return cause
+		}
+		return ErrSessionDisconnected
+	}
+	if cause := context.Cause(session.ctx); cause != nil {
+		return cause
+	}
+	session.raw = raw
+	session.mux = mux
+	session.link = link
+	session.channel = channel
+	session.info = info
+	session.state = sessionActive
+	session.activated = true
+	session.connectedAt = time.Now()
+	s.byPeerID[session.peerID] = session
+	if session.lease.IPv4.IsValid() {
+		s.byIP[session.lease.IPv4.Addr()] = session
+	}
+	if session.lease.IPv6.IsValid() {
+		s.byIP[session.lease.IPv6.Addr()] = session
+	}
+	return nil
+}
+
+// releaseSession removes the lifecycle record and releases all reserved
+// resources atomically. It is safe to call more than once.
+func (s *Server) releaseSession(session *serverSession) {
+	session.releaseOnce.Do(func() {
+		s.sessionsMu.Lock()
+		if s.sessions[session.id] == session {
+			delete(s.sessions, session.id)
+		}
+		s.pool.Release(session.lease)
+		s.peerIDs.Release(session.peerID)
+		if s.reservedCount > 0 {
+			s.reservedCount--
+		}
+		if count := s.activeUsers[session.identity.UserID]; count <= 1 {
+			delete(s.activeUsers, session.identity.UserID)
+		} else {
+			s.activeUsers[session.identity.UserID] = count - 1
+		}
+		s.sessionsMu.Unlock()
+	})
 }
 
 // unrouteSession immediately stops tunnel routing and outbound enqueueing for
-// sess while retaining reservedCount, activeUsers, peerID and address leases
-// until all session workers have exited.
-func (s *Server) unrouteSession(sess *serverSession) {
+// sess, records the shutdown boundary, and keeps the lifecycle reservation
+// until all session workers exit and releaseSession runs.
+func (s *Server) unrouteSession(sess *serverSession, terminal error) {
 	sess.markOutboundClosed()
 	s.sessionsMu.Lock()
-	if s.sessions[sess.id] == sess {
-		delete(s.sessions, sess.id)
+	if sess.state != sessionClosing {
+		sess.state = sessionClosing
 	}
+	if sess.endedAt.IsZero() {
+		sess.endedAt = time.Now()
+	}
+	sess.terminalReason = sessionTerminalReason(terminal)
 	if s.byPeerID[sess.peerID] == sess {
 		delete(s.byPeerID, sess.peerID)
 	}
@@ -656,6 +750,19 @@ func (s *Server) serverRekeyOptions(network string) tlscontrol.ServerOptions {
 		PingTimeout:  s.pingTimeout,
 		AuthMode:     s.authMode,
 		Authenticate: s.authenticate,
+		CheckSession: func(ctx context.Context, userID string) error {
+			err := s.checkSessionPolicy(ctx, userID)
+			if err == nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				if cause := context.Cause(ctx); cause != nil {
+					return cause
+				}
+				return ctx.Err()
+			}
+			return err
+		},
 	}
 }
 

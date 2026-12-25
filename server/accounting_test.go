@@ -1,0 +1,1441 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/hamedsanaei/openvpn-go/client"
+	"github.com/hamedsanaei/openvpn-go/internal/data"
+	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
+	"github.com/hamedsanaei/openvpn-go/transport"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
+)
+
+func sessionSnapshotByID(t *testing.T, srv *Server, id uint64) SessionSnapshot {
+	t.Helper()
+	for _, snapshot := range srv.Sessions() {
+		if snapshot.ID == id {
+			return snapshot
+		}
+	}
+	t.Fatalf("session %d not present in Sessions()", id)
+	return SessionSnapshot{}
+}
+
+func sessionSnapshotByPeer(t *testing.T, srv *Server, peerID uint32) SessionSnapshot {
+	t.Helper()
+	for _, snapshot := range srv.Sessions() {
+		if snapshot.PeerID == peerID {
+			return snapshot
+		}
+	}
+	t.Fatalf("peer %d not present in Sessions()", peerID)
+	return SessionSnapshot{}
+}
+
+func waitSessionSnapshot(t *testing.T, srv *Server, id uint64, description string, predicate func(SessionSnapshot) bool) SessionSnapshot {
+	t.Helper()
+	var result SessionSnapshot
+	waitForTestCondition(t, 5*time.Second, description, func() bool {
+		for _, snapshot := range srv.Sessions() {
+			if snapshot.ID == id && predicate(snapshot) {
+				result = snapshot
+				return true
+			}
+		}
+		return false
+	})
+	return result
+}
+
+func TestSessionAccountingExactIPv4IPv6AndSourceDrops(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	cfg.ClientIP = netip.Addr{}
+	cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+	cfg.AuthMode = CertificateAndPassword
+	cfg.MaxSessions = 2
+	var closedMu sync.Mutex
+	var closed []SessionSnapshot
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) {
+		closedMu.Lock()
+		closed = append(closed, snapshot)
+		closedMu.Unlock()
+	}
+	cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+		return "acct:" + req.Username, nil
+	}
+	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, device) }()
+
+	rc := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+	var snapshot SessionSnapshot
+	waitForTestCondition(t, 3*time.Second, "active session snapshot", func() bool {
+		for _, candidate := range srv.Sessions() {
+			if candidate.PeerID == rc.info.PeerID {
+				snapshot = candidate
+				return candidate.Online
+			}
+		}
+		return false
+	})
+	if snapshot.ID == 0 || snapshot.UserID != "acct:alice" || snapshot.Network != "tcp" ||
+		snapshot.IPv4 != rc.info.Tunnel.IPv4.Addr() || snapshot.IPv6 != rc.info.Tunnel.IPv6.Addr() ||
+		snapshot.ConnectedAt.IsZero() || !snapshot.EndedAt.IsZero() || snapshot.TerminalReason != "" ||
+		snapshot.RXPackets != 0 || snapshot.RXBytes != 0 || snapshot.TXPackets != 0 || snapshot.TXBytes != 0 ||
+		snapshot.InvalidPayloadDrops != 0 || snapshot.SourceOwnershipDrops != 0 || snapshot.AuthenticationDrops != 0 {
+		t.Fatalf("initial snapshot = %+v", snapshot)
+	}
+
+	source4 := rc.info.Tunnel.IPv4.Addr().String()
+	gw4 := rc.info.Tunnel.GatewayIPv4.String()
+	source6 := rc.info.Tunnel.IPv6.Addr().String()
+	gw6 := rc.info.Tunnel.GatewayIPv6.String()
+	up4 := ipv4Packet(source4, gw4, []byte("known-ipv4-up"))
+	if err := rc.app.WritePacket(t.Context(), up4); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	rCtx, rCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	n, err := serverApp.ReadPacket(rCtx, buf)
+	rCancel()
+	if err != nil || !reflect.DeepEqual(buf[:n], up4) {
+		t.Fatalf("server IPv4 read = %d %v", n, err)
+	}
+	snapshot = waitSessionSnapshot(t, srv, snapshot.ID, "IPv4 RX accounting", func(s SessionSnapshot) bool {
+		return s.RXPackets == 1 && s.RXBytes == uint64(len(up4))
+	})
+	down4 := ipv4Packet(gw4, source4, []byte("known-ipv4-down"))
+	if err := serverApp.WritePacket(t.Context(), down4); err != nil {
+		t.Fatal(err)
+	}
+	rCtx, rCancel = context.WithTimeout(t.Context(), 3*time.Second)
+	n, err = rc.app.ReadPacket(rCtx, buf)
+	rCancel()
+	if err != nil || !reflect.DeepEqual(buf[:n], down4) {
+		t.Fatalf("client IPv4 read = %d %v", n, err)
+	}
+	snapshot = waitSessionSnapshot(t, srv, snapshot.ID, "IPv4 TX accounting", func(s SessionSnapshot) bool {
+		return s.TXPackets == 1 && s.TXBytes == uint64(len(down4))
+	})
+
+	up6 := ipv6Packet(source6, gw6, []byte("known-ipv6-up"))
+	if err := rc.app.WritePacket(t.Context(), up6); err != nil {
+		t.Fatal(err)
+	}
+	rCtx, rCancel = context.WithTimeout(t.Context(), 3*time.Second)
+	n, err = serverApp.ReadPacket(rCtx, buf)
+	rCancel()
+	if err != nil || !reflect.DeepEqual(buf[:n], up6) {
+		t.Fatalf("server IPv6 read = %d %v", n, err)
+	}
+	down6 := ipv6Packet(gw6, source6, []byte("known-ipv6-down"))
+	if err := serverApp.WritePacket(t.Context(), down6); err != nil {
+		t.Fatal(err)
+	}
+	rCtx, rCancel = context.WithTimeout(t.Context(), 3*time.Second)
+	n, err = rc.app.ReadPacket(rCtx, buf)
+	rCancel()
+	if err != nil || !reflect.DeepEqual(buf[:n], down6) {
+		t.Fatalf("client IPv6 read = %d %v", n, err)
+	}
+	// Spoofed valid IP packets must not refresh RX or TX payload counters.
+	for _, spoof := range [][]byte{
+		ipv4Packet(gw4, gw4, []byte("spoof-gw4")),
+		ipv4Packet("10.49.0.99", gw4, []byte("spoof-pool4")),
+		ipv6Packet(gw6, gw6, []byte("spoof-gw6")),
+		ipv6Packet("fd00:49::9999", gw6, []byte("spoof-pool6")),
+	} {
+		if err := rc.app.WritePacket(t.Context(), spoof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sentinel := ipv4Packet(source4, gw4, []byte("after-spoof"))
+	if err := rc.app.WritePacket(t.Context(), sentinel); err != nil {
+		t.Fatal(err)
+	}
+	rCtx, rCancel = context.WithTimeout(t.Context(), 3*time.Second)
+	n, err = serverApp.ReadPacket(rCtx, buf)
+	rCancel()
+	if err != nil || !reflect.DeepEqual(buf[:n], sentinel) {
+		t.Fatalf("sentinel after spoof = %d %v", n, err)
+	}
+	snapshot = waitSessionSnapshot(t, srv, snapshot.ID, "dual-stack and source drop accounting", func(s SessionSnapshot) bool {
+		return s.RXPackets == 3 && s.RXBytes == uint64(len(up4)+len(sentinel)+len(up6)) &&
+			s.TXPackets == 2 && s.TXBytes == uint64(len(down4)+len(down6)) &&
+			s.SourceOwnershipDrops == 4 && s.InvalidPayloadDrops == 0 && s.AuthenticationDrops == 0
+	})
+	if snapshot.TerminalReason != "" || !snapshot.Online {
+		t.Fatalf("live snapshot after traffic = %+v", snapshot)
+	}
+
+	rc.stop()
+	waitForTestCondition(t, 5*time.Second, "final session callback", func() bool {
+		closedMu.Lock()
+		defer closedMu.Unlock()
+		return len(closed) == 1
+	})
+	closedMu.Lock()
+	final := closed[0]
+	closedMu.Unlock()
+	if final.ID != snapshot.ID || final.Online || final.EndedAt.IsZero() || final.TerminalReason == "" ||
+		final.RXPackets != snapshot.RXPackets || final.RXBytes != snapshot.RXBytes ||
+		final.TXPackets != snapshot.TXPackets || final.TXBytes != snapshot.TXBytes ||
+		final.SourceOwnershipDrops != snapshot.SourceOwnershipDrops {
+		t.Fatalf("final snapshot = %+v, live = %+v", final, snapshot)
+	}
+	waitForTestCondition(t, 5*time.Second, "completed lifecycle cleanup", func() bool {
+		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
+	})
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("server shutdown = %v", err)
+	}
+}
+
+func TestSessionAccountingRawKeepaliveReplayInvalidAndDrops(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+	cfg.ClientIPv6 = netip.MustParseAddr("fd00:49::2")
+	cfg.AuthMode = CertificateAndPassword
+	cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+		return "acct:" + req.Username, nil
+	}
+	finalCh := make(chan SessionSnapshot, 2)
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
+	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, device) }()
+
+	raw := dialRawClient(t, "tcp", port, pki)
+	var closeOnce sync.Once
+	closeRaw := func() { closeOnce.Do(raw.close) }
+	t.Cleanup(closeRaw)
+	raw.sendKeyMethodAndPushWithCredentials(t, "tcp", "alice", "pw")
+	var snapshot SessionSnapshot
+	waitForTestCondition(t, 3*time.Second, "raw active snapshot", func() bool {
+		for _, candidate := range srv.Sessions() {
+			snapshot = candidate
+			return candidate.Online
+		}
+		return false
+	})
+	src4, gw4 := raw.clientIP, raw.gatewayIP
+	src6, gw6 := raw.clientIPv6, raw.gatewayIPv6
+	if src4 == "" || src6 == "" || gw4 == "" || gw6 == "" {
+		t.Fatalf("raw addresses = %q %q %q %q", src4, src6, gw4, gw6)
+	}
+
+	validV4 := ipv4Packet(src4, gw4, []byte("raw-valid"))
+	raw.sendPacket(t, validV4)
+	raw.sendPacket(t, []byte(data.Keepalive))
+
+	badIHL := ipv4Packet(src4, gw4, []byte("bad-ihl"))
+	badIHL[0] = 0x44
+	badTotal := ipv4Packet(src4, gw4, []byte("bad-total"))
+	binary.BigEndian.PutUint16(badTotal[2:4], uint16(len(badTotal)+1))
+	badV6 := ipv6Packet(src6, gw6, []byte("bad-v6"))
+	binary.BigEndian.PutUint16(badV6[4:6], uint16(len(badV6)))
+	jumbo := ipv6Packet(src6, gw6, []byte("jumbo"))
+	binary.BigEndian.PutUint16(jumbo[4:6], 0)
+	oversizedV4 := ipv4Packet(src4, gw4, make([]byte, 1500-20+1))
+	oversizedV6 := ipv6Packet(src6, gw6, make([]byte, 1500-40+1))
+	for _, packet := range [][]byte{
+		badIHL, badTotal, badV6, jumbo, oversizedV4, oversizedV6,
+		ipv4Packet(gw4, gw4, []byte("spoof-gw")),
+		ipv4Packet("10.49.0.99", gw4, []byte("spoof-pool")),
+		ipv6Packet(gw6, gw6, []byte("spoof-gw6")),
+		ipv6Packet("fd00:49::9999", gw6, []byte("spoof-pool6")),
+	} {
+		raw.sendPacket(t, packet)
+	}
+
+	duplicatePacket := ipv4Packet(src4, gw4, []byte("duplicate"))
+	dupFrame, err := raw.channel.Seal(duplicatePacket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := raw.raw.WritePacket(t.Context(), dupFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tampered, err := raw.channel.Seal(ipv4Packet(src4, gw4, []byte("tampered")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered[len(tampered)-1] ^= 0xff
+	if err := raw.raw.WritePacket(t.Context(), tampered); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := ipv6Packet(src6, gw6, []byte("raw-sentinel"))
+	raw.sendPacket(t, sentinel)
+
+	readCtx, readCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	buf := make([]byte, 2048)
+	n, err := serverApp.ReadPacket(readCtx, buf)
+	if err != nil || !reflect.DeepEqual(buf[:n], validV4) {
+		readCancel()
+		t.Fatalf("first valid raw payload = %d %v", n, err)
+	}
+	n, err = serverApp.ReadPacket(readCtx, buf)
+	if err != nil || !reflect.DeepEqual(buf[:n], duplicatePacket) {
+		readCancel()
+		t.Fatalf("first duplicate-frame payload = %d %v", n, err)
+	}
+	n, err = serverApp.ReadPacket(readCtx, buf)
+	readCancel()
+	if err != nil || !reflect.DeepEqual(buf[:n], sentinel) {
+		t.Fatalf("sentinel raw payload = %d %v", n, err)
+	}
+	snapshot = waitSessionSnapshot(t, srv, snapshot.ID, "raw accounting counters", func(s SessionSnapshot) bool {
+		return s.RXPackets == 3 && s.RXBytes == uint64(len(validV4)+len(duplicatePacket)+len(sentinel)) &&
+			s.TXPackets == 0 && s.TXBytes == 0 &&
+			s.InvalidPayloadDrops == 6 && s.SourceOwnershipDrops == 4 && s.AuthenticationDrops == 2
+	})
+	if snapshot.EarlyRekeyDrops != 0 || snapshot.InboundQueueDrops != 0 || snapshot.OutboundQueueDrops != 0 ||
+		snapshot.ForwardingWriteDrops != 0 || snapshot.ShutdownQueueDrops != 0 {
+		t.Fatalf("unexpected drop counters = %+v", snapshot)
+	}
+
+	closeRaw()
+	select {
+	case final := <-finalCh:
+		if final.ID != snapshot.ID || final.Online || final.EndedAt.IsZero() ||
+			final.RXPackets != 3 || final.RXBytes != snapshot.RXBytes ||
+			final.InvalidPayloadDrops != 6 || final.SourceOwnershipDrops != 4 || final.AuthenticationDrops != 2 {
+			t.Fatalf("raw final snapshot = %+v", final)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("raw session final callback not delivered")
+	}
+	select {
+	case extra := <-finalCh:
+		t.Fatalf("duplicate final callback: %+v", extra)
+	default:
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("server shutdown = %v", err)
+	}
+}
+
+func TestSessionAccountingQueueOverflowShutdownAndFailedWrite(t *testing.T) {
+	session := &serverSession{id: 20, peerID: 20, identity: tlscontrol.ServerIdentity{UserID: "u"},
+		state: sessionActive, outbound: make(chan []byte, 1)}
+	session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("one")))
+	session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("two")))
+	if session.outboundQueueDrops.Load() != 1 {
+		t.Fatalf("outbound queue drops = %d, want 1", session.outboundQueueDrops.Load())
+	}
+	session.drainOutbound()
+	if session.shutdownQueueDrops.Load() != 1 {
+		t.Fatalf("shutdown queue drops = %d, want 1", session.shutdownQueueDrops.Load())
+	}
+	session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("closed")))
+	if session.outboundQueueDrops.Load() != 2 || len(session.outbound) != 0 {
+		t.Fatalf("closed enqueue accounting: drops=%d len=%d", session.outboundQueueDrops.Load(), len(session.outbound))
+	}
+	snapshot := sessionSnapshotLocked(session)
+	if snapshot.OutboundQueueDrops != 2 || snapshot.ShutdownQueueDrops != 1 {
+		t.Fatalf("unit snapshot drops = %+v", snapshot)
+	}
+
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	var closedCh = make(chan SessionSnapshot, 4)
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) { closedCh <- snapshot }
+	deviceRaw, app := testkit.PacketPipe(8, transport.DefaultPacketSize)
+	t.Cleanup(func() { _ = deviceRaw.Close(); _ = app.Close() })
+	failing := &failingWriteTunnel{device: deviceRaw, match: []byte("fail-write"), err: errors.New("tunnel write refused")}
+	// Construct the TCP listener explicitly so the test can borrow the wrapper
+	// as the server tunnel.
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewTCP(cfg, listener)
+	if err != nil {
+		_ = listener.Close()
+		t.Fatal(err)
+	}
+	port := uint16(listener.Addr().(*net.TCPAddr).Port)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, failing) }()
+
+	c1 := startRunningClient(t, testClientConfig(pki, "tcp", port))
+	c1IP := c1.info.Tunnel.IPv4.Addr().String()
+	c1GW := c1.info.Tunnel.GatewayIPv4.String()
+	if err := c1.app.WritePacket(t.Context(), ipv4Packet(c1IP, c1GW, []byte("fail-write"))); err != nil {
+		t.Fatal(err)
+	}
+	var failedSnapshot SessionSnapshot
+	select {
+	case failedSnapshot = <-closedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("failed-write session did not close")
+	}
+	if failedSnapshot.Online || failedSnapshot.EndedAt.IsZero() || failedSnapshot.TerminalReason == "" ||
+		failedSnapshot.RXPackets != 0 || failedSnapshot.RXBytes != 0 || failedSnapshot.ForwardingWriteDrops != 1 {
+		t.Fatalf("failed-write snapshot = %+v", failedSnapshot)
+	}
+	if failing.failed.Load() != 1 {
+		t.Fatalf("failing tunnel calls = %d, want 1", failing.failed.Load())
+	}
+	c1.stop()
+	waitForTestCondition(t, 3*time.Second, "failed-write reservation release", func() bool {
+		return srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
+	})
+	// The server must remain healthy for a fresh session after a failed write.
+	c2 := startRunningClient(t, testClientConfig(pki, "tcp", port))
+	waitForTestCondition(t, 3*time.Second, "replacement active session", func() bool {
+		for _, snapshot := range srv.Sessions() {
+			if snapshot.PeerID == c2.info.PeerID {
+				return snapshot.Online
+			}
+		}
+		return false
+	})
+	if err := app.WritePacket(t.Context(), ipv4Packet("10.49.0.1", c2.info.Tunnel.IPv4.Addr().String(), []byte("down-after-error"))); err != nil {
+		t.Fatal(err)
+	}
+	readCtx, readCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	buf := make([]byte, 2048)
+	n, err := c2.app.ReadPacket(readCtx, buf)
+	readCancel()
+	if err != nil || string(buf[20:n]) != "down-after-error" {
+		t.Fatalf("downstream after failed session = %d %q %v; sessions=%+v stats=%+v", n, buf[20:max(n, 20)], err, srv.Sessions(), srv.Stats())
+	}
+	c2.stop()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("server shutdown = %v", err)
+	}
+}
+
+type failingWriteTunnel struct {
+	device tunnel.PacketConn
+	match  []byte
+	err    error
+	failed atomic.Int32
+}
+
+func (f *failingWriteTunnel) ReadPacket(ctx context.Context, dst []byte) (int, error) {
+	return f.device.ReadPacket(ctx, dst)
+}
+
+func (f *failingWriteTunnel) WritePacket(ctx context.Context, packet []byte) error {
+	if len(packet) >= 20+len(f.match) && bytes.Equal(packet[len(packet)-len(f.match):], f.match) {
+		f.failed.Add(1)
+		return f.err
+	}
+	return f.device.WritePacket(ctx, packet)
+}
+
+func (f *failingWriteTunnel) Close() error { return f.device.Close() }
+
+func TestSessionPolicyInitialDenialRekeyDenialAndDisableRace(t *testing.T) {
+	pki := testPKI(t)
+	t.Run("initial_denial_cert_only_generic_and_cleanup", func(t *testing.T) {
+		cfg := testServerConfig(t, pki)
+		var allow atomic.Bool
+		var policyCalls atomic.Int32
+		var seenUser atomic.Value
+		cfg.SessionPolicy = func(ctx context.Context, userID string) error {
+			policyCalls.Add(1)
+			seenUser.Store(userID)
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if !allow.Load() {
+				return errors.New("private policy detail")
+			}
+			return nil
+		}
+		finals := make(chan SessionSnapshot, 2)
+		cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finals <- snapshot }
+		srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- srv.Start(ctx, device) }()
+
+		raw := dialRawClient(t, "tcp", port, pki)
+		var rawOnce sync.Once
+		closeRaw := func() { rawOnce.Do(raw.close) }
+		t.Cleanup(closeRaw)
+		raw.sendKeyMethodWithCredentials(t, "tcp", "", "")
+		_ = raw.tls.SetReadDeadline(time.Now().Add(3 * time.Second))
+		message, err := raw.reader.ReadSlice(0)
+		_ = raw.tls.SetReadDeadline(time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(bytes.TrimSuffix(message, []byte{0})) != "AUTH_FAILED" ||
+			bytes.Contains(message, []byte("private")) {
+			t.Fatalf("policy denial message = %q", message)
+		}
+		closeRaw()
+		waitForTestCondition(t, 3*time.Second, "initial policy denial cleanup", func() bool {
+			return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
+		})
+		if policyCalls.Load() != 1 || seenUser.Load().(string) == "" || !strings.HasPrefix(seenUser.Load().(string), "cert:") {
+			t.Fatalf("certificate-only policy identity = %v calls=%d", seenUser.Load(), policyCalls.Load())
+		}
+		select {
+		case snapshot := <-finals:
+			t.Fatalf("policy-denied pending session produced final callback: %+v", snapshot)
+		default:
+		}
+		allow.Store(true)
+		rc := startRunningClient(t, testClientConfig(pki, "tcp", port))
+		checkBidirectional(t, rc, serverApp, "cert-policy-allowed")
+		rc.stop()
+		select {
+		case final := <-finals:
+			if final.Online || final.ID == 0 || final.TerminalReason == "" {
+				t.Fatalf("allowed session final = %+v", final)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("allowed session did not deliver final callback")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("server shutdown = %v", err)
+		}
+	})
+
+	t.Run("rekey_denial_isolated_to_affected_session", func(t *testing.T) {
+		cfg := testServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.MaxSessions = 4
+		cfg.AuthMode = CertificateAndPassword
+		cfg.RekeyInterval = -1
+		cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+			return "acct:" + req.Username, nil
+		}
+		var denyAlice atomic.Bool
+		var alicePolicyCalls atomic.Int32
+		cfg.SessionPolicy = func(ctx context.Context, userID string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if userID == "acct:alice" {
+				alicePolicyCalls.Add(1)
+				if denyAlice.Load() {
+					return errors.New("alice disabled")
+				}
+			}
+			return nil
+		}
+		finalCh := make(chan SessionSnapshot, 4)
+		cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
+		srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+		var aliceSessionID atomic.Uint64
+		var alicePromotions atomic.Int32
+		srv.rekeyDone = func(sessionID uint64, _ uint8) {
+			if id := aliceSessionID.Load(); id != 0 && sessionID == id {
+				alicePromotions.Add(1)
+			}
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- srv.Start(ctx, device) }()
+
+		bob := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "bob", "pw", true))
+		aliceCfg := passwordClientConfig(pki, "tcp", port, "alice", "pw", true)
+		aliceCfg.DisableTimedRekey = false
+		aliceCfg.RekeyInterval = time.Second
+		alice := startRunningClient(t, aliceCfg)
+		waitForTestCondition(t, 3*time.Second, "two active policy sessions", func() bool {
+			sessions := srv.Sessions()
+			if len(sessions) != 2 {
+				return false
+			}
+			return sessions[0].Online && sessions[1].Online
+		})
+		for _, snapshot := range srv.Sessions() {
+			if snapshot.UserID == "acct:alice" {
+				aliceSessionID.Store(snapshot.ID)
+			}
+		}
+		if aliceSessionID.Load() == 0 {
+			t.Fatal("alice session snapshot missing")
+		}
+		checkBidirectional(t, alice, serverApp, "alice-before-policy-rekey")
+		checkBidirectional(t, bob, serverApp, "bob-before-policy-rekey")
+		denyAlice.Store(true)
+		var final SessionSnapshot
+		select {
+		case final = <-finalCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("alice did not close on rekey policy denial")
+		}
+		if final.UserID != "acct:alice" || final.ID != aliceSessionID.Load() ||
+			final.Online || final.TerminalReason != "authentication_failed" ||
+			final.RXPackets == 0 || final.TXPackets == 0 {
+			t.Fatalf("rekey policy denial final = %+v", final)
+		}
+		if alicePromotions.Load() != 0 {
+			t.Fatalf("rekey policy denial promoted %d keys", alicePromotions.Load())
+		}
+		if alicePolicyCalls.Load() < 2 {
+			t.Fatalf("alice policy calls = %d, want initial+rekey", alicePolicyCalls.Load())
+		}
+		checkBidirectional(t, bob, serverApp, "bob-after-alice-policy-denial")
+		if got := len(srv.Sessions()); got != 1 || srv.pool.InUse() != 1 || srv.peerIDs.InUse() != 1 {
+			t.Fatalf("post-policy-denial state: sessions=%d pool=%d peerIDs=%d",
+				got, srv.pool.InUse(), srv.peerIDs.InUse())
+		}
+		// Another alice candidate is denied by policy without being given a new
+		// replacement lease while bob remains active.
+		alice2, err := client.New(passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = alice2.Connect(t.Context())
+		_ = alice2.Close()
+		var typed *client.Error
+		if !errors.As(err, &typed) || typed.Code != client.CodeAuthentication {
+			t.Fatalf("denied alice reconnect error = %v", err)
+		}
+		checkBidirectional(t, bob, serverApp, "bob-after-denied-reconnect")
+		bob.stop()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("server shutdown = %v", err)
+		}
+	})
+
+	t.Run("disconnect_during_policy_prevents_activation", func(t *testing.T) {
+		cfg := testServerConfig(t, pki)
+		cfg.AuthMode = CertificateAndPassword
+		cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+			return "acct:" + req.Username, nil
+		}
+		entered := make(chan string, 1)
+		release := make(chan struct{})
+		var blockFirst atomic.Bool
+		blockFirst.Store(true)
+		cfg.SessionPolicy = func(ctx context.Context, userID string) error {
+			if blockFirst.Swap(false) {
+				entered <- userID
+				<-release
+				return nil // deliberately ignore cancellation to exercise the race
+			}
+			return nil
+		}
+		finalCh := make(chan SessionSnapshot, 2)
+		cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
+		srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- srv.Start(ctx, device) }()
+
+		c, err := client.New(passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		connectDone := make(chan error, 1)
+		go func() { connectDone <- c.Connect(t.Context()) }()
+		var userID string
+		select {
+		case userID = <-entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("policy callback was not entered")
+		}
+		waitForTestCondition(t, 3*time.Second, "authorized pending snapshot", func() bool {
+			sessions := srv.Sessions()
+			if len(sessions) != 1 {
+				return false
+			}
+			return !sessions[0].Online && sessions[0].ConnectedAt.IsZero() && sessions[0].UserID == userID
+		})
+		if got := srv.DisconnectUser(userID); got != 1 {
+			t.Fatalf("DisconnectUser(policy-pending) = %d, want 1", got)
+		}
+		if got := srv.DisconnectUser(userID); got != 0 {
+			t.Fatalf("repeated DisconnectUser = %d, want 0", got)
+		}
+		close(release)
+		select {
+		case err := <-connectDone:
+			if err == nil {
+				t.Fatal("disconnected pending candidate connected")
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("pending candidate did not terminate after policy release")
+		}
+		_ = c.Close()
+		waitForTestCondition(t, 3*time.Second, "pending disconnect cleanup", func() bool {
+			return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
+		})
+		select {
+		case snapshot := <-finalCh:
+			t.Fatalf("unactivated pending session delivered callback: %+v", snapshot)
+		default:
+		}
+		// The server remains usable and the next admitted session gets a new
+		// stable session ID after policy accepts it.
+		fresh := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "bob", "pw", true))
+		checkBidirectional(t, fresh, serverApp, "fresh-after-policy-disconnect")
+		fresh.stop()
+		select {
+		case final := <-finalCh:
+			if final.UserID != "acct:bob" || final.ID == 0 {
+				t.Fatalf("fresh final snapshot = %+v", final)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("fresh session final callback missing")
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("server shutdown = %v", err)
+		}
+	})
+}
+
+func TestSessionPolicyErrorMappingAndPanicDenial(t *testing.T) {
+	if err := (&Server{}).checkSessionPolicy(t.Context(), "u"); err != nil {
+		t.Fatalf("nil policy = %v", err)
+	}
+	for name, policy := range map[string]SessionPolicy{
+		"arbitrary_error": func(context.Context, string) error { return errors.New("sensitive detail") },
+		"context_canceled_without_ctx": func(context.Context, string) error {
+			return context.Canceled
+		},
+		"context_deadline_without_ctx": func(context.Context, string) error {
+			return context.DeadlineExceeded
+		},
+		"panic": func(context.Context, string) error {
+			panic("sensitive policy panic")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := &Server{sessionPolicy: policy}
+			err := s.checkSessionPolicy(t.Context(), "user")
+			if !errors.Is(err, tlscontrol.ErrAuth) {
+				t.Fatalf("policy error = %v, want generic ErrAuth", err)
+			}
+			if strings.Contains(err.Error(), "sensitive") {
+				t.Fatalf("policy error leaked detail: %v", err)
+			}
+		})
+	}
+	s := &Server{sessionPolicy: func(context.Context, string) error { return nil }}
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(ErrSessionDisconnected)
+	if err := s.checkSessionPolicy(ctx, "user"); !errors.Is(err, ErrSessionDisconnected) {
+		t.Fatalf("canceled policy context = %v, want terminal cause", err)
+	}
+}
+
+func TestSessionFinalCallbackOnServerClose(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	finalCh := make(chan SessionSnapshot, 1)
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
+	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, device) }()
+
+	rc := startRunningClient(t, testClientConfig(pki, "tcp", port))
+	checkBidirectional(t, rc, serverApp, "server-close-final")
+	var snapshot SessionSnapshot
+	waitForTestCondition(t, 3*time.Second, "active session before server close", func() bool {
+		for _, candidate := range srv.Sessions() {
+			if candidate.PeerID == rc.info.PeerID && candidate.Online &&
+				candidate.RXPackets == 1 && candidate.TXPackets == 1 {
+				snapshot = candidate
+				return true
+			}
+		}
+		return false
+	})
+	if err := srv.Close(); err != nil {
+		t.Fatalf("server Close = %v", err)
+	}
+	select {
+	case final := <-finalCh:
+		if final.ID != snapshot.ID || final.Online || final.EndedAt.IsZero() ||
+			final.TerminalReason != "server_closed" ||
+			final.RXPackets != snapshot.RXPackets || final.RXBytes != snapshot.RXBytes ||
+			final.TXPackets != snapshot.TXPackets || final.TXBytes != snapshot.TXBytes {
+			t.Fatalf("server-close final snapshot = %+v (live=%+v)", final, snapshot)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server-close final callback missing")
+	}
+	select {
+	case extra := <-finalCh:
+		t.Fatalf("duplicate server-close final callback: %+v", extra)
+	default:
+	}
+	if err := <-done; !errors.Is(err, ErrClosed) {
+		t.Fatalf("server Start after Close = %v, want ErrClosed", err)
+	}
+	if snapshots := srv.Sessions(); len(snapshots) != 0 {
+		t.Fatalf("sessions after server Close = %+v", snapshots)
+	}
+	rc.stop()
+}
+
+func TestSessionDisconnectTargetedConcurrentAndLifecycle(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	cfg.ClientIP = netip.Addr{}
+	cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+	cfg.AuthMode = CertificateAndPassword
+	cfg.DuplicatePolicy = DuplicateAllow
+	cfg.MaxSessions = 6
+	cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+		return "acct:" + req.Username, nil
+	}
+	finalCh := make(chan SessionSnapshot, 16)
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
+	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, device) }()
+
+	alice1 := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+	alice2 := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+	bob := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "bob", "pw", true))
+	waitForTestCondition(t, 3*time.Second, "three active sessions", func() bool {
+		sessions := srv.Sessions()
+		if len(sessions) != 3 {
+			return false
+		}
+		for _, snapshot := range sessions {
+			if !snapshot.Online {
+				return false
+			}
+		}
+		return true
+	})
+	sessions := srv.Sessions()
+	alice1Snap := sessionSnapshotByPeer(t, srv, alice1.info.PeerID)
+	alice2Snap := sessionSnapshotByPeer(t, srv, alice2.info.PeerID)
+	bobSnap := sessionSnapshotByPeer(t, srv, bob.info.PeerID)
+	if alice1Snap.ID == alice2Snap.ID || alice1Snap.ID == bobSnap.ID || alice2Snap.ID == bobSnap.ID ||
+		alice1Snap.UserID != "acct:alice" || alice2Snap.UserID != "acct:alice" || bobSnap.UserID != "acct:bob" ||
+		alice1Snap.IPv4 == alice2Snap.IPv4 || alice1Snap.PeerID == alice2Snap.PeerID ||
+		len(sessions) != 3 {
+		t.Fatalf("session identity isolation failed: a1=%+v a2=%+v bob=%+v", alice1Snap, alice2Snap, bobSnap)
+	}
+	if srv.DisconnectSession(0) || srv.DisconnectSession(999999) {
+		t.Fatal("unknown session disconnect accepted")
+	}
+	// Concurrent repeated disconnect of one session accepts exactly one request.
+	var accepted atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			<-start
+			if srv.DisconnectSession(alice1Snap.ID) {
+				accepted.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if accepted.Load() != 1 {
+		t.Fatalf("concurrent DisconnectSession accepted %d, want 1", accepted.Load())
+	}
+	var alice1Final SessionSnapshot
+	select {
+	case alice1Final = <-finalCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("disconnected session did not deliver final snapshot; sessions=%+v disconnect accepter=%d", srv.Sessions(), accepted.Load())
+	}
+	if alice1Final.ID != alice1Snap.ID || alice1Final.Online || alice1Final.EndedAt.IsZero() ||
+		alice1Final.TerminalReason != "disconnected" {
+		t.Fatalf("alice1 final snapshot = %+v", alice1Final)
+	}
+	if srv.DisconnectSession(alice1Snap.ID) {
+		t.Fatal("completed session accepted second disconnect")
+	}
+	checkBidirectional(t, alice2, serverApp, "alice2-after-alice1-disconnect")
+	checkBidirectional(t, bob, serverApp, "bob-after-alice1-disconnect")
+	alice1.stop()
+
+	// A new alice session reuses released capacity but gets a fresh ID.
+	alice3 := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+	waitForTestCondition(t, 3*time.Second, "three active sessions after alice1 replacement", func() bool {
+		sessions := srv.Sessions()
+		if len(sessions) != 3 {
+			return false
+		}
+		for _, snapshot := range sessions {
+			if !snapshot.Online {
+				return false
+			}
+		}
+		return true
+	})
+	alice3Snap := sessionSnapshotByPeer(t, srv, alice3.info.PeerID)
+	if alice3Snap.ID == 0 || alice3Snap.ID == alice1Snap.ID || alice3Snap.UserID != "acct:alice" {
+		t.Fatalf("replacement session snapshot = %+v", alice3Snap)
+	}
+	// Disable one identity (alice): all remaining alice sessions are disconnected,
+	// while bob and all bob traffic stay unaffected.
+	if got := srv.DisconnectUser("acct:alice"); got != 2 {
+		t.Fatalf("DisconnectUser(alice) = %d, want 2", got)
+	}
+	if got := srv.DisconnectUser("acct:alice"); got != 0 {
+		t.Fatalf("repeated DisconnectUser(alice) = %d, want 0", got)
+	}
+	seen := map[uint64]SessionSnapshot{}
+	deadline := time.After(5 * time.Second)
+	for len(seen) < 2 {
+		select {
+		case final := <-finalCh:
+			if _, duplicate := seen[final.ID]; duplicate {
+				t.Fatalf("duplicate final callback for session %d", final.ID)
+			}
+			seen[final.ID] = final
+		case <-deadline:
+			t.Fatalf("alice DisconnectUser completed callbacks = %d, want 2", len(seen))
+		}
+	}
+	for id, final := range seen {
+		if final.TerminalReason != "disconnected" || final.Online || final.EndedAt.IsZero() ||
+			(id != alice2Snap.ID && id != alice3Snap.ID) {
+			t.Fatalf("alice DisconnectUser final %d = %+v", id, final)
+		}
+	}
+	checkBidirectional(t, bob, serverApp, "bob-after-alice-user-disconnect")
+	alice2.stop()
+	alice3.stop()
+	waitForTestCondition(t, 3*time.Second, "only bob remains active", func() bool {
+		sessions := srv.Sessions()
+		return len(sessions) == 1 && sessions[0].ID == bobSnap.ID && sessions[0].Online
+	})
+	if got := srv.DisconnectUser("acct:bob"); got != 1 {
+		t.Fatalf("DisconnectUser(bob) = %d, want 1", got)
+	}
+	var bobFinal SessionSnapshot
+	select {
+	case bobFinal = <-finalCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("bob final callback missing")
+	}
+	if bobFinal.ID != bobSnap.ID || bobFinal.TerminalReason != "disconnected" || bobFinal.Online {
+		t.Fatalf("bob final snapshot = %+v", bobFinal)
+	}
+	bob.stop()
+	waitForTestCondition(t, 3*time.Second, "all disconnected sessions released", func() bool {
+		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
+	})
+	if srv.DisconnectUser("acct:bob") != 0 || srv.DisconnectSession(bobSnap.ID) {
+		t.Fatal("completed identity/session still accepted disconnect")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("server shutdown = %v", err)
+	}
+}
+
+func TestSessionPendingDisconnectAndRekeyDisconnect(t *testing.T) {
+	pki := testPKI(t)
+	t.Run("pending_session_disconnect", func(t *testing.T) {
+		cfg := testServerConfig(t, pki)
+		cfg.AuthMode = CertificateAndPassword
+		cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+			return "acct:" + req.Username, nil
+		}
+		finals := make(chan SessionSnapshot, 2)
+		cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finals <- snapshot }
+		srv, port, device, _ := startTestServer(t, "tcp", cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- srv.Start(ctx, device) }()
+		raw := dialRawClient(t, "tcp", port, pki)
+		var closeOnce sync.Once
+		closeRaw := func() { closeOnce.Do(raw.close) }
+		t.Cleanup(closeRaw)
+		raw.sendKeyMethodWithCredentials(t, "tcp", "alice", "pw")
+		waitForTestCondition(t, 3*time.Second, "authorized pending record", func() bool {
+			sessions := srv.Sessions()
+			if len(sessions) != 1 {
+				return false
+			}
+			return !sessions[0].Online && sessions[0].ConnectedAt.IsZero() && sessions[0].UserID == "acct:alice"
+		})
+		pendingID := srv.Sessions()[0].ID
+		if !srv.DisconnectSession(pendingID) || srv.DisconnectSession(pendingID) {
+			t.Fatal("pending DisconnectSession request accounting incorrect")
+		}
+		closeRaw()
+		waitForTestCondition(t, 3*time.Second, "pending disconnect cleanup", func() bool {
+			return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
+		})
+		select {
+		case final := <-finals:
+			t.Fatalf("pending session produced final callback: %+v", final)
+		default:
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("server shutdown = %v", err)
+		}
+	})
+
+	t.Run("disconnect_user_during_rekey", func(t *testing.T) {
+		cfg := testServerConfig(t, pki)
+		cfg.ClientIP = netip.Addr{}
+		cfg.MaxSessions = 4
+		cfg.AuthMode = CertificateAndPassword
+		cfg.RekeyInterval = -1
+		cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+			return "acct:" + req.Username, nil
+		}
+		rekeyEntered := make(chan struct{}, 1)
+		var alicePolicyCalls atomic.Int32
+		cfg.SessionPolicy = func(ctx context.Context, userID string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if userID == "acct:alice" && alicePolicyCalls.Add(1) > 1 {
+				select {
+				case rekeyEntered <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		}
+		finals := make(chan SessionSnapshot, 4)
+		cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finals <- snapshot }
+		srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- srv.Start(ctx, device) }()
+
+		bob := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "bob", "pw", true))
+		aliceCfg := passwordClientConfig(pki, "tcp", port, "alice", "pw", true)
+		aliceCfg.DisableTimedRekey = false
+		aliceCfg.RekeyInterval = time.Second
+		alice := startRunningClient(t, aliceCfg)
+		waitForTestCondition(t, 3*time.Second, "policy sessions for rekey disconnect", func() bool {
+			sessions := srv.Sessions()
+			if len(sessions) != 2 {
+				return false
+			}
+			return sessions[0].Online && sessions[1].Online
+		})
+		var aliceID uint64
+		for _, snapshot := range srv.Sessions() {
+			if snapshot.UserID == "acct:alice" {
+				aliceID = snapshot.ID
+			}
+		}
+		select {
+		case <-rekeyEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("rekey policy did not block")
+		}
+		if got := srv.DisconnectUser("acct:alice"); got != 1 {
+			t.Fatalf("DisconnectUser during rekey = %d, want 1", got)
+		}
+		var final SessionSnapshot
+		select {
+		case final = <-finals:
+		case <-time.After(5 * time.Second):
+			t.Fatal("rekey-disconnected alice did not finish")
+		}
+		if final.ID != aliceID || final.TerminalReason != "disconnected" || final.Online {
+			t.Fatalf("rekey-disconnect final snapshot = %+v", final)
+		}
+		checkBidirectional(t, bob, serverApp, "bob-during-alice-rekey-disconnect")
+		alice.stop()
+		waitForTestCondition(t, 3*time.Second, "bob remains after rekey disconnect", func() bool {
+			sessions := srv.Sessions()
+			return len(sessions) == 1 && sessions[0].UserID == "acct:bob" && srv.pool.InUse() == 1 && srv.peerIDs.InUse() == 1
+		})
+		bob.stop()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("server shutdown = %v", err)
+		}
+	})
+}
+
+func TestSessionAccountingRekeyContinuity(t *testing.T) {
+	pki := testPKI(t)
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			cfg := testServerConfig(t, pki)
+			cfg.ClientIP = netip.Addr{}
+			cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+			cfg.AuthMode = CertificateAndPassword
+			cfg.MaxSessions = 2
+			cfg.RekeyInterval = -1
+			cfg.PingInterval = time.Second
+			cfg.PingTimeout = 2 * time.Second
+			cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+				return "acct:" + req.Username, nil
+			}
+			finalCh := make(chan SessionSnapshot, 2)
+			cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
+			srv, port, device, serverApp := startTestServer(t, network, cfg)
+			rekeys := make(chan uint64, 8)
+			srv.rekeyDone = func(sessionID uint64, _ uint8) {
+				select {
+				case rekeys <- sessionID:
+				default:
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- srv.Start(ctx, device) }()
+
+			clientCfg := passwordClientConfig(pki, network, port, "alice", "pw", true)
+			clientCfg.DisableTimedRekey = false
+			clientCfg.RekeyInterval = time.Second
+			rc := startRunningClient(t, clientCfg)
+			var initial SessionSnapshot
+			waitForTestCondition(t, 5*time.Second, "initial active accounting session", func() bool {
+				for _, snapshot := range srv.Sessions() {
+					if snapshot.PeerID == rc.info.PeerID && snapshot.Online {
+						initial = snapshot
+						return true
+					}
+				}
+				return false
+			})
+			if initial.ID == 0 {
+				t.Fatal("initial session ID missing")
+			}
+			checkBidirectional(t, rc, serverApp, "rekey-before")
+			before := waitSessionSnapshot(t, srv, initial.ID, "counters before rekey", func(s SessionSnapshot) bool {
+				return s.RXPackets == 1 && s.TXPackets == 1
+			})
+			select {
+			case sessionID := <-rekeys:
+				if sessionID != initial.ID {
+					t.Fatalf("rekey reported session ID %d, want %d", sessionID, initial.ID)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("client-initiated rekey did not complete")
+			}
+			afterRekey := sessionSnapshotByID(t, srv, initial.ID)
+			if !afterRekey.Online || afterRekey.ID != initial.ID ||
+				!afterRekey.ConnectedAt.Equal(initial.ConnectedAt) ||
+				afterRekey.RXPackets != before.RXPackets || afterRekey.RXBytes != before.RXBytes ||
+				afterRekey.TXPackets != before.TXPackets || afterRekey.TXBytes != before.TXBytes ||
+				afterRekey.AuthenticationDrops != 0 || afterRekey.EarlyRekeyDrops != 0 {
+				t.Fatalf("snapshot changed across rekey: initial=%+v before=%+v after=%+v", initial, before, afterRekey)
+			}
+			checkBidirectional(t, rc, serverApp, "rekey-after")
+			finalLive := waitSessionSnapshot(t, srv, initial.ID, "counters after rekey traffic", func(s SessionSnapshot) bool {
+				return s.RXPackets == 2 && s.TXPackets == 2
+			})
+			wantRX := uint64(20 + len("up:rekey-before") + 20 + len("up:rekey-after"))
+			wantTX := uint64(20 + len("down:rekey-before") + 20 + len("down:rekey-after"))
+			if finalLive.RXBytes != wantRX || finalLive.TXBytes != wantTX {
+				t.Fatalf("bytes across rekey = RX %d TX %d, want %d/%d",
+					finalLive.RXBytes, finalLive.TXBytes, wantRX, wantTX)
+			}
+			rc.stop()
+			var final SessionSnapshot
+			select {
+			case final = <-finalCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("final snapshot after rekey missing")
+			}
+			if final.ID != initial.ID || final.Online || final.EndedAt.IsZero() ||
+				final.RXPackets != 2 || final.RXBytes != wantRX ||
+				final.TXPackets != 2 || final.TXBytes != wantTX ||
+				!final.ConnectedAt.Equal(initial.ConnectedAt) {
+				t.Fatalf("final snapshot after rekey = %+v", final)
+			}
+			select {
+			case extra := <-finalCh:
+				t.Fatalf("duplicate final snapshot after rekey: %+v", extra)
+			default:
+			}
+			waitForTestCondition(t, 3*time.Second, "rekey session cleanup", func() bool {
+				return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
+			})
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
+			}
+		})
+	}
+}
+
+func TestSessionConcurrentSnapshotsAndDisconnect(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	cfg.ClientIP = netip.Addr{}
+	cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+	cfg.AuthMode = CertificateAndPassword
+	cfg.DuplicatePolicy = DuplicateAllow
+	cfg.MaxSessions = 6
+	cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+		return "acct:" + req.Username, nil
+	}
+	finalCh := make(chan SessionSnapshot, 8)
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) { finalCh <- snapshot }
+	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, device) }()
+
+	alice1 := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+	alice2 := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "alice", "pw", true))
+	bob := startRunningClient(t, passwordClientConfig(pki, "tcp", port, "bob", "pw", true))
+	waitForTestCondition(t, 3*time.Second, "three active sessions for concurrent snapshots", func() bool {
+		sessions := srv.Sessions()
+		if len(sessions) != 3 {
+			return false
+		}
+		for _, snapshot := range sessions {
+			if !snapshot.Online {
+				return false
+			}
+		}
+		return true
+	})
+	alice1ID := sessionSnapshotByPeer(t, srv, alice1.info.PeerID).ID
+	alice2ID := sessionSnapshotByPeer(t, srv, alice2.info.PeerID).ID
+	bobID := sessionSnapshotByPeer(t, srv, bob.info.PeerID).ID
+
+	statsCtx, stopStats := context.WithCancel(t.Context())
+	statsDone := make(chan struct{})
+	var snapshotReads atomic.Int64
+	var statsErr atomic.Value
+	go func() {
+		defer close(statsDone)
+		type seenCounters struct {
+			rxPackets, rxBytes, txPackets, txBytes uint64
+			userID                                 string
+			peerID                                 uint32
+		}
+		seen := make(map[uint64]seenCounters)
+		ended := make(map[uint64]SessionSnapshot)
+		for statsCtx.Err() == nil {
+			snapshots := srv.Sessions()
+			for i, snapshot := range snapshots {
+				if i != 0 && snapshot.ID <= snapshots[i-1].ID {
+					statsErr.Store("Sessions() is not ordered by strictly increasing ID")
+					return
+				}
+				if snapshot.Online && snapshot.ConnectedAt.IsZero() {
+					statsErr.Store("online session has zero ConnectedAt")
+					return
+				}
+				if previous, ok := ended[snapshot.ID]; ok {
+					if snapshot.RXPackets < previous.RXPackets || snapshot.RXBytes < previous.RXBytes ||
+						snapshot.TXPackets < previous.TXPackets || snapshot.TXBytes < previous.TXBytes ||
+						snapshot.Online || snapshot.EndedAt.IsZero() {
+						statsErr.Store("terminal snapshot regressed or became online")
+						return
+					}
+				}
+				if prior, ok := seen[snapshot.ID]; ok {
+					if snapshot.RXPackets < prior.rxPackets || snapshot.RXBytes < prior.rxBytes ||
+						snapshot.TXPackets < prior.txPackets || snapshot.TXBytes < prior.txBytes ||
+						snapshot.UserID != prior.userID || snapshot.PeerID != prior.peerID {
+						statsErr.Store("live snapshot counters regressed or identity changed")
+						return
+					}
+				}
+				seen[snapshot.ID] = seenCounters{
+					rxPackets: snapshot.RXPackets, rxBytes: snapshot.RXBytes,
+					txPackets: snapshot.TXPackets, txBytes: snapshot.TXBytes,
+					userID: snapshot.UserID, peerID: snapshot.PeerID,
+				}
+				if !snapshot.Online && !snapshot.EndedAt.IsZero() {
+					ended[snapshot.ID] = snapshot
+				}
+			}
+			_ = srv.Stats()
+			snapshotReads.Add(1)
+		}
+	}()
+
+	if !srv.DisconnectSession(alice1ID) {
+		t.Fatal("DisconnectSession(alice1) rejected")
+	}
+	// Traffic and snapshots continue concurrently while one session shuts down.
+	for i := 0; i < 4; i++ {
+		checkBidirectional(t, bob, serverApp, "bob-concurrent-snapshots")
+	}
+	var alice1Final SessionSnapshot
+	select {
+	case alice1Final = <-finalCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alice1 final snapshot missing")
+	}
+	if alice1Final.ID != alice1ID || alice1Final.TerminalReason != "disconnected" {
+		t.Fatalf("alice1 final = %+v", alice1Final)
+	}
+	if got := srv.DisconnectUser("acct:alice"); got != 1 {
+		t.Fatalf("DisconnectUser(alice) = %d, want 1 (alice2 only)", got)
+	}
+	var alice2Final SessionSnapshot
+	select {
+	case alice2Final = <-finalCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alice2 final snapshot missing")
+	}
+	if alice2Final.ID != alice2ID || alice2Final.TerminalReason != "disconnected" {
+		t.Fatalf("alice2 final = %+v", alice2Final)
+	}
+	checkBidirectional(t, bob, serverApp, "bob-after-concurrent-disconnect")
+	stopStats()
+	<-statsDone
+	if value := statsErr.Load(); value != nil {
+		t.Fatal(value)
+	}
+	if snapshotReads.Load() == 0 {
+		t.Fatal("concurrent snapshot reader made no observations")
+	}
+	if bobSnapshot := sessionSnapshotByID(t, srv, bobID); !bobSnapshot.Online || bobSnapshot.TerminalReason != "" {
+		t.Fatalf("bob snapshot affected by alice disconnect: %+v", bobSnapshot)
+	}
+	alice1.stop()
+	alice2.stop()
+	bob.stop()
+	waitForTestCondition(t, 3*time.Second, "concurrent stats disconnect cleanup", func() bool {
+		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
+	})
+	seenFinal := map[uint64]bool{alice1ID: true, alice2ID: true}
+	for len(seenFinal) < 3 {
+		select {
+		case final := <-finalCh:
+			if seenFinal[final.ID] {
+				t.Fatalf("duplicate final callback for %d", final.ID)
+			}
+			seenFinal[final.ID] = true
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing bob final callback; saw %v", seenFinal)
+		}
+	}
+	if !seenFinal[bobID] {
+		t.Fatal("bob final callback missing")
+	}
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("server shutdown = %v", err)
+	}
+}
+
+func TestServerStatsInvalidTunnelAndRouteMiss(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	srv, _, device, serverApp := startTestServer(t, "tcp", cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, device) }()
+
+	badPayload := ipv4Packet("10.49.0.1", "10.49.0.99", []byte("bad-total-length"))
+	binary.BigEndian.PutUint16(badPayload[2:4], uint16(len(badPayload)+1))
+	for _, packet := range [][]byte{
+		{0x60}, // truncated IPv6 header
+		badPayload,
+		ipv4Packet("10.49.0.1", "10.49.0.99", []byte("route-miss")),
+	} {
+		if err := serverApp.WritePacket(t.Context(), packet); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForTestCondition(t, 3*time.Second, "server tunnel drop accounting", func() bool {
+		stats := srv.Stats()
+		return stats.InvalidTunnelInputDrops == 2 && stats.RouteMissDrops == 1 &&
+			stats.SessionCallbackFailures == 0
+	})
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("server shutdown = %v", err)
+	}
+}
+
+func TestSessionFinalCallbackConcurrencyPanicDetachedAndNoGrowth(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	cfg.ClientIP = netip.Addr{}
+	cfg.MaxSessions = 4
+	cfg.DuplicatePolicy = DuplicateAllow
+	var srv *Server
+	var callbackCalls atomic.Int32
+	var panicNext atomic.Bool
+	cfg.OnSessionClosed = func(snapshot SessionSnapshot) {
+		callbackCalls.Add(1)
+		// Callback executes outside internal locks and receives detached values.
+		_ = srv.Sessions()
+		_ = srv.Stats()
+		if snapshot.ID == 0 || snapshot.UserID == "" || snapshot.EndedAt.IsZero() || snapshot.Online {
+			panic("snapshot sanity panic only if malformed")
+		}
+		if panicNext.Swap(false) {
+			panic("synthetic callback failure")
+		}
+	}
+	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(ctx, device) }()
+
+	for i := 0; i < 4; i++ {
+		rc := startRunningClient(t, testClientConfig(pki, "tcp", port))
+		checkBidirectional(t, rc, serverApp, "callback-cycle")
+		if i == 1 {
+			panicNext.Store(true)
+		}
+		rc.stop()
+		waitForTestCondition(t, 5*time.Second, "session closed callback", func() bool {
+			return callbackCalls.Load() == int32(i+1)
+		})
+	}
+	stats := srv.Stats()
+	if stats.SessionCallbackFailures != 1 {
+		t.Fatalf("callback failure counter = %d, want 1", stats.SessionCallbackFailures)
+	}
+	waitForTestCondition(t, 5*time.Second, "no completed session registry growth", func() bool {
+		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
+	})
+	// Server remains healthy after callback panic cleanup.
+	healthy := startRunningClient(t, testClientConfig(pki, "tcp", port))
+	checkBidirectional(t, healthy, serverApp, "healthy-after-callback-panic")
+	healthy.stop()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Fatalf("server shutdown = %v", err)
+	}
+}

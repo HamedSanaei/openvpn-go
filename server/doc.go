@@ -1,5 +1,5 @@
 // Package server implements an embeddable, bounded multi-client TLS-mode
-// OpenVPN server over a caller-supplied TCP listener or UDP socket (A03–A06).
+// OpenVPN server over a caller-supplied TCP listener or UDP socket (A03–A09).
 //
 // The server enforces explicit authentication modes (certificate-only default,
 // certificate+password, optional certificate+password, password-only) via a
@@ -34,6 +34,13 @@
 // reused has no previous-session identity; the library cannot distinguish
 // externally delayed host traffic solely from its destination address. Host
 // routing, connection tracking, NAT and firewall policy remain caller-owned.
+//
+// Authenticated PUSH_REPLY output is generated from typed tunnel routes, DNS
+// settings and redirect flags with construction-time validation and bounded
+// continuation. Sessions are exposed as detached snapshots with monotonic
+// payload and explicit drop counters; targeted session/user disconnect,
+// caller-owned admission policy and panic-safe final accounting callbacks are
+// provided without an embedded database or per-packet callback overhead.
 package server
 
 import (
@@ -100,6 +107,29 @@ type Config struct {
 	// default-route changes remain caller/OS-owned.
 	RedirectIPv4 bool
 	RedirectIPv6 bool
+	// SessionPolicy optionally applies caller-owned account policy (disabled,
+	// expired, quota exhausted, administrative revocation) after successful
+	// authentication and reservation, before initial PUSH_REPLY/data
+	// activation, and again after rekey authentication and identity
+	// continuity verification. Nil preserves previous behavior. Returning an
+	// error denies with the existing generic authenticated AUTH_FAILED path;
+	// arbitrary error text is never exposed to the peer. The callback may be
+	// invoked concurrently and must honor context cancellation, return
+	// promptly, and not call blocking Server lifecycle methods. Ongoing
+	// expiry/quota changes between handshakes require the application to call
+	// DisconnectUser.
+	SessionPolicy SessionPolicy
+	// OnSessionClosed optionally receives one detached final SessionSnapshot
+	// for each session that successfully activated. It is invoked after all
+	// forwarding/rekey/control workers exit and remaining queues are accounted,
+	// before reservation release and lifecycle cleanup. A pending candidate
+	// that never activated produces no callback. Callbacks may run
+	// concurrently for different sessions, execute without internal locks,
+	// must return promptly, must not call blocking/reentrant server shutdown
+	// operations, and must not retain internal server references. A recovered
+	// panic increments ServerStats.SessionCallbackFailures without skipping
+	// resource cleanup. Persistence, idempotency and retries remain caller-owned.
+	OnSessionClosed func(SessionSnapshot)
 	// ClientFingerprints optionally pins verified client leaf SHA-256
 	// fingerprints (colon-separated hex). Pins are additive to chain trust.
 	ClientFingerprints []string

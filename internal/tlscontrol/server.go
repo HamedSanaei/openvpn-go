@@ -58,6 +58,10 @@ type ServerOptions struct {
 	PingTimeout  time.Duration
 	AuthMode     ServerAuthMode
 	Authenticate ServerAuthenticator
+	// CheckSession optionally revalidates caller-owned account policy after
+	// rekey authentication and identity continuity verification, before new
+	// keys are installed. Its error text is never exposed to the peer.
+	CheckSession func(context.Context, string) error
 	// Admit optionally reserves the authenticated identity, unique peer ID
 	// and tunnel addresses after authorization succeeds and before KM2/PUSH
 	// replies are written. If EstablishServer fails afterward, release is run.
@@ -314,6 +318,19 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 	if authErr == nil && identity.UserID != originalIdentity.UserID {
 		authErr = ErrAuth
 	}
+	if authErr == nil && opts.CheckSession != nil {
+		policyErr := callServerSessionCheck(ctx, opts.CheckSession, identity.UserID)
+		if policyErr != nil {
+			if ctx.Err() != nil {
+				authErr = context.Cause(ctx)
+				if authErr == nil {
+					authErr = ctx.Err()
+				}
+			} else {
+				authErr = ErrAuth
+			}
+		}
+	}
 	if authErr != nil {
 		return nil, denyServerAuth(ctx, conn, reader, stream, opts, previous.Cipher, authErr)
 	}
@@ -333,6 +350,18 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 	return &ServerLink{
 		Info: info, Identity: originalIdentity, stream: stream, reader: reader, conn: conn,
 	}, nil
+}
+
+func callServerSessionCheck(ctx context.Context, check func(context.Context, string) error, userID string) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = ErrAuth
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return check(ctx, userID)
 }
 
 func validateServerAuthAndTLS(opts ServerOptions) error {

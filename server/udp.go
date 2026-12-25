@@ -489,11 +489,16 @@ func (s *Server) handleUDPUnbound(runCtx context.Context, packets tunnel.PacketC
 }
 
 func (s *Server) handleUDPCandidate(runCtx context.Context, packets tunnel.PacketConn, peer *udpPeer, prebound *control.ServerPrebound, udpErr <-chan error) {
-	candidateCtx, cancelCandidate := s.candidateContext(runCtx)
-	session, err := s.handshake(candidateCtx, peer, "udp", peer.remote.String(), true, prebound, udpErr)
+	sessionCtx, cancelSession := context.WithCancelCause(runCtx)
+	candidateCtx, cancelCandidate := s.candidateContext(sessionCtx)
+	session, err := s.handshake(candidateCtx, sessionCtx, cancelSession, peer, "udp", peer.remote.String(), true, prebound, udpErr)
 	cancelCandidate()
 	s.admission.releasePending()
 	if err != nil {
+		if errors.Is(context.Cause(sessionCtx), ErrSessionDisconnected) {
+			err = ErrSessionDisconnected
+		}
+		cancelSession(err)
 		s.candidateFailed(err)
 		return
 	}
