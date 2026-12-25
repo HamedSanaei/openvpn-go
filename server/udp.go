@@ -37,6 +37,7 @@ type udpPeer struct {
 	remote     net.Addr
 	queue      chan []byte
 	closed     chan struct{}
+	stopOnce   sync.Once
 	once       sync.Once
 }
 
@@ -285,10 +286,11 @@ func (p *udpPeer) ready(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (p *udpPeer) Close() error {
-	p.once.Do(func() {
+// stop wakes active peer reads/writes and discards buffered datagrams while
+// retaining the dispatcher endpoint entry until Close runs after workers exit.
+func (p *udpPeer) stop() {
+	p.stopOnce.Do(func() {
 		close(p.closed)
-		p.dispatcher.release(p)
 		for {
 			select {
 			case packet := <-p.queue:
@@ -297,6 +299,13 @@ func (p *udpPeer) Close() error {
 				return
 			}
 		}
+	})
+}
+
+func (p *udpPeer) Close() error {
+	p.stop()
+	p.once.Do(func() {
+		p.dispatcher.release(p)
 	})
 	return nil
 }
@@ -379,15 +388,27 @@ func (s *Server) handleUDPUnbound(runCtx context.Context, packets tunnel.PacketC
 	}
 
 	now := time.Now()
-	if mode == control.Plain && !s.admission.allowRate(remote, now) {
-		return
+	if mode == control.Plain {
+		if !s.admission.allowRate(remote, now) {
+			return
+		}
+	} else {
+		// Bound pre-verification cryptographic work globally before OpenInitial
+		// without letting unverified remotes populate the verified per-IP table.
+		// Line-rate floods cannot guarantee new admission, while established
+		// peers continue being dispatched above and legitimate clients recover
+		// as tokens refill.
+		if !s.admission.allowPreAuth(now) {
+			return
+		}
 	}
 
+	s.preAuthOpens.Add(1)
 	p, counter, _, sessionProt, err := s.controlProt.OpenInitial(packet)
 	if err != nil {
 		return
 	}
-	if mode != control.Plain && !s.admission.allowRate(remote, now) {
+	if mode != control.Plain && !s.admission.allowVerifiedIP(remote, now) {
 		return
 	}
 

@@ -16,7 +16,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -970,150 +973,424 @@ func TestNativeServerOpenVPNProtectionAndCookies(t *testing.T) {
 	}
 }
 
+type parsedPushAssignment struct {
+	topology string
+	ip4      netip.Addr
+	mask4    string
+	peer4    netip.Addr
+	gw4      netip.Addr
+	ip6      netip.Prefix
+	gw6      netip.Addr
+	peerID   uint32
+	hasPeer  bool
+	cipher   string
+}
+
+func waitNativeConnected(t *testing.T, proc *nativeClientProcess, timeout time.Duration) []byte {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		raw, err := os.ReadFile(proc.logPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
+			return raw
+		}
+		if bytes.Contains(raw, []byte("AUTH_FAILED")) ||
+			bytes.Contains(raw, []byte("Exiting due to fatal error")) ||
+			bytes.Contains(raw, []byte("TLS Error")) {
+			t.Fatalf("native client failed to connect:\n%s", raw)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("native client did not connect:\n%s", raw)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func parseNativePushReply(t *testing.T, raw []byte) parsedPushAssignment {
+	t.Helper()
+	const marker = "PUSH_REPLY,"
+	idx := bytes.Index(raw, []byte(marker))
+	if idx < 0 {
+		t.Fatalf("PUSH_REPLY not found in client log:\n%s", raw)
+	}
+	rest := string(raw[idx+len(marker):])
+	if end := strings.IndexAny(rest, "'\r\n"); end >= 0 {
+		rest = rest[:end]
+	}
+	var out parsedPushAssignment
+	for _, entry := range strings.Split(rest, ",") {
+		fields := strings.Fields(entry)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "topology":
+			if len(fields) >= 2 {
+				out.topology = fields[1]
+			}
+		case "route-gateway":
+			if len(fields) >= 2 {
+				if addr, err := netip.ParseAddr(fields[1]); err == nil {
+					out.gw4 = addr
+				}
+			}
+		case "ifconfig":
+			if len(fields) >= 3 {
+				if addr, err := netip.ParseAddr(fields[1]); err == nil {
+					out.ip4 = addr
+				}
+				out.mask4 = fields[2]
+				if peer, err := netip.ParseAddr(fields[2]); err == nil {
+					out.peer4 = peer
+				}
+			}
+		case "ifconfig-ipv6":
+			if len(fields) >= 3 {
+				if pfx, err := netip.ParsePrefix(fields[1]); err == nil {
+					out.ip6 = pfx
+				}
+				if gw, err := netip.ParseAddr(fields[2]); err == nil {
+					out.gw6 = gw
+				}
+			}
+		case "peer-id":
+			if len(fields) >= 2 {
+				if id, err := strconv.ParseUint(fields[1], 10, 32); err == nil {
+					out.peerID = uint32(id)
+					out.hasPeer = true
+				}
+			}
+		case "cipher":
+			if len(fields) >= 2 {
+				out.cipher = fields[1]
+			}
+		}
+	}
+	return out
+}
+
+func configureLinkFromPush(t *testing.T, device string, push parsedPushAssignment) {
+	t.Helper()
+	if push.ip4.IsValid() {
+		switch push.topology {
+		case "net30":
+			configureLink(t, device, push.ip4.String()+"/30")
+		case "p2p":
+			if !push.peer4.IsValid() {
+				t.Fatalf("p2p push missing peer address: %+v", push)
+			}
+			configureLink(t, device, push.ip4.String(), "peer", push.peer4.String()+"/32")
+		default:
+			bits := 24
+			if maskIP := net.ParseIP(push.mask4).To4(); maskIP != nil {
+				ones, _ := net.IPMask(maskIP).Size()
+				if ones > 0 {
+					bits = ones
+				}
+			}
+			configureLink(t, device, fmt.Sprintf("%s/%d", push.ip4, bits))
+		}
+	}
+	if push.ip6.IsValid() {
+		configureLink(t, device, push.ip6.String(), "nodad")
+	}
+}
+
+func checkBoundUDP4(t *testing.T, dev string, clientIP, serverIP netip.Addr, serverApp transport.PacketConn, tag string) {
+	t.Helper()
+	lc := net.ListenConfig{
+		Control: func(network, address string, rawConn syscall.RawConn) error {
+			var sockErr error
+			if err := rawConn.Control(func(fd uintptr) {
+				sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	pc, err := lc.ListenPacket(t.Context(), "udp4", net.JoinHostPort(clientIP.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := pc.(*net.UDPConn)
+	defer sock.Close()
+	const dstPort = 26621
+	if _, err := sock.WriteToUDP([]byte(tag), &net.UDPAddr{IP: serverIP.AsSlice(), Port: dstPort}); err != nil {
+		t.Fatal(err)
+	}
+	rCtx, rCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer rCancel()
+	buf := make([]byte, 2048)
+	var srcPort uint16
+	for {
+		n, err := serverApp.ReadPacket(rCtx, buf)
+		if err != nil {
+			t.Fatalf("server IPv4 read for %s = %v", tag, err)
+		}
+		if n < 28 || buf[0]>>4 != 4 || buf[9] != 17 ||
+			binary.BigEndian.Uint16(buf[22:24]) != dstPort ||
+			!bytes.Equal(buf[12:16], clientIP.AsSlice()) {
+			continue
+		}
+		if !bytes.Equal(buf[28:n], []byte(tag)) {
+			t.Fatalf("server IPv4 payload for %s = %q", tag, buf[28:n])
+		}
+		srcPort = binary.BigEndian.Uint16(buf[20:22])
+		break
+	}
+	reply := ipv4UDP(serverIP.AsSlice(), clientIP.AsSlice(), dstPort, srcPort, []byte("ok4:"+tag))
+	if err := serverApp.WritePacket(rCtx, reply); err != nil {
+		t.Fatal(err)
+	}
+	if err := sock.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := sock.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "ok4:"+tag {
+		t.Fatalf("client %s IPv4 reply = %q %v", tag, buf[:n], err)
+	}
+}
+
+func checkBoundUDP6(t *testing.T, dev string, clientIP, serverIP netip.Addr, serverApp transport.PacketConn, tag string) {
+	t.Helper()
+	lc := net.ListenConfig{
+		Control: func(network, address string, rawConn syscall.RawConn) error {
+			var sockErr error
+			if err := rawConn.Control(func(fd uintptr) {
+				sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
+			}); err != nil {
+				return err
+			}
+			return sockErr
+		},
+	}
+	pc, err := lc.ListenPacket(t.Context(), "udp6", net.JoinHostPort(clientIP.String(), "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := pc.(*net.UDPConn)
+	defer sock.Close()
+	const dstPort = 26623
+	if _, err := sock.WriteToUDP([]byte(tag), &net.UDPAddr{IP: serverIP.AsSlice(), Port: dstPort}); err != nil {
+		t.Fatal(err)
+	}
+	rCtx, rCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer rCancel()
+	buf := make([]byte, 2048)
+	var srcPort uint16
+	for {
+		n, err := serverApp.ReadPacket(rCtx, buf)
+		if err != nil {
+			t.Fatalf("server IPv6 read for %s = %v", tag, err)
+		}
+		// Skip kernel-emitted ICMPv6/RS packets on the freshly brought-up TUN.
+		if n < 48 || buf[0]>>4 != 6 || buf[6] != 17 ||
+			binary.BigEndian.Uint16(buf[42:44]) != dstPort ||
+			!bytes.Equal(buf[8:24], clientIP.AsSlice()) {
+			continue
+		}
+		if !bytes.Equal(buf[48:n], []byte(tag)) {
+			t.Fatalf("server IPv6 payload for %s = %q", tag, buf[48:n])
+		}
+		srcPort = binary.BigEndian.Uint16(buf[40:42])
+		break
+	}
+	reply := ipv6UDP(serverIP.AsSlice(), clientIP.AsSlice(), dstPort, srcPort, []byte("ok6:"+tag))
+	if err := serverApp.WritePacket(rCtx, reply); err != nil {
+		t.Fatal(err)
+	}
+	if err := sock.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	n, _, err := sock.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "ok6:"+tag {
+		t.Fatalf("client %s IPv6 reply = %q %v", tag, buf[:n], err)
+	}
+}
+
 func TestNativeServerOpenVPNMultiClientPoolAndRekey(t *testing.T) {
 	peer := interopPeer(t)
 	pki := testkit.NewPKI(t)
 	secondLeaf := pki.IssueClient(t, 91, nil)
+	thirdLeaf := pki.IssueClient(t, 92, nil)
+	staticKey, _, _ := generateInteropControlKeys(t, peer)
 
-	t.Run("multi_client_dynamic_pool_and_dual_stack", func(t *testing.T) {
+	t.Run("multi_client_dynamic_pool_dual_stack_and_reuse", func(t *testing.T) {
 		cfg := nativeServerConfig(t, pki)
+		cfg.Gateway = netip.MustParsePrefix("10.49.0.1/29")
 		cfg.ClientIP = netip.Addr{}
 		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
 		cfg.Topology = tunnel.TopologySubnet
-		cfg.MaxSessions = 4
-		port, serverApp := startNativeTestServer(t, "udp", cfg)
+		cfg.MaxSessions = 2
+		cfg.PingInterval = time.Second
+		cfg.PingTimeout = 2 * time.Second
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
 
-		dev1, dev2 := "tunmc01", "tunmc02"
-		p1 := nativeProtectedProfile(pki, pki.Client, "udp", port, dev1, "plain", nil, nil, "")
-		p2 := nativeProtectedProfile(pki, secondLeaf, "udp", port, dev2, "plain", nil, nil, "")
-		stop1 := launchNativeAuthClient(t, peer, p1, dev1)
-		stop2 := launchNativeAuthClient(t, peer, p2, dev2)
+		dev1, dev2, dev3 := "tunmc01", "tunmc02", "tunmc03"
+		p1 := nativeProtectedProfile(pki, pki.Client, "tcp", port, dev1, "plain", nil, nil, "")
+		p2 := nativeProtectedProfile(pki, secondLeaf, "tcp", port, dev2, "plain", nil, nil, "")
+		proc1 := launchNativeClientProcess(t, peer, p1, dev1)
+		proc2 := launchNativeClientProcess(t, peer, p2, dev2)
 
-		// Dynamic pool hands out 10.49.0.2 and 10.49.0.3 for the two distinct clients.
-		// Bind each test socket to its own TUN device so both clients can share
-		// the 10.49.0.0/24 subnet inside one isolated namespace without routing
-		// client 2's traffic out client 1's TUN.
-		configureLink(t, dev1, "10.49.0.2/24")
-		configureLink(t, dev2, "10.49.0.3/24")
-		checkPeer := func(dev, clientIP, tag string) {
-			t.Helper()
-			lc := net.ListenConfig{
-				Control: func(network, address string, rawConn syscall.RawConn) error {
-					var sockErr error
-					if err := rawConn.Control(func(fd uintptr) {
-						sockErr = syscall.SetsockoptString(int(fd), syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE, dev)
-					}); err != nil {
-						return err
-					}
-					return sockErr
-				},
-			}
-			pc, err := lc.ListenPacket(t.Context(), "udp4", clientIP+":0")
-			if err != nil {
-				t.Fatal(err)
-			}
-			sock := pc.(*net.UDPConn)
-			defer sock.Close()
-			const dstPort = 26621
-			if _, err := sock.WriteToUDP([]byte(tag), &net.UDPAddr{IP: net.ParseIP("10.49.0.1"), Port: dstPort}); err != nil {
-				t.Fatal(err)
-			}
-			rCtx, rCancel := context.WithTimeout(t.Context(), 5*time.Second)
-			defer rCancel()
-			buf := make([]byte, 2048)
-			n, err := serverApp.ReadPacket(rCtx, buf)
-			if err != nil || n < 28 || !bytes.Equal(buf[28:n], []byte(tag)) {
-				t.Fatalf("server read for %s = %d %v", tag, n, err)
-			}
-			srcPort := binary.BigEndian.Uint16(buf[20:22])
-			srcIP := net.IP(buf[12:16]).To4()
-			reply := ipv4UDP([]byte{10, 49, 0, 1}, srcIP, dstPort, srcPort, []byte("ok:"+tag))
-			if err := serverApp.WritePacket(rCtx, reply); err != nil {
-				t.Fatal(err)
-			}
-			if err := sock.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
-			n, _, err = sock.ReadFromUDP(buf)
-			if err != nil || string(buf[:n]) != "ok:"+tag {
-				t.Fatalf("client %s reply = %q %v", tag, buf[:n], err)
-			}
+		push1 := parseNativePushReply(t, waitNativeConnected(t, proc1, 8*time.Second))
+		push2 := parseNativePushReply(t, waitNativeConnected(t, proc2, 8*time.Second))
+		if push1.topology != "subnet" || push2.topology != "subnet" ||
+			!push1.ip4.IsValid() || !push2.ip4.IsValid() || push1.ip4 == push2.ip4 ||
+			!push1.ip6.IsValid() || !push2.ip6.IsValid() || push1.ip6.Addr() == push2.ip6.Addr() ||
+			!push1.hasPeer || !push2.hasPeer || push1.peerID == push2.peerID {
+			t.Fatalf("dual-stack push verification failed: push1=%+v push2=%+v", push1, push2)
 		}
+		configureLinkFromPush(t, dev1, push1)
+		configureLinkFromPush(t, dev2, push2)
 
-		checkPeer(dev1, "10.49.0.2", "multi-client-1")
-		checkPeer(dev2, "10.49.0.3", "multi-client-2")
-		stop1()
-		// Second client remains healthy after first client disconnects.
-		checkPeer(dev2, "10.49.0.3", "multi-client-2-after-1-stop")
-		stop2()
+		checkBoundUDP4(t, dev1, push1.ip4, push1.gw4, serverApp, "mc1-v4")
+		checkBoundUDP6(t, dev1, push1.ip6.Addr(), push1.gw6, serverApp, "mc1-v6")
+		checkBoundUDP4(t, dev2, push2.ip4, push2.gw4, serverApp, "mc2-v4")
+		checkBoundUDP6(t, dev2, push2.ip6.Addr(), push2.gw6, serverApp, "mc2-v6")
+
+		// Disconnect client 1; client 2 stays healthy on both IPv4 and IPv6,
+		// and client 3 safely reuses client 1's released IPv4/IPv6 lease.
+		proc1.stop(t)
+		checkBoundUDP4(t, dev2, push2.ip4, push2.gw4, serverApp, "mc2-v4-after-1")
+		checkBoundUDP6(t, dev2, push2.ip6.Addr(), push2.gw6, serverApp, "mc2-v6-after-1")
+
+		p3 := nativeProtectedProfile(pki, thirdLeaf, "tcp", port, dev3, "plain", nil, nil, "")
+		proc3 := launchNativeClientProcess(t, peer, p3, dev3)
+		push3 := parseNativePushReply(t, waitNativeConnected(t, proc3, 8*time.Second))
+		if push3.ip4 != push1.ip4 || push3.ip6.Addr() != push1.ip6.Addr() {
+			t.Fatalf("disconnected lease was not reused: push3=%+v want ip4=%v ip6=%v", push3, push1.ip4, push1.ip6.Addr())
+		}
+		configureLinkFromPush(t, dev3, push3)
+		checkBoundUDP4(t, dev3, push3.ip4, push3.gw4, serverApp, "mc3-v4-reused")
+		checkBoundUDP6(t, dev3, push3.ip6.Addr(), push3.gw6, serverApp, "mc3-v6-reused")
+		proc3.stop(t)
+		proc2.stop(t)
 	})
 
+	t.Run("ipv6_only_dynamic_pool", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.Gateway = netip.Prefix{}
+		cfg.ClientIP = netip.Addr{}
+		cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+		cfg.Topology = tunnel.TopologySubnet
+		port, serverApp := startNativeTestServer(t, "udp", cfg)
+
+		dev := "tunv6only"
+		profile := nativeProtectedProfile(pki, pki.Client, "udp", port, dev, "plain", nil, nil, "")
+		proc := launchNativeClientProcess(t, peer, profile, dev)
+		push := parseNativePushReply(t, waitNativeConnected(t, proc, 8*time.Second))
+		if push.ip4.IsValid() || !push.ip6.IsValid() || push.gw6 != netip.MustParseAddr("fd00:49::1") {
+			t.Fatalf("unexpected IPv6-only push: %+v", push)
+		}
+		configureLinkFromPush(t, dev, push)
+		checkBoundUDP6(t, dev, push.ip6.Addr(), push.gw6, serverApp, "ipv6-only-payload")
+		proc.stop(t)
+	})
+
+	for _, tc := range []struct {
+		name     string
+		topology tunnel.Topology
+		wantTopo string
+		dev      string
+	}{
+		{"topology_net30", tunnel.TopologyNet30, "net30", "tunnet30"},
+		{"topology_p2p", tunnel.TopologyP2P, "p2p", "tunp2p"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := nativeServerConfig(t, pki)
+			cfg.ClientIP = netip.Addr{}
+			cfg.Topology = tc.topology
+			port, serverApp := startNativeTestServer(t, "udp", cfg)
+
+			profile := nativeProtectedProfile(pki, pki.Client, "udp", port, tc.dev, "plain", nil, nil, "")
+			proc := launchNativeClientProcess(t, peer, profile, tc.dev)
+			push := parseNativePushReply(t, waitNativeConnected(t, proc, 8*time.Second))
+			if push.topology != tc.wantTopo || !push.ip4.IsValid() || !push.peer4.IsValid() || !push.gw4.IsValid() {
+				t.Fatalf("unexpected %s push: %+v", tc.name, push)
+			}
+			configureLinkFromPush(t, tc.dev, push)
+			checkBoundUDP4(t, tc.dev, push.ip4, push.gw4, serverApp, "topo-"+tc.name)
+			proc.stop(t)
+		})
+	}
+
 	t.Run("official_client_rekey", func(t *testing.T) {
-		for i, network := range []string{"udp", "tcp"} {
-			t.Run(network, func(t *testing.T) {
+		cases := []struct {
+			name          string
+			network       string
+			mode          string
+			ctrl          openserver.ControlProtection
+			cookie        openserver.CookiePolicy
+			rekeyInterval time.Duration
+			clientExtra   string
+		}{
+			{
+				name:          "udp_peer_initiated",
+				network:       "udp",
+				mode:          "plain",
+				rekeyInterval: -1,
+				clientExtra:   "reneg-sec 2",
+			},
+			{
+				name:          "tcp_peer_initiated",
+				network:       "tcp",
+				mode:          "plain",
+				rekeyInterval: -1,
+				clientExtra:   "reneg-sec 2",
+			},
+			{
+				name:          "udp_server_initiated_tls_crypt",
+				network:       "udp",
+				mode:          "tls-crypt",
+				ctrl:          openserver.ControlProtection{Mode: openserver.ControlTLSCrypt, Key: staticKey},
+				cookie:        openserver.CookieForced,
+				rekeyInterval: 2 * time.Second,
+				clientExtra:   "reneg-sec 3600",
+			},
+		}
+		for i, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
 				cfg := nativeServerConfig(t, pki)
-				port, serverApp := startNativeTestServer(t, network, cfg)
+				cfg.Control = tc.ctrl
+				cfg.CookiePolicy = tc.cookie
+				cfg.RekeyInterval = tc.rekeyInterval
+				port, serverApp := startNativeTestServer(t, tc.network, cfg)
 				device := fmt.Sprintf("tunrk%02d", i)
-				profile := nativeProtectedProfile(pki, pki.Client, network, port, device, "plain", nil, nil, "reneg-sec 2")
+				profile := nativeProtectedProfile(pki, pki.Client, tc.network, port, device, tc.mode, staticKey, nil, tc.clientExtra)
 				proc := launchNativeClientProcess(t, peer, profile, device)
-				// Wait for initial connection.
-				deadline := time.Now().Add(8 * time.Second)
-				for {
-					raw, err := os.ReadFile(proc.logPath)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
-						break
-					}
-					if time.Now().After(deadline) {
-						t.Fatalf("rekey client did not connect:\n%s", raw)
-					}
-					time.Sleep(20 * time.Millisecond)
+				initialLog := waitNativeConnected(t, proc, 8*time.Second)
+				push := parseNativePushReply(t, initialLog)
+				if !push.ip4.IsValid() || !push.gw4.IsValid() {
+					t.Fatalf("missing IPv4 push for rekey: %+v", push)
 				}
-				configureLink(t, device, "10.49.0.2/24")
-				sendPayload := func(payload string) {
-					t.Helper()
-					socket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.49.0.2"), Port: 0})
-					if err != nil {
-						t.Fatal(err)
-					}
-					defer socket.Close()
-					const destinationPort = 26622
-					if _, err := socket.WriteToUDP([]byte(payload), &net.UDPAddr{IP: net.ParseIP("10.49.0.1"), Port: destinationPort}); err != nil {
-						t.Fatal(err)
-					}
-					readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
-					defer readCancel()
-					buffer := make([]byte, 2048)
-					n, err := serverApp.ReadPacket(readCtx, buffer)
-					if err != nil || n < 28 || !bytes.Equal(buffer[28:n], []byte(payload)) {
-						t.Fatalf("rekey tunnel read = %d %v", n, err)
-					}
-					clientPort := binary.BigEndian.Uint16(buffer[20:22])
-					reply := ipv4UDP([]byte{10, 49, 0, 1}, []byte{10, 49, 0, 2}, destinationPort, clientPort, []byte("reply:"+payload))
-					if err := serverApp.WritePacket(readCtx, reply); err != nil {
-						t.Fatal(err)
-					}
-					if err := socket.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-						t.Fatal(err)
-					}
-					n, _, err = socket.ReadFromUDP(buffer)
-					if err != nil || string(buffer[:n]) != "reply:"+payload {
-						t.Fatalf("rekey client response = %q %v", buffer[:n], err)
-					}
-				}
-				sendPayload("before-rekey-" + network)
-				// Wait for at least one real OpenVPN soft-reset rekey completion.
-				rekeyDeadline := time.Now().Add(8 * time.Second)
+				configureLinkFromPush(t, device, push)
+				checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "before-rekey-"+tc.name)
+
+				// Require actual second data-channel cipher installation on the
+				// SAME session (strictly 1 Initialization Sequence Completed and
+				// zero reconnect/SIGUSR1 markers).
+				rekeyDeadline := time.Now().Add(10 * time.Second)
 				rekeyed := false
 				for time.Now().Before(rekeyDeadline) {
 					raw, err := os.ReadFile(proc.logPath)
 					if err != nil {
 						t.Fatal(err)
 					}
-					if bytes.Count(raw, []byte("Data Channel: cipher")) >= 2 ||
-						bytes.Count(raw, []byte("Control Channel: TLS")) >= 2 {
+					dataKeyPromotions := max(
+						bytes.Count(raw, []byte("Data Channel: cipher")),
+						min(bytes.Count(raw, []byte("Outgoing Data Channel:")), bytes.Count(raw, []byte("Incoming Data Channel:"))),
+					)
+					if dataKeyPromotions >= 2 {
+						if initCount := bytes.Count(raw, []byte("Initialization Sequence Completed")); initCount != 1 {
+							t.Fatalf("rekey reconnected instead of soft-resetting (Initialization Sequence Completed=%d):\n%s", initCount, raw)
+						}
+						if bytes.Contains(raw, []byte("SIGUSR1")) || bytes.Contains(raw, []byte("Restart pause")) {
+							t.Fatalf("rekey triggered client restart instead of in-session key promotion:\n%s", raw)
+						}
 						rekeyed = true
 						break
 					}
@@ -1121,11 +1398,66 @@ func TestNativeServerOpenVPNMultiClientPoolAndRekey(t *testing.T) {
 				}
 				if !rekeyed {
 					raw, _ := os.ReadFile(proc.logPath)
-					t.Fatalf("official client did not complete rekey:\n%s", raw)
+					t.Fatalf("official client did not complete in-session data-channel rekey:\n%s", raw)
 				}
-				sendPayload("after-rekey-" + network)
+				checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "after-rekey-"+tc.name)
 				proc.stop(t)
 			})
 		}
+	})
+
+	t.Run("official_client_rekey_identity_mismatch", func(t *testing.T) {
+		cfg := nativeServerConfig(t, pki)
+		cfg.AuthMode = openserver.CertificateAndPassword
+		cfg.RekeyInterval = 2 * time.Second
+		var authCalls atomic.Int32
+		cfg.Authenticate = func(ctx context.Context, req openserver.AuthRequest) (string, error) {
+			if req.Username != "alice" || string(req.Password) != "secret" {
+				return "", errors.New("denied")
+			}
+			if authCalls.Add(1) == 1 {
+				return "acct-orig", nil
+			}
+			return "acct-changed", nil
+		}
+		port, serverApp := startNativeTestServer(t, "tcp", cfg)
+		creds := filepath.Join(t.TempDir(), "rekey-creds.txt")
+		if err := os.WriteFile(creds, []byte("alice\nsecret\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		device := "tunrkmis"
+		profile := nativeAuthProfile(pki, pki, "tcp", port, device, "1.3", "AES-256-GCM", creds, true) +
+			"auth-nocache\nreneg-sec 3600\n"
+		proc := launchNativeClientProcess(t, peer, profile, device, "--connect-retry-max", "1")
+		push := parseNativePushReply(t, waitNativeConnected(t, proc, 8*time.Second))
+		configureLinkFromPush(t, device, push)
+		checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "before-rekey-mismatch")
+
+		deadline := time.Now().Add(8 * time.Second)
+		gotAuthFailed := false
+		for time.Now().Before(deadline) {
+			raw, err := os.ReadFile(proc.logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(raw, []byte("AUTH: Received control message: AUTH_FAILED")) {
+				gotAuthFailed = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !gotAuthFailed {
+			raw, _ := os.ReadFile(proc.logPath)
+			t.Fatalf("rekey identity mismatch did not deliver AUTH_FAILED:\n%s", raw)
+		}
+		// OpenVPN must tear down the session promptly after AUTH_FAILED on rekey
+		// (server-side zero key promotion is also verified in Go package tests).
+		select {
+		case <-proc.exited:
+		case <-time.After(3 * time.Second):
+			raw, _ := os.ReadFile(proc.logPath)
+			t.Fatalf("rekey identity mismatch client did not exit after AUTH_FAILED:\n%s", raw)
+		}
+		proc.stop(t)
 	})
 }

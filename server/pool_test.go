@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
@@ -50,9 +52,13 @@ func TestAddressPoolValidationAndReservedAddresses(t *testing.T) {
 		{"v6_client_out_of_prefix", Config{GatewayIPv6: netip.MustParsePrefix("fd00:49::1/64"), ClientIPv6: netip.MustParseAddr("fd00:50::2")}},
 		{"v6_client_without_gateway", Config{Gateway: netip.MustParsePrefix("10.49.0.1/24"), ClientIPv6: netip.MustParseAddr("fd00:49::2")}},
 		{"v6_mtu_below_1280", Config{GatewayIPv6: netip.MustParsePrefix("fd00:49::1/64"), TunnelMTU: 1200}},
+		{"mtu_above_transport_budget", Config{Gateway: netip.MustParsePrefix("10.49.0.1/24"), TunnelMTU: maxServerTunnelMTU + 1}},
 		{"v6_only_net30", Config{GatewayIPv6: netip.MustParsePrefix("fd00:49::1/64"), Topology: tunnel.TopologyNet30}},
 		{"negative_max_sessions", Config{Gateway: netip.MustParsePrefix("10.49.0.1/24"), MaxSessions: -1}},
 		{"oversize_max_sessions", Config{Gateway: netip.MustParsePrefix("10.49.0.1/24"), MaxSessions: maxServerSessions + 1}},
+		{"max_sessions_exceeds_slash29_pool", Config{Gateway: netip.MustParsePrefix("10.49.0.1/29"), MaxSessions: 10}},
+		{"max_sessions_exceeds_fixed_client_ip", Config{Gateway: netip.MustParsePrefix("10.49.0.1/24"), ClientIP: netip.MustParseAddr("10.49.0.2"), MaxSessions: 2}},
+		{"max_sessions_exceeds_dual_stack_v6_pool", Config{Gateway: netip.MustParsePrefix("10.49.0.1/24"), GatewayIPv6: netip.MustParsePrefix("fd00:49::1/126"), MaxSessions: 4}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, _, err := newAddressPool(tc.cfg, tc.cfg.MaxSessions); !errors.Is(err, ErrConfig) {
@@ -66,14 +72,13 @@ func TestAddressPoolTopologiesExhaustionReuseAndBoundedMemory(t *testing.T) {
 	t.Run("subnet_exhaustion_and_reuse", func(t *testing.T) {
 		// /29 has 8 addresses: .0 net, .1 gw, .7 bcast -> 5 usable client IPs.
 		pool, limit, err := newAddressPool(Config{
-			Gateway:     netip.MustParsePrefix("10.49.0.1/29"),
-			MaxSessions: 10,
-		}, 10)
+			Gateway: netip.MustParsePrefix("10.49.0.1/29"),
+		}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if limit != 10 || pool.Capacity() != 5 {
-			t.Fatalf("limit=%d cap=%d", limit, pool.Capacity())
+		if limit != 5 || pool.Capacity() != 5 {
+			t.Fatalf("limit=%d cap=%d, want 5/5", limit, pool.Capacity())
 		}
 		seen := make(map[netip.Addr]bool)
 		var leases []addressLease
@@ -171,16 +176,15 @@ func TestAddressPoolTopologiesExhaustionReuseAndBoundedMemory(t *testing.T) {
 
 	t.Run("dual_stack_atomic_rollback_and_bounded_memory", func(t *testing.T) {
 		// IPv4 /24 (253 hosts) + IPv6 /126 (2 hosts: ::2, ::3).
-		pool, _, err := newAddressPool(Config{
+		pool, limit, err := newAddressPool(Config{
 			Gateway:     netip.MustParsePrefix("10.49.0.1/24"),
 			GatewayIPv6: netip.MustParsePrefix("fd00:49::1/126"),
-			MaxSessions: 4,
-		}, 4)
+		}, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if pool.Capacity() != 2 {
-			t.Fatalf("dual stack capacity = %d, want 2", pool.Capacity())
+		if limit != 2 || pool.Capacity() != 2 {
+			t.Fatalf("dual stack limit=%d capacity=%d, want 2/2", limit, pool.Capacity())
 		}
 		l1, err := pool.Allocate()
 		if err != nil {
@@ -440,17 +444,45 @@ func TestTopologiesAndDualStackEndToEnd(t *testing.T) {
 
 func TestPoolExhaustionAndSessionRollbackLive(t *testing.T) {
 	pki := testPKI(t)
-	// /30 has exactly 1 client IP (10.49.0.2), while MaxSessions=4 lets a second
-	// client reach admission and hit ErrPoolExhausted cleanly.
+	// /30 has exactly 1 usable client IP (10.49.0.2). Start two concurrent
+	// candidates that both pass pre-auth capacity while paused in Authenticate:
+	// one claims the sole slot and the second fails closed with AUTH_FAILED /
+	// ErrPoolExhausted.
 	cfg := testServerConfig(t, pki)
 	cfg.Gateway = netip.MustParsePrefix("10.49.0.1/30")
 	cfg.ClientIP = netip.Addr{}
-	cfg.MaxSessions = 4
+	cfg.AuthMode = CertificateAndPassword
 	cfg.DuplicatePolicy = DuplicateAllow
+	bothEntered := make(chan struct{})
+	releaseAuth := make(chan struct{})
+	var enteredCount int
+	var enterMu sync.Mutex
+	cfg.Authenticate = func(ctx context.Context, req AuthRequest) (string, error) {
+		enterMu.Lock()
+		enteredCount++
+		n := enteredCount
+		if n == 2 {
+			close(bothEntered)
+		}
+		enterMu.Unlock()
+		if n <= 2 {
+			select {
+			case <-releaseAuth:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		return "user:" + req.Username, nil
+	}
 
 	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
+	if srv.maxSessions != 1 || srv.pool.Capacity() != 1 {
+		t.Fatalf("effective maxSessions=%d poolCap=%d, want 1/1", srv.maxSessions, srv.pool.Capacity())
+	}
 	candidateErrs := make(chan error, 4)
 	srv.candidateDone = func(err error) { candidateErrs <- err }
+	identities := make(chan tlscontrol.ServerIdentity, 2)
+	srv.identityDone = func(id tlscontrol.ServerIdentity) { identities <- id }
 	exits := make(chan sessionExit, 4)
 	srv.sessionDone = func(exit sessionExit) { exits <- exit }
 
@@ -459,32 +491,66 @@ func TestPoolExhaustionAndSessionRollbackLive(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.Start(ctx, device) }()
 
-	// First client claims the sole /30 address.
-	c1, stop1 := connectAndCheckPayload(t, testClientConfig(pki, "tcp", port), serverApp)
-	_ = c1
-
-	// Second client must fail closed with AUTH_FAILED / ErrPoolExhausted.
-	c2, err := client.New(testClientConfig(pki, "tcp", port))
+	c1, err := client.New(passwordClientConfig(pki, "tcp", port, "u1", "pw", true))
 	if err != nil {
 		t.Fatal(err)
 	}
-	err = c2.Connect(t.Context())
-	_ = c2.Close()
+	c2, err := client.New(passwordClientConfig(pki, "tcp", port, "u2", "pw", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err1Ch := make(chan error, 1)
+	err2Ch := make(chan error, 1)
+	go func() { err1Ch <- c1.Connect(t.Context()) }()
+	go func() { err2Ch <- c2.Connect(t.Context()) }()
+
+	select {
+	case <-bothEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("both racing candidates did not enter Authenticate")
+	}
+	close(releaseAuth)
+
+	err1 := <-err1Ch
+	err2 := <-err2Ch
+	var winner, loser *client.Client
+	var loserErr error
+	switch {
+	case err1 == nil && err2 != nil:
+		winner, loser, loserErr = c1, c2, err2
+	case err2 == nil && err1 != nil:
+		winner, loser, loserErr = c2, c1, err1
+	default:
+		_ = c1.Close()
+		_ = c2.Close()
+		t.Fatalf("racing pool exhaustion outcomes: err1=%v err2=%v", err1, err2)
+	}
+	_ = loser.Close()
 	var typed *client.Error
-	if !errors.As(err, &typed) || typed.Code != client.CodeAuthentication {
-		t.Fatalf("exhausted pool client error = %v", err)
+	if !errors.As(loserErr, &typed) || typed.Code != client.CodeAuthentication {
+		_ = winner.Close()
+		t.Fatalf("exhausted pool client error = %v", loserErr)
 	}
 	select {
 	case cerr := <-candidateErrs:
 		if !errors.Is(cerr, ErrPoolExhausted) {
+			_ = winner.Close()
 			t.Fatalf("server exhaustion error = %v, want ErrPoolExhausted", cerr)
 		}
 	case <-time.After(2 * time.Second):
+		_ = winner.Close()
 		t.Fatal("missing pool exhaustion notification")
 	}
 
-	// Disconnect first client -> lease is released and reused by a third client.
-	stop1()
+	// Wait until winner completes server-side PUSH drain and enters runSession
+	// before closing it, then verify lease release and reuse by a third client.
+	select {
+	case <-identities:
+	case <-time.After(2 * time.Second):
+		_ = winner.Close()
+		t.Fatal("winning session did not finish server handshake")
+	}
+	_ = winner.Close()
 	select {
 	case <-exits:
 	case <-time.After(2 * time.Second):
@@ -494,7 +560,7 @@ func TestPoolExhaustionAndSessionRollbackLive(t *testing.T) {
 		t.Fatalf("pool InUse after exit = %d, want 0", srv.pool.InUse())
 	}
 
-	_, stop3 := connectAndCheckPayload(t, testClientConfig(pki, "tcp", port), serverApp)
+	stop3 := connectAndCheckPayload(t, passwordClientConfig(pki, "tcp", port, "u3", "pw", true), serverApp)
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("server shutdown = %v", err)
@@ -543,10 +609,104 @@ func TestSessionRollbackOnAbortAfterAdmitBeforePush(t *testing.T) {
 	}
 
 	// Next client claims the rolled-back sole address and forwards traffic.
-	_, stopClient := connectAndCheckPayload(t, testClientConfig(pki, "tcp", port), serverApp)
+	stopClient := connectAndCheckPayload(t, testClientConfig(pki, "tcp", port), serverApp)
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("server shutdown = %v", err)
 	}
 	stopClient()
+}
+
+func TestTunnelMTUMaxBoundaryAndPayloadTCPAndUDP(t *testing.T) {
+	pki := testPKI(t)
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			badCfg := testServerConfig(t, pki)
+			badCfg.TunnelMTU = maxServerTunnelMTU + 1
+			if _, err := NewTCP(badCfg, newCountedListener(t)); !errors.Is(err, ErrConfig) {
+				t.Fatalf("TunnelMTU=%d error = %v, want ErrConfig", badCfg.TunnelMTU, err)
+			}
+
+			cfg := testServerConfig(t, pki)
+			cfg.TunnelMTU = maxServerTunnelMTU
+			srv, port, device, serverApp := startTestServer(t, network, cfg)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- srv.Start(ctx, device) }()
+
+			c, err := client.New(testClientConfig(pki, network, port))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Connect(t.Context()); err != nil {
+				_ = c.Close()
+				t.Fatal(err)
+			}
+			info, ok := c.ControlInfo()
+			if !ok || int(info.Tunnel.MTU) != maxServerTunnelMTU {
+				_ = c.Close()
+				t.Fatalf("pushed MTU = %d (ok=%t), want %d", info.Tunnel.MTU, ok, maxServerTunnelMTU)
+			}
+			clientDevice, clientApp := testkit.PacketPipe(4, maxServerTunnelMTU)
+			runCtx, runCancel := context.WithCancel(t.Context())
+			runDone := make(chan struct{})
+			go func() {
+				defer close(runDone)
+				_ = c.Run(runCtx, clientDevice)
+			}()
+			defer func() {
+				runCancel()
+				select {
+				case <-runDone:
+				case <-time.After(5 * time.Second):
+					t.Errorf("client Run did not stop")
+				}
+				_ = c.Close()
+				_ = clientDevice.Close()
+				_ = clientApp.Close()
+			}()
+
+			// Forward an exact maxServerTunnelMTU IPv4 packet in both directions.
+			payload := make([]byte, maxServerTunnelMTU-20)
+			for i := range payload {
+				payload[i] = byte(i)
+			}
+			up := ipv4Packet("10.49.0.2", "10.49.0.1", payload)
+			if len(up) != maxServerTunnelMTU {
+				t.Fatalf("packet length = %d, want %d", len(up), maxServerTunnelMTU)
+			}
+			if err := clientApp.WritePacket(t.Context(), up); err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, maxServerTunnelMTU)
+			rCtx, rCancel := context.WithTimeout(t.Context(), 3*time.Second)
+			n, err := serverApp.ReadPacket(rCtx, buf)
+			rCancel()
+			if err != nil || n != maxServerTunnelMTU || !bytes.Equal(buf[20:n], payload) {
+				t.Fatalf("upstream max-MTU read = %d %v", n, err)
+			}
+
+			down := ipv4Packet("10.49.0.1", "10.49.0.2", payload)
+			if err := serverApp.WritePacket(t.Context(), down); err != nil {
+				t.Fatal(err)
+			}
+			rCtx, rCancel = context.WithTimeout(t.Context(), 3*time.Second)
+			n, err = clientApp.ReadPacket(rCtx, buf)
+			rCancel()
+			if err != nil || n != maxServerTunnelMTU || !bytes.Equal(buf[20:n], payload) {
+				t.Fatalf("downstream max-MTU read = %d %v", n, err)
+			}
+
+			cancel()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("server shutdown = %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("server did not stop")
+			}
+		})
+	}
 }

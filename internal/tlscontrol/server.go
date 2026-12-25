@@ -128,6 +128,74 @@ type ServerLink struct {
 	derived bool
 }
 
+// handshakeServerTLS waits for the reliable control reset, completes TLS
+// authentication, and binds application deadlines to ctx for both initial and
+// soft-reset server handshakes.
+func handshakeServerTLS(ctx context.Context, stream *control.Stream, opts ServerOptions) (*tls.Conn, *bufio.Reader, func(), error) {
+	observability.Enter(ctx, observability.PhaseResetACK)
+	if err := stream.WaitReady(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+	observability.Enter(ctx, observability.PhaseTLS)
+	conn := tls.Server(stream.Conn(), opts.TLS.Clone())
+	if err := conn.HandshakeContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, nil, ctx.Err()
+		}
+		// Give the TLS alert a bounded opportunity to leave over reliable
+		// control before the caller tears the candidate down. Never wait
+		// indefinitely for an unauthenticated peer.
+		flushCtx, cancel := context.WithTimeout(ctx, serverAlertFlushTimeout)
+		_ = stream.Drain(flushCtx)
+		cancel()
+		return nil, nil, nil, classifyServerTLS(err)
+	}
+
+	// HandshakeContext does not interrupt later application reads or writes.
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, nil, nil, err
+		}
+	} else if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, nil, nil, err
+	}
+	done := make(chan struct{})
+	stopDeadline := context.AfterFunc(ctx, func() {
+		defer close(done)
+		conn.SetDeadline(time.Now())
+	})
+	cleanup := func() {
+		if !stopDeadline() {
+			<-done
+		}
+		conn.SetDeadline(time.Time{})
+	}
+	return conn, bufio.NewReaderSize(conn, 4096), cleanup, nil
+}
+
+// denyServerAuth sends the required KM2 reply followed by a generic AUTH_FAILED
+// command and bounded peer-consumption wait for ErrAuth denials, preserving
+// typed denial errors, context cancellation, and genuine transport failures.
+func denyServerAuth(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, stream *control.Stream, opts ServerOptions, cipher string, cause error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !errors.Is(cause, ErrAuth) {
+		return cause
+	}
+	// OpenVPN peers expect the key-method response before a generic
+	// authenticated AUTH_FAILED control command. Never send PUSH or
+	// install data keys on this path.
+	observability.Enter(ctx, observability.PhaseKeyMethodWrite)
+	if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
+		return ctxError(ctx, err)
+	}
+	if err := rejectServerAuth(ctx, conn, reader, stream); err != nil && !errors.Is(err, ErrAuth) {
+		return err
+	}
+	return cause
+}
+
 // EstablishServer completes the server key-method exchange and waits for the
 // authenticated PUSH_REQUEST before returning. PUSH_REPLY is drained on the
 // reliable control channel before the caller starts forwarding.
@@ -136,46 +204,12 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 	if err := validateServerOptions(opts); err != nil {
 		return nil, err
 	}
-	observability.Enter(ctx, observability.PhaseResetACK)
-	if err := stream.WaitReady(ctx); err != nil {
+	conn, reader, cleanup, err := handshakeServerTLS(ctx, stream, opts)
+	if err != nil {
 		return nil, err
 	}
-	observability.Enter(ctx, observability.PhaseTLS)
-	conn := tls.Server(stream.Conn(), opts.TLS.Clone())
-	if err := conn.HandshakeContext(ctx); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		// Give the TLS alert a bounded opportunity to leave over reliable
-		// control before the caller tears the candidate down. Never wait
-		// indefinitely for an unauthenticated peer.
-		flushCtx, cancel := context.WithTimeout(ctx, serverAlertFlushTimeout)
-		_ = stream.Drain(flushCtx)
-		cancel()
-		return nil, classifyServerTLS(err)
-	}
+	defer cleanup()
 
-	// HandshakeContext does not interrupt later application reads or writes.
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetDeadline(deadline); err != nil {
-			return nil, err
-		}
-	} else if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, err
-	}
-	done := make(chan struct{})
-	stopDeadline := context.AfterFunc(ctx, func() {
-		defer close(done)
-		conn.SetDeadline(time.Now())
-	})
-	defer func() {
-		if !stopDeadline() {
-			<-done
-		}
-		conn.SetDeadline(time.Time{})
-	}()
-
-	reader := bufio.NewReaderSize(conn, 4096)
 	observability.Enter(ctx, observability.PhaseKeyMethodRead)
 	request, err := readServerKeyRequestForCipher(ctx, reader, "")
 	if err != nil {
@@ -186,22 +220,7 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 	cipher := request.cipher
 	request.clear()
 	if authErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(authErr, ErrAuth) {
-			// OpenVPN peers expect the key-method response before a generic
-			// authenticated AUTH_FAILED control command. Never send PUSH or
-			// install data keys on this path.
-			observability.Enter(ctx, observability.PhaseKeyMethodWrite)
-			if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
-				return nil, ctxError(ctx, err)
-			}
-			if err := rejectServerAuth(ctx, conn, stream); err != nil {
-				return nil, err
-			}
-		}
-		return nil, authErr
+		return nil, denyServerAuth(ctx, conn, reader, stream, opts, cipher, authErr)
 	}
 
 	var assignment ServerAssignment
@@ -216,19 +235,7 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 		var admitErr error
 		assignment, release, admitErr = opts.Admit(identity)
 		if admitErr != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			if errors.Is(admitErr, ErrAuth) {
-				observability.Enter(ctx, observability.PhaseKeyMethodWrite)
-				if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
-					return nil, ctxError(ctx, err)
-				}
-				if err := rejectServerAuth(ctx, conn, stream); err != nil && !errors.Is(err, ErrAuth) {
-					return nil, err
-				}
-			}
-			return nil, admitErr
+			return nil, denyServerAuth(ctx, conn, reader, stream, opts, cipher, admitErr)
 		}
 	} else {
 		assignment = staticServerAssignment(opts)
@@ -288,41 +295,12 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 	if previous.Cipher == "" || !validUserID(originalIdentity.UserID) {
 		return nil, ErrConfig
 	}
-	observability.Enter(ctx, observability.PhaseResetACK)
-	if err := stream.WaitReady(ctx); err != nil {
+	conn, reader, cleanup, err := handshakeServerTLS(ctx, stream, opts)
+	if err != nil {
 		return nil, err
 	}
-	observability.Enter(ctx, observability.PhaseTLS)
-	conn := tls.Server(stream.Conn(), opts.TLS.Clone())
-	if err := conn.HandshakeContext(ctx); err != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		flushCtx, cancel := context.WithTimeout(ctx, serverAlertFlushTimeout)
-		_ = stream.Drain(flushCtx)
-		cancel()
-		return nil, classifyServerTLS(err)
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		if err := conn.SetDeadline(deadline); err != nil {
-			return nil, err
-		}
-	} else if err := conn.SetDeadline(time.Time{}); err != nil {
-		return nil, err
-	}
-	done := make(chan struct{})
-	stopDeadline := context.AfterFunc(ctx, func() {
-		defer close(done)
-		conn.SetDeadline(time.Now())
-	})
-	defer func() {
-		if !stopDeadline() {
-			<-done
-		}
-		conn.SetDeadline(time.Time{})
-	}()
+	defer cleanup()
 
-	reader := bufio.NewReaderSize(conn, 4096)
 	observability.Enter(ctx, observability.PhaseKeyMethodRead)
 	request, err := readServerKeyRequestForCipher(ctx, reader, previous.Cipher)
 	if err != nil {
@@ -335,16 +313,7 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 		authErr = ErrAuth
 	}
 	if authErr != nil {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		if errors.Is(authErr, ErrAuth) {
-			observability.Enter(ctx, observability.PhaseKeyMethodWrite)
-			if err := writeServerKeyMethod(conn, opts, previous.Cipher); err == nil {
-				_ = rejectServerAuth(ctx, conn, stream)
-			}
-		}
-		return nil, authErr
+		return nil, denyServerAuth(ctx, conn, reader, stream, opts, previous.Cipher, authErr)
 	}
 	observability.Enter(ctx, observability.PhaseKeyMethodWrite)
 	if err := writeServerKeyMethod(conn, opts, previous.Cipher); err != nil {

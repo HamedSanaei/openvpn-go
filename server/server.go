@@ -97,6 +97,7 @@ type Server struct {
 	sessionWG       sync.WaitGroup
 
 	statelessCookiesSent atomic.Uint64
+	preAuthOpens         atomic.Uint64
 
 	// Timing parameters; package tests may override them without expanding
 	// the public API.
@@ -550,7 +551,11 @@ func (s *Server) admitReservation(identity tlscontrol.ServerIdentity) (tlscontro
 	var releaseOnce sync.Once
 	release := func() {
 		releaseOnce.Do(func() {
+			// Follow the same lock order as allocation (sessionsMu -> pool/peerIDs)
+			// so capacity, activeUsers, peer IDs and IP leases release atomically.
 			s.sessionsMu.Lock()
+			s.pool.Release(lease)
+			s.peerIDs.Release(peerID)
 			if s.reservedCount > 0 {
 				s.reservedCount--
 			}
@@ -560,8 +565,6 @@ func (s *Server) admitReservation(identity tlscontrol.ServerIdentity) (tlscontro
 				s.activeUsers[identity.UserID] = count - 1
 			}
 			s.sessionsMu.Unlock()
-			s.pool.Release(lease)
-			s.peerIDs.Release(peerID)
 		})
 	}
 	assignment := tlscontrol.ServerAssignment{
@@ -586,7 +589,11 @@ func (s *Server) registerSession(sess *serverSession) {
 	s.sessionsMu.Unlock()
 }
 
-func (s *Server) removeSession(sess *serverSession) {
+// unrouteSession immediately stops tunnel routing and outbound enqueueing for
+// sess while retaining reservedCount, activeUsers, peerID and address leases
+// until all session workers have exited.
+func (s *Server) unrouteSession(sess *serverSession) {
+	sess.markOutboundClosed()
 	s.sessionsMu.Lock()
 	if s.sessions[sess.id] == sess {
 		delete(s.sessions, sess.id)
@@ -601,9 +608,6 @@ func (s *Server) removeSession(sess *serverSession) {
 		delete(s.byIP, sess.lease.IPv6.Addr())
 	}
 	s.sessionsMu.Unlock()
-	if sess.releaseReservation != nil {
-		sess.releaseReservation()
-	}
 }
 
 func (s *Server) serverOptions(network string, admit func(tlscontrol.ServerIdentity) (tlscontrol.ServerAssignment, func(), error)) tlscontrol.ServerOptions {

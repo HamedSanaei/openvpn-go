@@ -66,13 +66,30 @@ func (s *serverSession) enqueueOutbound(packet []byte) {
 	s.outMu.Unlock()
 }
 
-func (s *serverSession) closeOutbound() {
+func (s *serverSession) markOutboundClosed() {
 	s.outMu.Lock()
 	s.outClosed = true
 	s.outMu.Unlock()
+}
+
+func (s *serverSession) drainOutbound() {
+	s.markOutboundClosed()
 	for {
 		select {
 		case packet := <-s.outbound:
+			if packet != nil {
+				clear(packet)
+			}
+		default:
+			return
+		}
+	}
+}
+
+func drainPacketChan(ch chan []byte) {
+	for {
+		select {
+		case packet := <-ch:
 			if packet != nil {
 				clear(packet)
 			}
@@ -155,6 +172,7 @@ type dataPlane struct {
 	lastRecv     time.Time
 	pendingKeyID uint8
 	early        serverEarlyData
+	promoted     chan []byte
 	frame        []byte // owned by the single outbound writer
 }
 
@@ -175,6 +193,7 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 		mtu:      session.mtu,
 		lastSent: now,
 		lastRecv: now,
+		promoted: make(chan []byte, maxEarlyRekeyFrames),
 	}
 	writeDeadline := session.writeDeadline
 	if writeDeadline <= 0 {
@@ -324,8 +343,16 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 				fail(err)
 				continue
 			}
+			// Hand promoted early frames to the inbound worker without blocking
+			// the supervisor on borrowed tunnel I/O.
 			for _, f := range earlyFrames {
-				plane.processInbound(sessionCtx, session, packets, f.packet, fail)
+				select {
+				case plane.promoted <- f.packet:
+				case <-sessionCtx.Done():
+					clear(f.packet)
+				default:
+					clear(f.packet)
+				}
 			}
 			session.mux.Expect(res.stream, data.NextKeyID(res.keyID))
 			active, pending = res.link, nil
@@ -363,6 +390,13 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 	}
 
 shutdown:
+	// If the server run context was already canceled (parent cancellation,
+	// parent deadline, or explicit Close), preserve that shutdown cause over
+	// teardown-induced transport errors emitted concurrently by sibling
+	// cancel listeners (such as the UDP dispatcher context or owned-socket
+	// close). While ctx remains live, worker failures (ErrPeerTimeout,
+	// ErrRekeyUnsupported, data.ErrKeyLimit, control.ErrTransport, etc.) are
+	// returned unmodified.
 	terminal := context.Cause(sessionCtx)
 	if ctx.Err() != nil {
 		terminal = context.Cause(ctx)
@@ -371,9 +405,10 @@ shutdown:
 		terminal = ctx.Err()
 	}
 	cancel(terminal)
-	// Remove session from routing tables before draining outbound packets so
-	// readTunnelLoop stops queueing new work for this session immediately.
-	s.removeSession(session)
+	// Stop tunnel routing and outbound enqueueing immediately while retaining
+	// reservedCount, activeUsers, peerID, address lease and UDP endpoint
+	// ownership until every session/rekey/forwarding worker has exited.
+	s.unrouteSession(session)
 	if pending != nil {
 		pending.Close()
 	}
@@ -381,7 +416,11 @@ shutdown:
 		active.Close()
 	}
 	session.mux.Close()
-	_ = session.raw.Close()
+	if peer, ok := session.raw.(*udpPeer); ok {
+		peer.stop()
+	} else {
+		_ = session.raw.Close()
+	}
 	workers.Wait()
 	if ctx.Err() == nil && errors.Is(terminal, control.ErrTransport) {
 		select {
@@ -403,10 +442,17 @@ shutdown:
 		default:
 		}
 	}
-	session.closeOutbound()
+	session.drainOutbound()
 	plane.mu.Lock()
 	plane.early.discard()
 	plane.mu.Unlock()
+	drainPacketChan(plane.promoted)
+	if peer, ok := session.raw.(*udpPeer); ok {
+		_ = peer.Close()
+	}
+	if session.releaseReservation != nil {
+		session.releaseReservation()
+	}
 	if s.sessionDone != nil {
 		s.sessionDone(sessionExit{
 			ID:     session.id,
@@ -420,14 +466,29 @@ shutdown:
 func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, packets tunnel.PacketConn, fail func(error)) {
 	inbound := session.mux.Data()
 	for {
+		// Drain promoted early-rekey frames ahead of newer mux packets to
+		// preserve generation and replay ordering without blocking supervisor.
 		select {
 		case <-ctx.Done():
 			return
-		case packet := <-inbound:
-			if packet == nil {
-				continue
+		case packet := <-d.promoted:
+			if packet != nil {
+				d.processInbound(ctx, session, packets, packet, fail)
 			}
-			d.processInbound(ctx, session, packets, packet, fail)
+			continue
+		default:
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case packet := <-d.promoted:
+			if packet != nil {
+				d.processInbound(ctx, session, packets, packet, fail)
+			}
+		case packet := <-inbound:
+			if packet != nil {
+				d.processInbound(ctx, session, packets, packet, fail)
+			}
 		}
 	}
 }

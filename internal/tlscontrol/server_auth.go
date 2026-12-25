@@ -1,6 +1,7 @@
 package tlscontrol
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -9,11 +10,12 @@ import (
 	"encoding/asn1"
 	"encoding/hex"
 	"errors"
-	"github.com/hamedsanaei/openvpn-go/internal/control"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/hamedsanaei/openvpn-go/internal/control"
 )
 
 // ServerAuthMode selects how an inbound certificate/password combination is
@@ -233,16 +235,48 @@ func validUserID(id string) bool {
 	return true
 }
 
-func rejectServerAuth(ctx context.Context, conn *tls.Conn, stream *control.Stream) error {
+const maxServerRejectDiscard = 4096
+
+func rejectServerAuth(ctx context.Context, conn *tls.Conn, reader *bufio.Reader, stream *control.Stream) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := conn.Write([]byte("AUTH_FAILED\x00")); err == nil {
-		flushCtx, cancel := context.WithTimeout(ctx, serverAlertFlushTimeout)
-		_ = stream.Drain(flushCtx)
-		cancel()
+	if _, err := conn.Write([]byte("AUTH_FAILED\x00")); err != nil {
+		return ctxError(ctx, err)
 	}
-	if err := ctx.Err(); err != nil {
+	flushCtx, cancel := context.WithTimeout(ctx, serverAlertFlushTimeout)
+	drainErr := stream.Drain(flushCtx)
+	if drainErr == nil && flushCtx.Err() == nil && reader != nil {
+		// Reliable ACK confirms delivery to the peer's control layer, not
+		// TLS/application consumption (for example, when a client writes
+		// PUSH_REQUEST with piggybacked ACKs before reading AUTH_FAILED).
+		// Hold the rejected stream open within the remaining 250 ms flush
+		// budget while discarding bounded peer bytes until close or
+		// deadline, without replying or deriving data keys.
+		if deadline, ok := flushCtx.Deadline(); ok {
+			_ = conn.SetReadDeadline(deadline)
+		}
+		stopDone := make(chan struct{})
+		stop := context.AfterFunc(flushCtx, func() {
+			defer close(stopDone)
+			_ = conn.SetReadDeadline(time.Now())
+		})
+		var discard [512]byte
+		remaining := maxServerRejectDiscard
+		for remaining > 0 && flushCtx.Err() == nil {
+			n, readErr := reader.Read(discard[:min(len(discard), remaining)])
+			clear(discard[:n])
+			remaining -= n
+			if readErr != nil {
+				break
+			}
+		}
+		if !stop() {
+			<-stopDone
+		}
+	}
+	cancel()
+	if err := ctx.Err(); err != nil && !errors.Is(context.Cause(ctx), control.ErrTransport) {
 		return err
 	}
 	return ErrAuth

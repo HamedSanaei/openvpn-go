@@ -16,6 +16,7 @@ import (
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/transport"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 type runningClient struct {
@@ -434,6 +435,8 @@ func TestRekeyRejectsChangedIdentityWithoutDisruptingOtherClients(t *testing.T) 
 	srv, port, device, serverApp := startTestServer(t, "tcp", cfg)
 	exits := make(chan sessionExit, 4)
 	srv.sessionDone = func(exit sessionExit) { exits <- exit }
+	var rekeyPromotions atomic.Int32
+	srv.rekeyDone = func(uint64, uint8) { rekeyPromotions.Add(1) }
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
@@ -458,7 +461,10 @@ func TestRekeyRejectsChangedIdentityWithoutDisruptingOtherClients(t *testing.T) 
 		t.Fatal("changed-identity rekey was not rejected")
 	}
 
-	// Bob must remain completely uninterrupted.
+	// No new keys may be promoted on identity mismatch, and Bob stays unaffected.
+	if rekeyPromotions.Load() != 0 {
+		t.Fatalf("changed-identity rekey promoted %d key generations", rekeyPromotions.Load())
+	}
 	checkBidirectional(t, bob, serverApp, "bob-after")
 
 	cancel()
@@ -629,4 +635,257 @@ func TestMultiClientGoroutineCleanup(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("goroutines leaked: before=%d after=%d", baseline, runtime.NumGoroutine())
+}
+
+// gatedWriteTunnel blocks a matching WritePacket call until its context cancels
+// AND an explicit release gate opens, proving that session leases/reservations
+// are never released while old workers are still executing borrowed tunnel I/O.
+type gatedWriteTunnel struct {
+	device         tunnel.PacketConn
+	matchPayload   []byte
+	entered        chan struct{}
+	cancelObserved chan struct{}
+	releaseGate    chan struct{}
+	enterOnce      sync.Once
+	cancelOnce     sync.Once
+	closes         atomic.Int32
+}
+
+func (g *gatedWriteTunnel) ReadPacket(ctx context.Context, dst []byte) (int, error) {
+	return g.device.ReadPacket(ctx, dst)
+}
+
+func (g *gatedWriteTunnel) WritePacket(ctx context.Context, packet []byte) error {
+	if len(g.matchPayload) > 0 && len(packet) >= 20+len(g.matchPayload) &&
+		string(packet[len(packet)-len(g.matchPayload):]) == string(g.matchPayload) {
+		g.enterOnce.Do(func() { close(g.entered) })
+		<-ctx.Done()
+		g.cancelOnce.Do(func() { close(g.cancelObserved) })
+		<-g.releaseGate
+		return ctx.Err()
+	}
+	return g.device.WritePacket(ctx, packet)
+}
+
+func (g *gatedWriteTunnel) Close() error {
+	g.closes.Add(1)
+	return g.device.Close()
+}
+
+func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
+	pki := testPKI(t)
+	for _, tc := range []struct {
+		name      string
+		network   string
+		dualStack bool
+	}{
+		{"tcp", "tcp", false},
+		{"udp", "udp", false},
+		{"tcp_dual_stack", "tcp", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testServerConfig(t, pki)
+			cfg.Gateway = netip.MustParsePrefix("10.49.0.1/30") // single IPv4 client slot
+			cfg.ClientIP = netip.Addr{}
+			if tc.dualStack {
+				cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+				cfg.ClientIPv6 = netip.MustParseAddr("fd00:49::2")
+			}
+			cfg.MaxSessions = 1
+			cfg.AuthMode = CertificateAndPassword
+			cfg.DuplicatePolicy = DuplicateReject
+			if tc.network == "udp" {
+				cfg.PingInterval = time.Second
+				cfg.PingTimeout = time.Second
+			}
+			cfg.Authenticate = func(ctx context.Context, req AuthRequest) (string, error) {
+				return "user:" + req.Username, nil
+			}
+			srv, port := authTestServer(t, tc.network, cfg)
+			deviceRaw, serverApp := testkit.PacketPipe(16, transport.DefaultPacketSize)
+			t.Cleanup(func() {
+				_ = deviceRaw.Close()
+				_ = serverApp.Close()
+			})
+			gated := &gatedWriteTunnel{
+				device:         deviceRaw,
+				matchPayload:   []byte("hold-worker"),
+				entered:        make(chan struct{}),
+				cancelObserved: make(chan struct{}),
+				releaseGate:    make(chan struct{}),
+			}
+			gateReleased := false
+			t.Cleanup(func() {
+				if !gateReleased {
+					close(gated.releaseGate)
+				}
+			})
+			exits := make(chan sessionExit, 2)
+			srv.sessionDone = func(exit sessionExit) { exits <- exit }
+			running := startAuthTestServer(t, srv, gated)
+
+			alice := startRunningClient(t, passwordClientConfig(pki, tc.network, port, "alice", "pw", true))
+			aliceIP := alice.info.Tunnel.IPv4.Addr()
+			alicePeerID := alice.info.PeerID
+			if err := alice.app.WritePacket(t.Context(), ipv4Packet(aliceIP.String(), "10.49.0.1", []byte("hold-worker"))); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-gated.entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("old session worker did not enter gated WritePacket")
+			}
+
+			// Trigger disconnect: TCP closes immediately; UDP expires via 1s PingTimeout.
+			alice.stop()
+			select {
+			case <-gated.cancelObserved:
+			case <-time.After(3 * time.Second):
+				t.Fatal("old session worker did not observe cancellation")
+			}
+
+			// While the old worker is still blocked before returning, routes must be
+			// unpublished, but capacity, activeUsers, peerID and IP lease MUST stay held.
+			if srv.activeSessionCount() != 0 {
+				t.Fatalf("activeSessionCount while draining = %d, want 0", srv.activeSessionCount())
+			}
+			srv.sessionsMu.RLock()
+			reserved := srv.reservedCount
+			aliceCount := srv.activeUsers["user:alice"]
+			byIPLen := len(srv.byIP)
+			byPeerLen := len(srv.byPeerID)
+			srv.sessionsMu.RUnlock()
+			if reserved != 1 || aliceCount != 1 || byIPLen != 0 || byPeerLen != 0 {
+				t.Fatalf("mid-teardown state: reserved=%d alice=%d byIP=%d byPeer=%d",
+					reserved, aliceCount, byIPLen, byPeerLen)
+			}
+			if srv.pool.InUse() != 1 || srv.peerIDs.InUse() != 1 {
+				t.Fatalf("lease released before worker exited: pool=%d peerIDs=%d",
+					srv.pool.InUse(), srv.peerIDs.InUse())
+			}
+			if _, _, _, err := srv.admitReservation(tlscontrol.ServerIdentity{UserID: "user:bob"}); !errors.Is(err, ErrPoolExhausted) {
+				t.Fatalf("new identity admitted before old worker exited: err=%v", err)
+			}
+			if _, _, _, err := srv.admitReservation(tlscontrol.ServerIdentity{UserID: "user:alice"}); err == nil {
+				t.Fatal("duplicate identity admitted before old worker exited")
+			}
+			select {
+			case exit := <-exits:
+				t.Fatalf("sessionDone fired before worker exited: %+v", exit)
+			default:
+			}
+
+			// Release the blocked worker; sessionDone fires ONLY after full release.
+			gateReleased = true
+			close(gated.releaseGate)
+			select {
+			case exit := <-exits:
+				if exit.UserID != "user:alice" {
+					t.Fatalf("unexpected session exit = %+v", exit)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("sessionDone did not fire after worker released")
+			}
+
+			srv.sessionsMu.RLock()
+			reserved = srv.reservedCount
+			usersLen := len(srv.activeUsers)
+			byIPLen = len(srv.byIP)
+			byPeerLen = len(srv.byPeerID)
+			srv.sessionsMu.RUnlock()
+			if reserved != 0 || usersLen != 0 || byIPLen != 0 || byPeerLen != 0 ||
+				srv.pool.InUse() != 0 || srv.peerIDs.InUse() != 0 {
+				t.Fatalf("post-exit state not clean: reserved=%d users=%d byIP=%d byPeer=%d pool=%d peerIDs=%d",
+					reserved, usersLen, byIPLen, byPeerLen, srv.pool.InUse(), srv.peerIDs.InUse())
+			}
+
+			// A different account now safely reuses the same IP and peer ID.
+			bob := startRunningClient(t, passwordClientConfig(pki, tc.network, port, "bob", "pw", true))
+			if bob.info.Tunnel.IPv4.Addr() != aliceIP || bob.info.PeerID != alicePeerID {
+				t.Fatalf("reused lease/peerID = (%v, %d), want (%v, %d)",
+					bob.info.Tunnel.IPv4.Addr(), bob.info.PeerID, aliceIP, alicePeerID)
+			}
+			checkBidirectional(t, bob, serverApp, "bob-reused-safely")
+			running.stop(t, context.Canceled)
+			bob.stop()
+			if gated.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+	}
+}
+
+func TestSupervisorMaintenanceIndependentUnderBlockedTunnelWriter(t *testing.T) {
+	pki := testPKI(t)
+	cfg := testServerConfig(t, pki)
+	cfg.ClientIP = netip.Addr{}
+	cfg.MaxSessions = 4
+	cfg.AuthMode = CertificateAndPassword
+	cfg.PingInterval = time.Second
+	cfg.PingTimeout = 2 * time.Second
+	cfg.RekeyInterval = 200 * time.Millisecond
+	cfg.Authenticate = func(ctx context.Context, req AuthRequest) (string, error) {
+		return "user:" + req.Username, nil
+	}
+	srv, port := authTestServer(t, "udp", cfg)
+	deviceRaw, serverApp := testkit.PacketPipe(16, transport.DefaultPacketSize)
+	t.Cleanup(func() {
+		_ = deviceRaw.Close()
+		_ = serverApp.Close()
+	})
+	gated := &gatedWriteTunnel{
+		device:         deviceRaw,
+		matchPayload:   []byte("stall-s1"),
+		entered:        make(chan struct{}),
+		cancelObserved: make(chan struct{}),
+		releaseGate:    make(chan struct{}),
+	}
+	close(gated.releaseGate) // unblock immediately once ctx.Done() fires
+	exits := make(chan sessionExit, 4)
+	srv.sessionDone = func(exit sessionExit) { exits <- exit }
+	var s2Rekeys atomic.Int32
+	srv.rekeyDone = func(sessionID uint64, keyID uint8) { s2Rekeys.Add(1) }
+	running := startAuthTestServer(t, srv, gated)
+
+	s1 := startRunningClient(t, passwordClientConfig(pki, "udp", port, "s1", "pw", true))
+	s2 := startRunningClient(t, passwordClientConfig(pki, "udp", port, "s2", "pw", true))
+	checkBidirectional(t, s2, serverApp, "s2-before-s1-stall")
+
+	// Block s1's inbound worker inside WritePacket and stop s1 so no further
+	// packets arrive from s1. s1's supervisor must still fire ErrPeerTimeout
+	// independently, cancel s1's WritePacket, and leave s2 healthy and rekeying.
+	if err := s1.app.WritePacket(t.Context(), ipv4Packet(s1.info.Tunnel.IPv4.Addr().String(), "10.49.0.1", []byte("stall-s1"))); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-gated.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("s1 did not reach gated WritePacket")
+	}
+	s1.stop()
+
+	select {
+	case exit := <-exits:
+		if exit.UserID != "user:s1" || !errors.Is(exit.Err, ErrPeerTimeout) {
+			t.Fatalf("s1 exit = %+v, want user:s1 ErrPeerTimeout", exit)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("s1 supervisor did not expire dead peer while WritePacket was blocked")
+	}
+
+	// s2 continues forwarding and completes rekeys cleanly after s1's timeout.
+	checkBidirectional(t, s2, serverApp, "s2-after-s1-timeout")
+	rekeyDeadline := time.Now().Add(3 * time.Second)
+	for s2Rekeys.Load() == 0 {
+		if time.Now().After(rekeyDeadline) {
+			t.Fatal("s2 did not complete independent rekey")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	running.stop(t, context.Canceled)
+	s2.stop()
+	if gated.closes.Load() != 0 {
+		t.Fatal("server closed borrowed tunnel")
+	}
 }

@@ -46,12 +46,12 @@ type AuthRequest struct {
 
 // Authenticator authorizes one validated inbound candidate and returns an
 // opaque stable account ID. The caller owns account lookup, credential checks
-// and disabled/expiry/quota policy. The callback runs synchronously on Start's
-// admission path (and during soft-reset rekeys), must honor context
-// cancellation, must return promptly, and must not call Close or another
-// blocking lifecycle method on the same Server from inside the callback.
-// Arbitrary error text and panic payloads are redacted; the callback must not
-// retain or log Password.
+// and disabled/expiry/quota policy. The callback may be invoked concurrently
+// across independent initial and soft-reset rekey handshakes and must be
+// concurrency-safe; it must honor context cancellation, must return promptly,
+// and must not call Close or another blocking lifecycle method on the same
+// Server from inside the callback. Arbitrary error text and panic payloads are
+// redacted; the callback must not retain or log Password.
 type Authenticator func(context.Context, AuthRequest) (userID string, err error)
 
 func serverAuthConfig(cfg Config) (tlscontrol.ServerAuthMode, tls.ClientAuthType, tlscontrol.ServerAuthenticator, error) {

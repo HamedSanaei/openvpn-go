@@ -46,7 +46,9 @@ func (s *Server) handshake(ctx context.Context, raw transport.PacketConn, networ
 		}
 		lease = leased
 		releaseReservation = release
-		return assignment, release, nil
+		// handshake closes stream, mux and raw before releasing the reservation
+		// on any failure after Admit.
+		return assignment, nil, nil
 	}
 	link, err := tlscontrol.EstablishServer(ctx, stream, s.serverOptions(network, admit))
 	if err != nil {

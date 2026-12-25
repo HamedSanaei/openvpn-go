@@ -14,9 +14,14 @@
 // tunnel.PacketConn.
 //
 // Host TUN creation, routing, NAT, storage and panel policy remain with the
-// embedding application. Classic key method 2, DATA_V1, compression, epoch,
-// UDP address migration (floating) and continuous CRL reloading remain outside
-// this slice. See docs/adr/0011-server-boundaries.md.
+// embedding application. Start runs persistently until ctx is canceled, Close
+// is called, or an unrecoverable transport or tunnel failure occurs (replacing
+// the earlier A02 single-session return and 15-second global admission window
+// with per-candidate timeouts and bounded persistent admission). The borrowed
+// tunnel.PacketConn must honor context cancellation; a stalled shared host
+// tunnel device is a shared bottleneck across sessions. Classic key method 2,
+// DATA_V1, compression, epoch, UDP address migration (floating) and continuous
+// CRL reloading remain outside this slice. See docs/adr/0011-server-boundaries.md.
 package server
 
 import (
@@ -82,11 +87,15 @@ type Config struct {
 	CookiePolicy CookiePolicy
 	// MaxSessions bounds concurrent authenticated sessions. Zero selects a
 	// safe bounded default (1 when fixed ClientIP/ClientIPv6 is set; otherwise
-	// min(poolCapacity, 64)).
+	// min(poolCapacity, 64)). Explicit values greater than the allocatable pool
+	// capacity are rejected with ErrConfig.
 	MaxSessions int
 	// MaxPending bounds concurrent in-flight pre-authentication handshakes.
 	MaxPending int
-	// MaxAdmissionsPerSec bounds initial handshake attempts per second.
+	// MaxAdmissionsPerSec bounds initial handshake attempts per second (and
+	// pre-verification cryptographic work for protected UDP control packets).
+	// Line-rate floods cannot guarantee new admission, while established peers
+	// continue being dispatched and legitimate clients recover as tokens refill.
 	MaxAdmissionsPerSec int
 	// AdmissionBurst bounds short initial handshake bursts.
 	AdmissionBurst int
@@ -94,6 +103,8 @@ type Config struct {
 	// Zero uses 8 seconds.
 	HandshakeTimeout time.Duration
 	// TunnelMTU sets the pushed and enforced inner IP MTU. Zero uses 1500.
+	// Must be at least 68 (1280 when IPv6 is enabled) and at most
+	// transport.DefaultPacketSize - data.Overhead (16360).
 	TunnelMTU int
 	// PingInterval and PingTimeout configure keepalive and dead-peer timeouts
 	// enforced independently per session. Zero uses 10s and 60s.

@@ -128,6 +128,7 @@ type admissionLimiter struct {
 	perIPRate    float64
 	perIPBurst   float64
 	global       tokenBucket
+	preAuth      tokenBucket
 	ipIndex      map[netip.Addr]int
 	ipRing       []ipBucketEntry
 	evictCursor  int
@@ -185,6 +186,33 @@ func (a *admissionLimiter) allowRate(remote net.Addr, now time.Time) bool {
 		a.rateLimited++
 		return false
 	}
+	if ip, ok := remoteIP(remote); ok {
+		if !a.allowIPLocked(ip, now) {
+			a.rateLimited++
+			return false
+		}
+	}
+	return true
+}
+
+// allowPreAuth bounds global pre-verification cryptographic work (HMAC/AEAD/v2
+// unwrap) for protected UDP packets before OpenInitial without touching the
+// verified per-IP table or double-spending the verified global token.
+func (a *admissionLimiter) allowPreAuth(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.preAuth.allow(now, a.globalRate, a.globalBurst) {
+		a.rateLimited++
+		return false
+	}
+	return true
+}
+
+// allowVerifiedIP enforces the per-IP admission limit after a protected UDP
+// packet passes outer cryptographic authentication.
+func (a *admissionLimiter) allowVerifiedIP(remote net.Addr, now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	if ip, ok := remoteIP(remote); ok {
 		if !a.allowIPLocked(ip, now) {
 			a.rateLimited++

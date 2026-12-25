@@ -158,7 +158,7 @@ func NewServerMuxWithProtection(packets transport.PacketConn, prot ServerProtect
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Mux{
-		raw: rawOrNil(packets), limit: limit, chunkSize: chunkSize, udp: udp,
+		raw: packets, limit: limit, chunkSize: chunkSize, udp: udp,
 		protection: &frameProtection{codec: c},
 		ctx:        ctx, cancel: cancel, done: make(chan struct{}), send: make(chan struct{}, 1),
 		data: make(chan []byte, capacity), resets: make(chan Reset, 1),
@@ -179,8 +179,6 @@ func NewServerMuxWithProtection(packets transport.PacketConn, prot ServerProtect
 	go m.read()
 	return m, nil
 }
-
-func rawOrNil(p transport.PacketConn) transport.PacketConn { return p }
 
 func newMux(packets transport.PacketConn, protection Protection, limit int, udp bool, capacity int, dataV1 bool) (*Mux, error) {
 	if capacity < 0 || capacity > MaxDataQueueSize {

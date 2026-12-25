@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"sync"
 
+	"github.com/hamedsanaei/openvpn-go/internal/data"
+	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
@@ -13,6 +15,9 @@ const (
 	defaultMaxSessions = 64
 	maxServerSessions  = 4096
 	maxPeerID          = 0xfffffe
+	// maxServerTunnelMTU is the largest inner IP MTU whose sealed DATA_V2 frame
+	// fits within the fixed transport packet budget.
+	maxServerTunnelMTU = transport.DefaultPacketSize - data.Overhead
 )
 
 // ErrPoolExhausted reports that no unique tunnel address or peer ID is
@@ -101,7 +106,7 @@ func newAddressPool(cfg Config, maxSessions int) (*addressPool, int, error) {
 	if !hasV6 && cfg.ClientIPv6.IsValid() {
 		return nil, 0, ErrConfig
 	}
-	if cfg.TunnelMTU != 0 && (cfg.TunnelMTU < 68 || cfg.TunnelMTU > 65535) {
+	if cfg.TunnelMTU != 0 && (cfg.TunnelMTU < 68 || cfg.TunnelMTU > maxServerTunnelMTU) {
 		return nil, 0, ErrConfig
 	}
 	if hasV6 && cfg.TunnelMTU != 0 && cfg.TunnelMTU < 1280 {
@@ -134,11 +139,15 @@ func newAddressPool(cfg Config, maxSessions int) (*addressPool, int, error) {
 		return nil, 0, ErrConfig
 	}
 
-	limit := maxSessions
-	if limit == 0 {
-		limit = min(capacity, defaultMaxSessions)
+	// Reject explicit MaxSessions exceeding the allocatable pool capacity so
+	// admission, peer IDs and pool slots always share one effective bound.
+	if maxSessions > capacity {
+		return nil, 0, ErrConfig
 	}
-	poolCap := min(capacity, limit)
+	poolCap := maxSessions
+	if poolCap == 0 {
+		poolCap = min(capacity, defaultMaxSessions)
+	}
 	if v4 != nil {
 		v4.limit = poolCap
 		v4.active = make(map[netip.Addr]struct{}, min(poolCap, 16))
@@ -152,7 +161,7 @@ func newAddressPool(cfg Config, maxSessions int) (*addressPool, int, error) {
 		v4:       v4,
 		v6:       v6,
 		capacity: poolCap,
-	}, limit, nil
+	}, poolCap, nil
 }
 
 func validVPNAddr(addr netip.Addr, ipv4 bool) bool {
