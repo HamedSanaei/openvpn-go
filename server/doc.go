@@ -27,9 +27,12 @@
 // before inner IP validation and exact assigned-source ownership checks; only
 // packets that pass all checks are written to the borrowed tunnel. Server-to-
 // client packets are routed by the currently registered destination address.
-// Old sessions reject enqueues after shutdown marks them closed, and leases
-// are released only after all session workers exit. This prevents delivery of
-// packets attributed to an old session or retained in its internal queues. A
+// Old sessions reject enqueues after shutdown marks them closed without
+// mutating their final accounting; a packet whose selected owner has already
+// closed is counted as a server-level route miss and is never redirected to a
+// newer owner of the same address. Leases are released only after all session
+// workers exit. This prevents delivery of packets attributed to an old session
+// or retained in its internal queues. A
 // plain IP packet newly supplied by the host adapter after an address has been
 // reused has no previous-session identity; the library cannot distinguish
 // externally delayed host traffic solely from its destination address. Host

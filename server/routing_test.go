@@ -262,13 +262,21 @@ func TestServerRouteQueueIsolationUnpublicationAndReuse(t *testing.T) {
 	for len(slow.outbound) > 0 {
 		<-slow.outbound
 	}
+	missesBefore := srv.routeMissDrops.Load()
 	srv.routeFromTunnel(ipv4Packet("10.49.0.1", oldIP.String(), []byte("old-pointer")))
 	if len(slow.outbound) != 0 {
 		t.Fatal("closed old session accepted an outbound packet")
 	}
-	oldClosed.enqueueOutbound(ipv4Packet("10.49.0.1", oldIP.String(), []byte("direct-old")))
-	if len(slow.outbound) != 0 {
+	if srv.routeMissDrops.Load() != missesBefore+1 {
+		t.Fatal("route miss after unpublication was not counted once")
+	}
+	queueDropsBefore := oldClosed.outboundQueueDrops.Load()
+	if oldClosed.enqueueOutbound(ipv4Packet("10.49.0.1", oldIP.String(), []byte("direct-old"))) {
 		t.Fatal("closed old session accepted direct enqueue")
+	}
+	if oldClosed.outboundQueueDrops.Load() != queueDropsBefore {
+		t.Fatalf("closed direct enqueue changed full-queue counter: %d -> %d",
+			queueDropsBefore, oldClosed.outboundQueueDrops.Load())
 	}
 
 	reused := newRouteTestSession(3, 3, oldIP, netip.Addr{}, 8)
@@ -277,6 +285,11 @@ func TestServerRouteQueueIsolationUnpublicationAndReuse(t *testing.T) {
 	srv.byPeerID[reused.peerID] = reused
 	srv.byIP[oldIP] = reused
 	srv.sessionsMu.Unlock()
+	missesBefore = srv.routeMissDrops.Load()
+	srv.routeSelectedSession(oldClosed, ipv4Packet("10.49.0.1", oldIP.String(), []byte("stale-selected")))
+	if srv.routeMissDrops.Load() != missesBefore+1 || len(slow.outbound) != 0 || len(reused.outbound) != 0 {
+		t.Fatal("stale selected owner was redirected or not counted as one route miss")
+	}
 	srv.routeFromTunnel(ipv4Packet("10.49.0.1", oldIP.String(), []byte("new-owner")))
 	select {
 	case packet := <-reused.outbound:
@@ -346,15 +359,20 @@ func TestServerRouteQueueIsolationUnpublicationAndReuse(t *testing.T) {
 
 func TestServerQueuedPayloadDrainedWhenRouteCloses(t *testing.T) {
 	sess := newRouteTestSession(1, 1, netip.MustParseAddr("10.49.0.2"), netip.Addr{}, 2)
-	sess.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("queued")))
-	sess.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("queued2")))
+	if !sess.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("queued"))) ||
+		!sess.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("queued2"))) {
+		t.Fatal("open session rejected queued outbound packet")
+	}
 	sess.drainOutbound()
 	if len(sess.outbound) != 0 {
 		t.Fatalf("outbound queue not drained: %d", len(sess.outbound))
 	}
-	sess.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("after-close")))
-	if len(sess.outbound) != 0 {
+	if sess.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("after-close"))) {
 		t.Fatal("closed session accepted outbound after drain")
+	}
+	if len(sess.outbound) != 0 || sess.outboundQueueDrops.Load() != 0 {
+		t.Fatalf("closed drain changed wrong accounting: len=%d fullDrops=%d",
+			len(sess.outbound), sess.outboundQueueDrops.Load())
 	}
 }
 

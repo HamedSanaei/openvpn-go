@@ -340,8 +340,12 @@ func TestSessionAccountingRawKeepaliveReplayInvalidAndDrops(t *testing.T) {
 func TestSessionAccountingQueueOverflowShutdownAndFailedWrite(t *testing.T) {
 	session := &serverSession{id: 20, peerID: 20, identity: tlscontrol.ServerIdentity{UserID: "u"},
 		state: sessionActive, outbound: make(chan []byte, 1)}
-	session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("one")))
-	session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("two")))
+	if !session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("one"))) {
+		t.Fatal("open session rejected first enqueue")
+	}
+	if !session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("two"))) {
+		t.Fatal("full open session was misclassified as closed")
+	}
 	if session.outboundQueueDrops.Load() != 1 {
 		t.Fatalf("outbound queue drops = %d, want 1", session.outboundQueueDrops.Load())
 	}
@@ -349,12 +353,15 @@ func TestSessionAccountingQueueOverflowShutdownAndFailedWrite(t *testing.T) {
 	if session.shutdownQueueDrops.Load() != 1 {
 		t.Fatalf("shutdown queue drops = %d, want 1", session.shutdownQueueDrops.Load())
 	}
-	session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("closed")))
-	if session.outboundQueueDrops.Load() != 2 || len(session.outbound) != 0 {
-		t.Fatalf("closed enqueue accounting: drops=%d len=%d", session.outboundQueueDrops.Load(), len(session.outbound))
+	if session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("closed"))) {
+		t.Fatal("closed session was reported as open for routing")
+	}
+	if session.outboundQueueDrops.Load() != 1 || len(session.outbound) != 0 {
+		t.Fatalf("closed enqueue accounting: full drops=%d len=%d",
+			session.outboundQueueDrops.Load(), len(session.outbound))
 	}
 	snapshot := sessionSnapshotLocked(session)
-	if snapshot.OutboundQueueDrops != 2 || snapshot.ShutdownQueueDrops != 1 {
+	if snapshot.OutboundQueueDrops != 1 || snapshot.ShutdownQueueDrops != 1 {
 		t.Fatalf("unit snapshot drops = %+v", snapshot)
 	}
 
@@ -429,6 +436,196 @@ func TestSessionAccountingQueueOverflowShutdownAndFailedWrite(t *testing.T) {
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("server shutdown = %v", err)
+	}
+}
+
+func TestSessionFinalAccountingFreezesStaleRouteEnqueue(t *testing.T) {
+	pki := testPKI(t)
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run(network, func(t *testing.T) {
+			cfg := testServerConfig(t, pki)
+			cfg.ClientIP = netip.Addr{}
+			cfg.GatewayIPv6 = netip.MustParsePrefix("fd00:49::1/64")
+			cfg.MaxSessions = 2
+			cfg.AuthMode = CertificateAndPassword
+			if network == "udp" {
+				cfg.PingInterval = time.Second
+				cfg.PingTimeout = 2 * time.Second
+			}
+			cfg.Authenticate = func(_ context.Context, req AuthRequest) (string, error) {
+				return "acct:" + req.Username, nil
+			}
+			finalCh := make(chan SessionSnapshot, 4)
+			releaseFinal := make(chan struct{})
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(releaseFinal) }) }
+			cfg.OnSessionClosed = func(snapshot SessionSnapshot) {
+				finalCh <- snapshot
+				<-releaseFinal
+			}
+			srv, port, device, serverApp := startTestServer(t, network, cfg)
+			t.Cleanup(release) // runs before server.Close cleanup registered above
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- srv.Start(ctx, device) }()
+
+			old := startRunningClient(t, passwordClientConfig(pki, network, port, "alice", "pw", true))
+			var oldSnapshot SessionSnapshot
+			waitForTestCondition(t, 3*time.Second, "old active session before stale route test", func() bool {
+				for _, snapshot := range srv.Sessions() {
+					if snapshot.PeerID == old.info.PeerID && snapshot.Online {
+						oldSnapshot = snapshot
+						return true
+					}
+				}
+				return false
+			})
+			srv.sessionsMu.RLock()
+			var oldSession *serverSession
+			for _, candidate := range srv.sessions {
+				if candidate.id == oldSnapshot.ID {
+					oldSession = candidate
+					break
+				}
+			}
+			srv.sessionsMu.RUnlock()
+			if oldSession == nil {
+				t.Fatal("active old session pointer missing")
+			}
+			checkBidirectional(t, old, serverApp, "stale-final-before")
+			live := waitSessionSnapshot(t, srv, oldSnapshot.ID, "old live accounting before disconnect", func(s SessionSnapshot) bool {
+				return s.RXPackets == 1 && s.TXPackets == 1
+			})
+			if !srv.DisconnectSession(live.ID) {
+				t.Fatal("DisconnectSession rejected old session")
+			}
+			var final SessionSnapshot
+			select {
+			case final = <-finalCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("gated final callback was not entered")
+			}
+			if final.ID != live.ID || final.Online || final.EndedAt.IsZero() ||
+				final.TerminalReason != "disconnected" ||
+				final.RXPackets != live.RXPackets || final.RXBytes != live.RXBytes ||
+				final.TXPackets != live.TXPackets || final.TXBytes != live.TXBytes {
+				t.Fatalf("final snapshot changed RX/TX or lifecycle: final=%+v live=%+v", final, live)
+			}
+			// The final callback is still gated; the lifecycle reservation and
+			// closing record must remain retained until it returns.
+			srv.sessionsMu.RLock()
+			reservedWhileGated := srv.reservedCount
+			_, recordWhileGated := srv.sessions[final.ID]
+			srv.sessionsMu.RUnlock()
+			if reservedWhileGated != 1 || !recordWhileGated {
+				t.Fatalf("final callback ran after reservation release: reserved=%d record=%t",
+					reservedWhileGated, recordWhileGated)
+			}
+			if current := sessionSnapshotByID(t, srv, final.ID); current != final {
+				t.Fatalf("closing snapshot differs from final snapshot:\nclosing=%+v\nfinal=%+v", current, final)
+			}
+
+			missesBefore := srv.Stats().RouteMissDrops
+			stalePacket := ipv4Packet("10.49.0.1", live.IPv4.String(), []byte("stale-selected-owner"))
+			srv.routeSelectedSession(oldSession, stalePacket)
+			if got := srv.Stats().RouteMissDrops; got != missesBefore+1 {
+				t.Fatalf("stale selected-owner route miss delta = %d, want 1", got-missesBefore)
+			}
+			if current := sessionSnapshotByID(t, srv, final.ID); current != final {
+				t.Fatalf("stale enqueue mutated final accounting:\nbefore=%+v\nafter=%+v", final, current)
+			}
+			oldSession.outMu.Lock()
+			oldQueued := len(oldSession.outbound)
+			oldSession.outMu.Unlock()
+			if oldQueued != 0 {
+				t.Fatalf("closed old session queued stale packet: %d", oldQueued)
+			}
+
+			release()
+			waitForTestCondition(t, 3*time.Second, "finalized old session release", func() bool {
+				srv.sessionsMu.RLock()
+				defer srv.sessionsMu.RUnlock()
+				return len(srv.sessions) == 0 && srv.reservedCount == 0 &&
+					len(srv.activeUsers) == 0 && len(srv.byIP) == 0 && len(srv.byPeerID) == 0 &&
+					srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
+			})
+			old.stop()
+			if afterOld := sessionSnapshotLocked(oldSession); afterOld != final {
+				t.Fatalf("old session accounting changed after release:\nbefore=%+v\nafter=%+v", final, afterOld)
+			}
+			select {
+			case extra := <-finalCh:
+				t.Fatalf("duplicate final callback for old session: %+v", extra)
+			default:
+			}
+
+			fresh := startRunningClient(t, passwordClientConfig(pki, network, port, "bob", "pw", true))
+			if fresh.info.Tunnel.IPv4.Addr() != live.IPv4 {
+				t.Fatalf("reused lease address = %v, want %v", fresh.info.Tunnel.IPv4.Addr(), live.IPv4)
+			}
+			var freshSnapshot SessionSnapshot
+			waitForTestCondition(t, 3*time.Second, "fresh active session at reused lease", func() bool {
+				for _, snapshot := range srv.Sessions() {
+					if snapshot.PeerID == fresh.info.PeerID && snapshot.Online {
+						freshSnapshot = snapshot
+						return true
+					}
+				}
+				return false
+			})
+			missesBefore = srv.Stats().RouteMissDrops
+			srv.routeSelectedSession(oldSession, ipv4Packet("10.49.0.1", live.IPv4.String(), []byte("stale-after-reuse")))
+			if got := srv.Stats().RouteMissDrops; got != missesBefore+1 {
+				t.Fatalf("post-reuse stale route miss delta = %d, want 1", got-missesBefore)
+			}
+			if afterOld := sessionSnapshotLocked(oldSession); afterOld != final {
+				t.Fatalf("post-reuse stale enqueue mutated old final accounting:\nbefore=%+v\nafter=%+v", final, afterOld)
+			}
+			if current := sessionSnapshotByID(t, srv, freshSnapshot.ID); current.RXPackets != 0 ||
+				current.RXBytes != 0 || current.TXPackets != 0 || current.TXBytes != 0 ||
+				current.OutboundQueueDrops != 0 {
+				t.Fatalf("stale old-pointer packet reached reused owner: %+v", current)
+			}
+			dropCtx, dropCancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			if n, err := fresh.app.ReadPacket(dropCtx, make([]byte, 2048)); err == nil {
+				dropCancel()
+				t.Fatalf("reused owner received stale packet (%d bytes)", n)
+			}
+			dropCancel()
+			checkBidirectional(t, fresh, serverApp, "fresh-owner-after-reuse")
+			if current := sessionSnapshotByID(t, srv, freshSnapshot.ID); current.RXPackets != 1 || current.TXPackets != 1 {
+				t.Fatalf("fresh owner accounting = %+v, want RX/TX 1", current)
+			}
+			if afterOld := sessionSnapshotLocked(oldSession); afterOld != final {
+				t.Fatalf("fresh owner traffic mutated old final accounting:\nbefore=%+v\nafter=%+v", final, afterOld)
+			}
+
+			fresh.stop()
+			select {
+			case freshFinal := <-finalCh:
+				if freshFinal.ID != freshSnapshot.ID || freshFinal.Online || freshFinal.EndedAt.IsZero() {
+					t.Fatalf("fresh final snapshot = %+v", freshFinal)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("fresh owner final callback missing")
+			}
+			select {
+			case extra := <-finalCh:
+				t.Fatalf("duplicate final callback: %+v", extra)
+			default:
+			}
+			waitForTestCondition(t, 3*time.Second, "fresh owner cleanup", func() bool {
+				srv.sessionsMu.RLock()
+				defer srv.sessionsMu.RUnlock()
+				return len(srv.sessions) == 0 && srv.reservedCount == 0 &&
+					len(srv.activeUsers) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
+			})
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
+			}
+		})
 	}
 }
 

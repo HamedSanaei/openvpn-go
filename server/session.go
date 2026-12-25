@@ -80,17 +80,20 @@ type serverSession struct {
 	outClosed bool
 }
 
-func (s *serverSession) enqueueOutbound(packet []byte) {
+// enqueueOutbound reports whether the selected session was still open for
+// routing. A closed session rejects the packet without copying it or changing
+// any session-local accounting after its final snapshot. An open session with
+// a full queue accounts one queue-full drop and returns true so the caller does
+// not misclassify it as a stale route miss.
+func (s *serverSession) enqueueOutbound(packet []byte) bool {
 	s.outMu.Lock()
+	defer s.outMu.Unlock()
 	if s.outClosed {
-		s.outboundQueueDrops.Add(1)
-		s.outMu.Unlock()
-		return
+		return false
 	}
 	if len(s.outbound) == cap(s.outbound) {
 		s.outboundQueueDrops.Add(1)
-		s.outMu.Unlock()
-		return // bounded nonblocking enqueue: one slow peer never stalls others
+		return true // bounded nonblocking enqueue: one slow peer never stalls others
 	}
 	owned := bytes.Clone(packet)
 	select {
@@ -99,7 +102,7 @@ func (s *serverSession) enqueueOutbound(packet []byte) {
 		clear(owned)
 		s.outboundQueueDrops.Add(1)
 	}
-	s.outMu.Unlock()
+	return true
 }
 
 func (s *serverSession) markOutboundClosed() {

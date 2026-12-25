@@ -32,7 +32,9 @@ type SessionPolicy func(ctx context.Context, userID string) error
 // packets successfully written to the client transport. Those transport writes
 // do not prove remote application receipt. Repeated snapshots are cumulative;
 // aggregate them by delta using the server-instance identity and stable ID,
-// never by summing cumulative values directly.
+// never by summing cumulative values directly. A final snapshot delivered to
+// OnSessionClosed is immutable: closed-owner rejections are server-level route
+// misses and never mutate session-local counters after final accounting.
 type SessionSnapshot struct {
 	// ID is stable across rekey and is local to this Server instance. It is
 	// never reused during the lifetime of the server instance.
@@ -81,8 +83,11 @@ type ServerStats struct {
 	// InvalidTunnelInputDrops counts malformed or oversized packets read from
 	// the caller-owned tunnel before destination routing.
 	InvalidTunnelInputDrops uint64
-	// RouteMissDrops counts valid local tunnel packets with no currently
-	// registered destination owner. Unknown destinations are never broadcast.
+	// RouteMissDrops counts valid local tunnel packets with no usable current
+	// destination owner: either no registered owner, or a route lookup that
+	// selected an owner which was already closed before enqueue. Unknown
+	// destinations are never broadcast and stale decisions are never redirected
+	// to a newly allocated owner of the same address.
 	RouteMissDrops uint64
 	// SessionCallbackFailures counts recovered panics from OnSessionClosed.
 	SessionCallbackFailures uint64

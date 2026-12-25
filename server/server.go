@@ -534,11 +534,16 @@ func (s *Server) routeFromTunnel(packet []byte) {
 	s.sessionsMu.RLock()
 	sess := s.byIP[dst]
 	s.sessionsMu.RUnlock()
-	if sess == nil {
+	s.routeSelectedSession(sess, packet)
+}
+
+// routeSelectedSession enqueues onto the owner selected by one route lookup.
+// A closed owner rejects the packet without redirecting it to a later owner of
+// the same address and is counted once as a server-level route miss.
+func (s *Server) routeSelectedSession(sess *serverSession, packet []byte) {
+	if sess == nil || !sess.enqueueOutbound(packet) {
 		s.routeMissDrops.Add(1)
-		return
 	}
-	sess.enqueueOutbound(packet)
 }
 
 func (s *Server) writeToTunnel(ctx context.Context, packets tunnel.PacketConn, plain []byte) error {
