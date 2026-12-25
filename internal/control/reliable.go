@@ -30,10 +30,12 @@ type flight struct {
 }
 
 type driver struct {
-	packets transport.PacketConn
-	codec   *frameProtection
-	udp     bool
-	server  bool
+	packets    transport.PacketConn
+	codec      *frameProtection
+	udp        bool
+	server     bool
+	serverInit bool
+	prebound   bool
 
 	local wire.SessionID
 	peer  wire.SessionID
@@ -69,7 +71,9 @@ func newDriver(packets transport.PacketConn, codec *frameProtection, udp bool) *
 }
 
 func (d *driver) loop(ctx context.Context, incoming, outgoing <-chan []byte, delivery chan<- []byte, drain <-chan drainRequest, ready func()) error {
-	if !d.server {
+	if d.prebound {
+		ready()
+	} else if !d.server {
 		reset := wire.ClientReset
 		if d.keyID != 0 {
 			reset = wire.SoftReset
@@ -77,6 +81,10 @@ func (d *driver) loop(ctx context.Context, incoming, outgoing <-chan []byte, del
 			reset = wire.ClientV3
 		}
 		if err := d.enqueue(ctx, reset, nil); err != nil {
+			return err
+		}
+	} else if d.serverInit && d.keyID != 0 {
+		if err := d.enqueue(ctx, wire.SoftReset, nil); err != nil {
 			return err
 		}
 	}
@@ -287,20 +295,27 @@ func (d *driver) receive(ctx context.Context, raw []byte) error {
 	return d.receiveReliable(ctx, p)
 }
 
-// receiveServer drives the inbound role. The initial client reset is retained
-// in the lane before this loop starts; a duplicate reset rebinds nothing and
-// reuses the same server session ID and reliable response.
+// receiveServer drives the inbound role for both initial resets (keyID 0) and
+// soft-reset rekeys (keyID 1..7). A duplicate reset rebinds nothing and reuses
+// the same server session ID and reliable response.
 func (d *driver) receiveServer(ctx context.Context, raw []byte) error {
 	header, err := wire.ParseHeader(raw)
 	if err != nil || header.KeyID != d.keyID {
 		return nil
 	}
+	if d.keyID != 0 {
+		return d.receiveServerRekey(ctx, header, raw)
+	}
+	initialReset := wire.ClientReset
+	if d.codec.codec.mode == TLSCryptV2 {
+		initialReset = wire.ClientV3
+	}
 	if !d.bound {
-		if header.Opcode != wire.ClientReset {
+		if header.Opcode != initialReset {
 			return nil
 		}
 		p, counter, timestamp, err := d.codec.open(raw)
-		if err != nil || !validServerReset(p) || !d.codec.accept(counter, timestamp) {
+		if err != nil || !validServerResetForMode(p, d.codec.codec.mode) || !d.codec.accept(counter, timestamp) {
 			return nil
 		}
 		d.peer, d.bound, d.recvID = p.Sender, true, 1
@@ -309,9 +324,12 @@ func (d *driver) receiveServer(ctx context.Context, raw []byte) error {
 		}
 		return d.enqueue(ctx, wire.ServerReset, nil)
 	}
-	if header.Opcode == wire.ClientReset {
+	if header.Opcode == initialReset {
+		if d.prebound {
+			return nil
+		}
 		p, counter, timestamp, err := d.codec.open(raw)
-		if err != nil || !validServerReset(p) || p.Sender != d.peer ||
+		if err != nil || !validServerResetForMode(p, d.codec.codec.mode) || p.Sender != d.peer ||
 			!d.codec.accept(counter, timestamp) {
 			return nil
 		}
@@ -323,6 +341,63 @@ func (d *driver) receiveServer(ctx context.Context, raw []byte) error {
 			return err
 		}
 		return d.send(ctx, wire.ControlPacket{Header: wire.Header{Opcode: wire.ServerReset}, ID: 0})
+	}
+	allowedWKC := d.codec.codec.mode == TLSCryptV2 && header.Opcode == wire.WrappedKey
+	if header.Opcode != wire.Control && header.Opcode != wire.ACK && !allowedWKC {
+		return nil
+	}
+	p, counter, timestamp, err := d.codec.open(raw)
+	if err != nil || p.Sender == (wire.SessionID{}) || p.Sender != d.peer ||
+		(p.ACKCount != 0 && p.ACKTarget != d.local) || !d.codec.accept(counter, timestamp) {
+		return nil
+	}
+	d.acknowledge(p.ACKs[:p.ACKCount])
+	if p.Opcode == wire.ACK {
+		return nil
+	}
+	return d.receiveReliable(ctx, p)
+}
+
+func (d *driver) receiveServerRekey(ctx context.Context, header wire.Header, raw []byte) error {
+	if !d.bound {
+		if header.Opcode != wire.SoftReset {
+			return nil
+		}
+		p, counter, timestamp, err := d.codec.open(raw)
+		if err != nil || p.Opcode != wire.SoftReset || p.ID != 0 || len(p.Payload) != 0 ||
+			p.Sender != d.peer || (p.ACKCount != 0 && p.ACKTarget != d.local) ||
+			!d.codec.accept(counter, timestamp) {
+			return nil
+		}
+		d.bound, d.recvID = true, 1
+		d.acknowledge(p.ACKs[:p.ACKCount])
+		if err := d.queueACK(ctx, 0); err != nil {
+			return err
+		}
+		if d.serverInit {
+			return d.send(ctx, wire.ControlPacket{Header: wire.Header{Opcode: wire.ACK}})
+		}
+		return d.enqueue(ctx, wire.SoftReset, nil)
+	}
+	if header.Opcode == wire.SoftReset {
+		p, counter, timestamp, err := d.codec.open(raw)
+		if err != nil || p.Opcode != wire.SoftReset || p.ID != 0 || len(p.Payload) != 0 ||
+			p.Sender != d.peer || (p.ACKCount != 0 && p.ACKTarget != d.local) ||
+			!d.codec.accept(counter, timestamp) {
+			return nil
+		}
+		d.acknowledge(p.ACKs[:p.ACKCount])
+		if d.resetReplies >= maxRetransmits {
+			return nil
+		}
+		d.resetReplies++
+		if err := d.queueACK(ctx, 0); err != nil {
+			return err
+		}
+		if d.serverInit {
+			return d.send(ctx, wire.ControlPacket{Header: wire.Header{Opcode: wire.ACK}})
+		}
+		return d.send(ctx, wire.ControlPacket{Header: wire.Header{Opcode: wire.SoftReset}, ID: 0})
 	}
 	if header.Opcode != wire.Control && header.Opcode != wire.ACK {
 		return nil

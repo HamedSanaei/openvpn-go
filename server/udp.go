@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,30 +16,41 @@ import (
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
+const statelessWriteDeadline = 50 * time.Millisecond
+
 type udpDispatcher struct {
-	ctx        context.Context
-	socket     net.PacketConn
-	limit      int
-	mu         sync.Mutex
-	peer       *udpPeer
-	writeGate  chan struct{}
-	candidates chan *udpPeer
-	errs       chan error
-	done       chan struct{}
+	ctx       context.Context
+	socket    net.PacketConn
+	limit     int
+	queueSize int
+	onUnbound func(packet []byte, remote net.Addr)
+	mu        sync.Mutex
+	peers     map[string]*udpPeer
+	writeGate chan struct{}
+	errs      chan error
+	done      chan struct{}
 }
 
 type udpPeer struct {
 	dispatcher *udpDispatcher
+	key        string
 	remote     net.Addr
 	queue      chan []byte
 	closed     chan struct{}
+	stopOnce   sync.Once
 	once       sync.Once
 }
 
 func newUDPDispatcher(ctx context.Context, socket net.PacketConn, limit int) *udpDispatcher {
 	return &udpDispatcher{
-		ctx: ctx, socket: socket, limit: limit, writeGate: make(chan struct{}, 1),
-		candidates: make(chan *udpPeer), errs: make(chan error, 1), done: make(chan struct{}),
+		ctx:       ctx,
+		socket:    socket,
+		limit:     limit,
+		queueSize: control.DefaultDataQueueSize,
+		peers:     make(map[string]*udpPeer, 16),
+		writeGate: make(chan struct{}, 1),
+		errs:      make(chan error, 1),
+		done:      make(chan struct{}),
 	}
 }
 
@@ -49,6 +61,7 @@ func (d *udpDispatcher) readLoop() {
 	// A full datagram buffer avoids platform-dependent UDP truncation
 	// reporting; the configured logical limit is enforced below.
 	buffer := make([]byte, transport.MaxPacketSize+1)
+	var backoff time.Duration
 	for d.ctx.Err() == nil {
 		n, remote, err := d.socket.ReadFrom(buffer)
 		if err != nil {
@@ -58,57 +71,108 @@ func (d *udpDispatcher) readLoop() {
 			if errors.Is(err, io.ErrShortBuffer) || errors.Is(err, transport.ErrPacketTooLarge) {
 				continue // wrapper-reported local datagram truncation
 			}
+			if isTransientNetError(err) {
+				if backoff == 0 {
+					backoff = initialAcceptBackoff
+				} else {
+					backoff = min(backoff*2, maxAcceptBackoff)
+				}
+				timer := time.NewTimer(backoff)
+				select {
+				case <-d.ctx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
+				}
+				continue
+			}
 			select {
 			case d.errs <- err:
 			default:
 			}
 			return
 		}
+		backoff = 0
 		if n <= 0 || n > d.limit || remote == nil {
 			continue // empty, oversized or truncated datagram
 		}
+		key := addrKey(remote)
 		d.mu.Lock()
-		peer := d.peer
+		peer := d.peers[key]
 		d.mu.Unlock()
 		if peer != nil {
-			if sameAddr(peer.remote, remote) {
-				peer.enqueue(buffer[:n])
-			}
+			peer.enqueue(buffer[:n])
 			continue
 		}
-		if !validInitialDatagram(buffer[:n]) {
-			continue
-		}
-		candidate := newUDPPeer(d, cloneAddr(remote))
-		d.mu.Lock()
-		if d.peer != nil {
-			d.mu.Unlock()
-			continue
-		}
-		d.peer = candidate
-		d.mu.Unlock()
-		candidate.enqueue(buffer[:n])
-		select {
-		case d.candidates <- candidate:
-		case <-d.ctx.Done():
-			candidate.Close()
-			return
+		if d.onUnbound != nil {
+			d.onUnbound(buffer[:n], remote)
 		}
 	}
+}
+
+func (d *udpDispatcher) registerPeer(remote net.Addr) (*udpPeer, bool) {
+	cloned := cloneAddr(remote)
+	key := addrKey(cloned)
+	peer := newUDPPeerWithQueue(d, cloned, key, d.queueSize)
+	d.mu.Lock()
+	if _, exists := d.peers[key]; exists {
+		d.mu.Unlock()
+		return nil, false
+	}
+	d.peers[key] = peer
+	d.mu.Unlock()
+	return peer, true
 }
 
 func (d *udpDispatcher) release(peer *udpPeer) {
 	d.mu.Lock()
-	if d.peer == peer {
-		d.peer = nil
+	if d.peers[peer.key] == peer {
+		delete(d.peers, peer.key)
 	}
 	d.mu.Unlock()
 }
 
+func (d *udpDispatcher) peerCount() int {
+	d.mu.Lock()
+	n := len(d.peers)
+	d.mu.Unlock()
+	return n
+}
+
+// writeStateless emits a single best-effort stateless cookie challenge without
+// ever blocking the UDP read loop under write congestion.
+func (d *udpDispatcher) writeStateless(packet []byte, remote net.Addr) {
+	if len(packet) == 0 || len(packet) > d.limit || remote == nil || d.ctx.Err() != nil {
+		return
+	}
+	select {
+	case d.writeGate <- struct{}{}:
+	default:
+		return
+	}
+	defer func() { <-d.writeGate }()
+	if d.ctx.Err() != nil {
+		return
+	}
+	_ = d.socket.SetWriteDeadline(time.Now().Add(statelessWriteDeadline))
+	_, _ = d.socket.WriteTo(packet, remote)
+	_ = d.socket.SetWriteDeadline(time.Time{})
+}
+
 func newUDPPeer(dispatcher *udpDispatcher, remote net.Addr) *udpPeer {
+	return newUDPPeerWithQueue(dispatcher, remote, addrKey(remote), dispatcher.queueSize)
+}
+
+func newUDPPeerWithQueue(dispatcher *udpDispatcher, remote net.Addr, key string, queueSize int) *udpPeer {
+	if queueSize <= 0 {
+		queueSize = control.DefaultDataQueueSize
+	}
 	return &udpPeer{
-		dispatcher: dispatcher, remote: remote,
-		queue: make(chan []byte, control.DefaultDataQueueSize), closed: make(chan struct{}),
+		dispatcher: dispatcher,
+		key:        key,
+		remote:     remote,
+		queue:      make(chan []byte, queueSize),
+		closed:     make(chan struct{}),
 	}
 }
 
@@ -222,10 +286,11 @@ func (p *udpPeer) ready(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func (p *udpPeer) Close() error {
-	p.once.Do(func() {
+// stop wakes active peer reads/writes and discards buffered datagrams while
+// retaining the dispatcher endpoint entry until Close runs after workers exit.
+func (p *udpPeer) stop() {
+	p.stopOnce.Do(func() {
 		close(p.closed)
-		p.dispatcher.release(p)
 		for {
 			select {
 			case packet := <-p.queue:
@@ -235,11 +300,21 @@ func (p *udpPeer) Close() error {
 			}
 		}
 	})
+}
+
+func (p *udpPeer) Close() error {
+	p.stop()
+	p.once.Do(func() {
+		p.dispatcher.release(p)
+	})
 	return nil
 }
 
-func sameAddr(a, b net.Addr) bool {
-	return a != nil && b != nil && a.Network() == b.Network() && a.String() == b.String()
+func addrKey(addr net.Addr) string {
+	if addr == nil {
+		return ""
+	}
+	return addr.Network() + "\x00" + addr.String()
 }
 
 func cloneAddr(addr net.Addr) net.Addr {
@@ -257,62 +332,170 @@ func cloneAddr(addr net.Addr) net.Addr {
 	}
 }
 
-func validInitialDatagram(packet []byte) bool {
-	if len(packet) < wire.PrefixSize+1 {
-		return false
-	}
-	header, err := wire.ParseHeader(packet)
-	if err != nil || header.KeyID != 0 || header.Opcode != wire.ClientReset {
-		return false
-	}
-	controlPacket, err := wire.ParseControl(packet[:wire.PrefixSize], packet[wire.PrefixSize:])
-	if err != nil {
-		return false
-	}
-	return controlPacket.Opcode == wire.ClientReset && controlPacket.KeyID == 0 &&
-		controlPacket.Sender != (wire.SessionID{}) && controlPacket.ID == 0 &&
-		controlPacket.ACKCount == 0 && len(controlPacket.Payload) == 0
-}
-
-func (s *Server) serveUDP(runCtx, parentCtx, admissionCtx context.Context, packets tunnel.PacketConn) error {
+func (s *Server) serveUDP(runCtx context.Context, packets tunnel.PacketConn) error {
 	dispatcherCtx, cancelDispatcher := context.WithCancel(runCtx)
 	dispatcher := newUDPDispatcher(dispatcherCtx, s.socket, transport.DefaultPacketSize)
+	dispatcher.queueSize = s.sessionQueue
+	dispatcher.onUnbound = func(packet []byte, remote net.Addr) {
+		s.handleUDPUnbound(runCtx, packets, dispatcher, packet, remote)
+	}
 	dispatcher.start()
 	defer func() {
 		cancelDispatcher()
 		_ = s.closeOwnedTransport()
 		<-dispatcher.done
 	}()
-	for {
-		if err := admissionResult(parentCtx, runCtx, admissionCtx); err != nil {
-			return err
+
+	select {
+	case <-runCtx.Done():
+		return nil
+	case err := <-dispatcher.errs:
+		if runCtx.Err() != nil {
+			return nil
 		}
-		select {
-		case <-admissionCtx.Done():
-			if err := admissionResult(parentCtx, runCtx, admissionCtx); err != nil {
-				return err
-			}
-			return ErrAdmissionTimeout
-		case err := <-dispatcher.errs:
-			if result := admissionResult(parentCtx, runCtx, admissionCtx); result != nil {
-				return result
-			}
-			return err
-		case peer := <-dispatcher.candidates:
-			candidateCtx, cancelCandidate := s.candidateContext(admissionCtx)
-			session, err := s.handshakeUDP(candidateCtx, peer)
-			cancelCandidate()
-			if err == nil {
-				return runServerSession(runCtx, packets, session)
-			}
-			s.candidateFailed(err)
-			if result := admissionResult(parentCtx, runCtx, admissionCtx); result != nil {
-				return result
-			}
-		}
+		return err
 	}
 }
 
-func (s *Server) handshakeUDP(ctx context.Context, peer *udpPeer) (*serverSession, error) {
-	return s.handshake(ctx, peer, "udp", true, peer.dispatcher.errs)
+func (s *Server) handleUDPUnbound(runCtx context.Context, packets tunnel.PacketConn, dispatcher *udpDispatcher, packet []byte, remote net.Addr) {
+	header, err := wire.ParseHeader(packet)
+	if err != nil || header.KeyID != 0 {
+		return
+	}
+	mode := s.controlProt.Mode()
+	var isInitial, isContinuation bool
+	if mode == control.TLSCryptV2 {
+		switch header.Opcode {
+		case wire.ClientV3:
+			isInitial = true
+		case wire.WrappedKey:
+			isContinuation = true
+		default:
+			return
+		}
+	} else {
+		switch header.Opcode {
+		case wire.ClientReset:
+			isInitial = true
+		case wire.ACK, wire.Control:
+			isContinuation = true
+		default:
+			return
+		}
+	}
+	if isContinuation && s.admission.cookiePolicy == CookieDisabled {
+		return
+	}
+
+	now := time.Now()
+	if mode == control.Plain {
+		if !s.admission.allowRate(remote, now) {
+			return
+		}
+	} else {
+		// Bound pre-verification cryptographic work globally before OpenInitial
+		// without letting unverified remotes populate the verified per-IP table.
+		// Line-rate floods cannot guarantee new admission, while established
+		// peers continue being dispatched above and legitimate clients recover
+		// as tokens refill.
+		if !s.admission.allowPreAuth(now) {
+			return
+		}
+	}
+
+	s.preAuthOpens.Add(1)
+	p, counter, _, sessionProt, err := s.controlProt.OpenInitial(packet)
+	if err != nil {
+		return
+	}
+	if mode != control.Plain && !s.admission.allowVerifiedIP(remote, now) {
+		return
+	}
+
+	if isInitial {
+		if p.KeyID != 0 || p.ID != 0 || p.ACKCount != 0 || len(p.Payload) != 0 || p.Sender == (wire.SessionID{}) {
+			return
+		}
+		useCookie := s.admission.shouldUseCookie()
+		if mode == control.TLSCryptV2 {
+			supportsCookie := control.SupportsEarlyNegotiation(counter)
+			if s.admission.cookiePolicy == CookieForced && !supportsCookie {
+				return
+			}
+			if useCookie && supportsCookie {
+				serverSID, bucket := s.cookies.generate(remote, p.Sender, now)
+				reply, sealErr := control.SealStatelessServerReset(sessionProt, serverSID, p.Sender, uint32(bucket*cookieBucketSeconds), true)
+				if sealErr == nil {
+					dispatcher.writeStateless(reply, remote)
+					s.statelessCookiesSent.Add(1)
+				}
+				return
+			}
+		} else if useCookie {
+			serverSID, bucket := s.cookies.generate(remote, p.Sender, now)
+			reply, sealErr := control.SealStatelessServerReset(sessionProt, serverSID, p.Sender, uint32(bucket*cookieBucketSeconds), false)
+			if sealErr == nil {
+				dispatcher.writeStateless(reply, remote)
+				s.statelessCookiesSent.Add(1)
+			}
+			return
+		}
+		if !s.hasSessionCapacity() || !s.admission.tryAcquirePending() {
+			return
+		}
+		peer, ok := dispatcher.registerPeer(remote)
+		if !ok {
+			s.admission.releasePending()
+			return
+		}
+		peer.enqueue(packet)
+		s.sessionWG.Go(func() {
+			s.handleUDPCandidate(runCtx, packets, peer, nil, dispatcher.errs)
+		})
+		return
+	}
+
+	// Stateless cookie continuation path.
+	if p.KeyID != 0 || p.Sender == (wire.SessionID{}) || p.ACKCount == 0 ||
+		!slices.Contains(p.ACKs[:p.ACKCount], uint32(0)) {
+		return
+	}
+	if mode == control.TLSCryptV2 && (p.Opcode != wire.WrappedKey || p.ID != 1) {
+		return
+	}
+	bucket, ok := s.cookies.verify(remote, p.Sender, p.ACKTarget, now)
+	if !ok {
+		return
+	}
+	if !s.hasSessionCapacity() || !s.admission.tryAcquirePending() {
+		return
+	}
+	peer, registered := dispatcher.registerPeer(remote)
+	if !registered {
+		s.admission.releasePending()
+		return
+	}
+	prebound := &control.ServerPrebound{
+		Protection:     sessionProt,
+		Local:          p.ACKTarget,
+		Peer:           p.Sender,
+		InitialCounter: 1,
+		InitialTime:    uint32(bucket * cookieBucketSeconds),
+		FirstPacket:    bytes.Clone(packet),
+	}
+	s.sessionWG.Go(func() {
+		s.handleUDPCandidate(runCtx, packets, peer, prebound, dispatcher.errs)
+	})
+}
+
+func (s *Server) handleUDPCandidate(runCtx context.Context, packets tunnel.PacketConn, peer *udpPeer, prebound *control.ServerPrebound, udpErr <-chan error) {
+	candidateCtx, cancelCandidate := s.candidateContext(runCtx)
+	session, err := s.handshake(candidateCtx, peer, "udp", peer.remote.String(), true, prebound, udpErr)
+	cancelCandidate()
+	s.admission.releasePending()
+	if err != nil {
+		s.candidateFailed(err)
+		return
+	}
+	s.runSession(runCtx, packets, session)
 }

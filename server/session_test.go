@@ -12,6 +12,9 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -22,20 +25,25 @@ import (
 	"github.com/hamedsanaei/openvpn-go/internal/crypt"
 	"github.com/hamedsanaei/openvpn-go/internal/data"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/internal/wire"
 	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 type rawClient struct {
-	raw     transport.PacketConn
-	mux     *control.Mux
-	stream  *control.Stream
-	tls     *tls.Conn
-	reader  *bufio.Reader
-	local   wire.SessionID
-	peer    wire.SessionID
-	channel *data.Channel
+	raw       transport.PacketConn
+	mux       *control.Mux
+	stream    *control.Stream
+	tls       *tls.Conn
+	reader    *bufio.Reader
+	tlsConfig *tls.Config
+	local     wire.SessionID
+	peer      wire.SessionID
+	channel   *data.Channel
+	peerID    uint32
+	clientIP  string
+	gatewayIP string
 }
 
 func (c *rawClient) close() {
@@ -139,6 +147,7 @@ func dialRawClientAttempt(t *testing.T, network string, port uint16, pki testkit
 	} else {
 		tlsConfig.Certificates = []tls.Certificate{identity}
 	}
+	client.tlsConfig = tlsConfig.Clone()
 	client.tls = tls.Client(stream.Conn(), tlsConfig)
 	if err := client.tls.HandshakeContext(ctx); err != nil {
 		return client, err
@@ -147,7 +156,7 @@ func dialRawClientAttempt(t *testing.T, network string, port uint16, pki testkit
 	return client, nil
 }
 
-func (c *rawClient) sendKeyMethodWithCredentials(t *testing.T, network, username, password string) {
+func writeRawKeyMethodRequest(t *testing.T, conn *tls.Conn, network, username, password string) {
 	t.Helper()
 	request := make([]byte, 5+48+32+32)
 	request[4] = 2
@@ -169,11 +178,15 @@ func (c *rawClient) sendKeyMethodWithCredentials(t *testing.T, network, username
 		request = append(request, value...)
 		request = append(request, 0)
 	}
-	if _, err := c.tls.Write(request); err != nil {
+	if _, err := conn.Write(request); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func readRawKeyMethodReply(t *testing.T, reader *bufio.Reader) {
+	t.Helper()
 	header := make([]byte, 5+64)
-	if _, err := io.ReadFull(c.reader, header); err != nil {
+	if _, err := io.ReadFull(reader, header); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(header[:5], []byte{0, 0, 0, 0, 2}) {
@@ -181,7 +194,7 @@ func (c *rawClient) sendKeyMethodWithCredentials(t *testing.T, network, username
 	}
 	for range 4 {
 		var length [2]byte
-		if _, err := io.ReadFull(c.reader, length[:]); err != nil {
+		if _, err := io.ReadFull(reader, length[:]); err != nil {
 			t.Fatal(err)
 		}
 		n := int(binary.BigEndian.Uint16(length[:]))
@@ -189,16 +202,27 @@ func (c *rawClient) sendKeyMethodWithCredentials(t *testing.T, network, username
 			t.Fatalf("server key method field length = %d", n)
 		}
 		if n != 0 {
-			if _, err := io.CopyN(io.Discard, c.reader, int64(n)); err != nil {
+			if _, err := io.CopyN(io.Discard, reader, int64(n)); err != nil {
 				t.Fatal(err)
 			}
 		}
 	}
 }
 
+func (c *rawClient) sendKeyMethodWithCredentials(t *testing.T, network, username, password string) {
+	t.Helper()
+	writeRawKeyMethodRequest(t, c.tls, network, username, password)
+	readRawKeyMethodReply(t, c.reader)
+}
+
 func (c *rawClient) sendKeyMethodAndPush(t *testing.T, network string) {
 	t.Helper()
-	c.sendKeyMethodWithCredentials(t, network, "", "")
+	c.sendKeyMethodAndPushWithCredentials(t, network, "", "")
+}
+
+func (c *rawClient) sendKeyMethodAndPushWithCredentials(t *testing.T, network, username, password string) {
+	t.Helper()
+	c.sendKeyMethodWithCredentials(t, network, username, password)
 	if _, err := c.tls.Write([]byte("PUSH_REQUEST\x00")); err != nil {
 		t.Fatal(err)
 	}
@@ -208,18 +232,66 @@ func (c *rawClient) sendKeyMethodAndPush(t *testing.T, network string) {
 			t.Fatal(err)
 		}
 		if bytes.HasPrefix(message, []byte("PUSH_REPLY")) {
+			for _, field := range strings.Split(string(bytes.TrimSuffix(message, []byte{0})), ",")[1:] {
+				key, value, ok := strings.Cut(field, " ")
+				if !ok {
+					continue
+				}
+				switch key {
+				case "peer-id":
+					id, parseErr := strconv.ParseUint(value, 10, 32)
+					if parseErr != nil {
+						t.Fatalf("PUSH_REPLY peer-id %q: %v", value, parseErr)
+					}
+					c.peerID = uint32(id)
+				case "ifconfig":
+					fields := strings.Fields(value)
+					if len(fields) != 0 {
+						c.clientIP = fields[0]
+					}
+				case "route-gateway":
+					c.gatewayIP = value
+				}
+			}
 			state := c.tls.ConnectionState()
 			keys, err := crypt.ExportDataKeys(state.ExportKeyingMaterial, crypt.AES256GCM)
 			if err != nil {
 				t.Fatal(err)
 			}
-			c.channel, err = data.NewChannel(0, network == "udp", keys)
+			c.channel, err = data.NewChannel(c.peerID, network == "udp", keys)
 			if err != nil {
 				t.Fatal(err)
 			}
 			return
 		}
 	}
+}
+
+func (c *rawClient) startRekey(t *testing.T, network string) (*control.Stream, *tls.Conn, *bufio.Reader) {
+	t.Helper()
+	c.mux.Expect(c.stream, data.NextKeyID(c.channel.KeyID()))
+	stream, err := c.mux.StartRekey(data.NextKeyID(c.channel.KeyID()), control.Reset{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn := tls.Client(stream.Conn(), c.tlsConfig.Clone())
+	if err := conn.HandshakeContext(ctx); err != nil {
+		stream.Close()
+		t.Fatal(err)
+	}
+	return stream, conn, bufio.NewReaderSize(conn, 4096)
+}
+
+func (c *rawClient) nextGenerationKeys(t *testing.T, conn *tls.Conn) crypt.DataKeys {
+	t.Helper()
+	state := conn.ConnectionState()
+	keys, err := crypt.ExportDataKeys(state.ExportKeyingMaterial, crypt.AES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
 }
 
 func (c *rawClient) sendPacket(t *testing.T, packet []byte) {
@@ -230,6 +302,236 @@ func (c *rawClient) sendPacket(t *testing.T, packet []byte) {
 	}
 	if err := c.raw.WritePacket(t.Context(), frame); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func waitForTestCondition(t *testing.T, timeout time.Duration, description string, condition func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !condition() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", description)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+type recordingTunnel struct {
+	writes chan []byte
+	closes atomic.Int32
+}
+
+func (t *recordingTunnel) ReadPacket(ctx context.Context, _ []byte) (int, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (t *recordingTunnel) WritePacket(ctx context.Context, packet []byte) error {
+	owned := bytes.Clone(packet)
+	select {
+	case t.writes <- owned:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (t *recordingTunnel) Close() error {
+	t.closes.Add(1)
+	return nil
+}
+
+func earlyRekeyTestKeys(t *testing.T, seed byte) crypt.DataKeys {
+	t.Helper()
+	keys, err := crypt.ExportDataKeys(func(_ string, _ []byte, n int) ([]byte, error) {
+		material := make([]byte, n)
+		for i := range material {
+			material[i] = seed + byte(i%251)
+		}
+		return material, nil
+	}, crypt.AES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return keys
+}
+
+func TestEarlyRekeyFramesPreservePromotionOrder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		udp     bool
+		reorder bool
+	}{
+		{name: "tcp", udp: false},
+		{name: "udp", udp: true},
+		{name: "udp_reordered", udp: true, reorder: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runEarlyRekeyOrderingTest(t, tc.udp, tc.reorder)
+		})
+	}
+}
+
+func runEarlyRekeyOrderingTest(t *testing.T, udp, reorder bool) {
+	t.Helper()
+	const peerID = 7
+	oldKeys := earlyRekeyTestKeys(t, 1)
+	nextKeys := earlyRekeyTestKeys(t, 2)
+	clientChannel, err := data.NewChannel(peerID, udp, oldKeys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverChannel, err := data.NewChannel(peerID, udp, oldKeys.Peer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiry := time.Now().Add(time.Minute)
+	if err := clientChannel.Promote(1, nextKeys, expiry); err != nil {
+		t.Fatal(err)
+	}
+	firstFrame, err := clientChannel.Seal(ipv4Packet("10.49.0.2", "10.49.0.1", []byte("early-first")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondFrame, err := clientChannel.Seal(ipv4Packet("10.49.0.2", "10.49.0.1", []byte("newer-second")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	thirdFrame, err := clientChannel.Seal(ipv4Packet("10.49.0.2", "10.49.0.1", []byte("after-replay")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	muxRaw, injectRaw := testkit.PacketPipe(64, transport.DefaultPacketSize)
+	mux, err := control.NewMux(muxRaw, control.Protection{}, transport.DefaultPacketSize, udp, 8)
+	if err != nil {
+		_ = muxRaw.Close()
+		_ = injectRaw.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		mux.Close()
+		_ = injectRaw.Close()
+		_ = muxRaw.Close()
+	})
+	session := &serverSession{mux: mux, rotate: make(chan struct{}, 1), udp: udp}
+	recorder := &recordingTunnel{writes: make(chan []byte, 8)}
+	plane := &dataPlane{
+		server:       &Server{tunnelWriteGate: make(chan struct{}, 1)},
+		channel:      serverChannel,
+		lease:        addressLease{IPv4: netip.MustParsePrefix("10.49.0.2/24")},
+		mtu:          1500,
+		pendingKeyID: 1,
+		promoted:     make(chan []byte, maxEarlyRekeyFrames),
+	}
+
+	earlyFrame, normalFrame := firstFrame, secondFrame
+	if reorder {
+		earlyFrame, normalFrame = secondFrame, firstFrame
+	}
+	plane.mu.Lock()
+	buffered := plane.openInboundLocked(bytes.Clone(earlyFrame), time.Now())
+	earlyCount := len(plane.early.frames)
+	plane.mu.Unlock()
+	if !buffered.buffered || earlyCount != 1 {
+		t.Fatalf("early frame was not buffered before promotion: %+v early=%d", buffered, earlyCount)
+	}
+
+	sessionCtx, stopSession := context.WithCancel(t.Context())
+	failures := make(chan error, 1)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		plane.readNetwork(sessionCtx, session, recorder, func(err error) {
+			select {
+			case failures <- err:
+			default:
+			}
+		})
+	}()
+	t.Cleanup(func() {
+		stopSession()
+		select {
+		case <-workerDone:
+		case <-time.After(3 * time.Second):
+			t.Errorf("readNetwork worker did not exit")
+		}
+	})
+
+	// Hold plane.mu so the inbound worker receives the newer normal frame
+	// from the mux and retains it while waiting to open it. Promotion then
+	// publishes the early batch coherently under the same lock.
+	func() {
+		plane.mu.Lock()
+		defer plane.mu.Unlock()
+
+		if err := injectRaw.WritePacket(t.Context(), normalFrame); err != nil {
+			t.Fatal(err)
+		}
+		waitForTestCondition(t, 3*time.Second, "normal inbound frame retained before promotion", func() bool {
+			return mux.DataQueueStats().HighWater >= 1 && len(mux.Data()) == 0
+		})
+		if err := plane.promoteLocked(
+			1, nextKeys.Peer(), time.Now().Add(time.Minute), time.Time{},
+			tlscontrol.Negotiation{}, sessionCtx.Done(), time.Now(),
+		); err != nil {
+			t.Fatal(err)
+		}
+		if plane.pendingKeyID != 0 || len(plane.early.frames) != 0 || len(plane.promoted) != 1 {
+			t.Fatalf("incoherent promotion state: pending=%d early=%d promoted=%d",
+				plane.pendingKeyID, len(plane.early.frames), len(plane.promoted))
+		}
+	}()
+
+	readPayload := func() string {
+		t.Helper()
+		readCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		select {
+		case packet := <-recorder.writes:
+			if len(packet) < 20 {
+				t.Fatalf("delivered packet too short: %d", len(packet))
+			}
+			return string(packet[20:])
+		case <-readCtx.Done():
+			t.Fatal("timed out waiting for forwarded payload")
+			return ""
+		}
+	}
+	firstPayload, secondPayload := "early-first", "newer-second"
+	if reorder {
+		firstPayload, secondPayload = "newer-second", "early-first"
+	}
+	if got := readPayload(); got != firstPayload {
+		t.Fatalf("first delivered payload = %q, want %q", got, firstPayload)
+	}
+	if got := readPayload(); got != secondPayload {
+		t.Fatalf("second delivered payload = %q, want %q", got, secondPayload)
+	}
+
+	for _, frame := range [][]byte{firstFrame, secondFrame, thirdFrame} {
+		if err := injectRaw.WritePacket(t.Context(), bytes.Clone(frame)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := readPayload(); got != "after-replay" {
+		t.Fatalf("payload after replay frames = %q, want after-replay", got)
+	}
+	stopSession()
+	select {
+	case <-workerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("readNetwork worker did not exit")
+	}
+	select {
+	case err := <-failures:
+		t.Fatalf("readNetwork failed: %v", err)
+	default:
+	}
+	select {
+	case extra := <-recorder.writes:
+		t.Fatalf("duplicate payload delivered: %q", string(extra[min(20, len(extra)):]))
+	default:
 	}
 }
 
@@ -326,13 +628,18 @@ func TestBlockedTLSServerClosesCleanlyAtKM2AndPush(t *testing.T) {
 	}
 }
 
-func TestServerClosesOnMatchedSoftResetWithoutRekey(t *testing.T) {
+func TestServerTerminatesStalledSoftResetSessionWithoutClosingServer(t *testing.T) {
 	pki := testPKI(t)
 	for _, network := range []string{"tcp", "udp"} {
 		t.Run(network, func(t *testing.T) {
 			server, port, device, serverApp := startTestServer(t, network, testServerConfig(t, pki))
+			server.candidateTimeout = 250 * time.Millisecond
+			exits := make(chan sessionExit, 1)
+			server.sessionDone = func(exit sessionExit) { exits <- exit }
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- server.Start(t.Context(), device) }()
+			go func() { done <- server.Start(ctx, device) }()
 			client := dialRawClient(t, network, port, pki)
 			defer client.close()
 			client.sendKeyMethodAndPush(t, network)
@@ -343,6 +650,8 @@ func TestServerClosesOnMatchedSoftResetWithoutRekey(t *testing.T) {
 				t.Fatal(err)
 			}
 			readCancel()
+			// Start a soft-reset rekey on key ID 1 without completing TLS:
+			// the stalled rekey must time out and terminate only that session.
 			packet := wire.ControlPacket{
 				Header: wire.Header{Opcode: wire.SoftReset, KeyID: 1},
 				Sender: client.local, ID: 0,
@@ -359,12 +668,22 @@ func TestServerClosesOnMatchedSoftResetWithoutRekey(t *testing.T) {
 				t.Fatal(err)
 			}
 			select {
-			case err := <-done:
-				if !errors.Is(err, ErrRekeyUnsupported) {
-					t.Fatalf("soft reset result = %v", err)
+			case exit := <-exits:
+				if !errors.Is(exit.Err, context.DeadlineExceeded) {
+					t.Fatalf("stalled soft reset session error = %v", exit.Err)
 				}
 			case <-time.After(3 * time.Second):
-				t.Fatal("server did not reject soft reset")
+				t.Fatal("server did not terminate stalled soft-reset session")
+			}
+			// Server stays alive and releases the lease until explicit shutdown.
+			select {
+			case err := <-done:
+				t.Fatalf("server terminated prematurely: %v", err)
+			default:
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
 			}
 		})
 	}
@@ -489,13 +808,17 @@ func TestStalledWriteTimesOutAndDeadPeerExpiresUnderBackpressure(t *testing.T) {
 			server.writeDeadline = tc.writeDeadline
 			server.pingTimeout = tc.pingTimeout
 			server.pingInterval = 10 * time.Second
+			exits := make(chan sessionExit, 1)
+			server.sessionDone = func(exit sessionExit) { exits <- exit }
 			deviceRaw, serverApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
 			defer deviceRaw.Close()
 			defer serverApp.Close()
 			device := &countedTunnel{PacketConn: deviceRaw}
 			t.Cleanup(func() { server.Close() })
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			done := make(chan error, 1)
-			go func() { done <- server.Start(t.Context(), device) }()
+			go func() { done <- server.Start(ctx, device) }()
 			client := dialRawClient(t, "tcp", uint16(base.Addr().(*net.TCPAddr).Port), pki)
 			defer client.close()
 			client.sendKeyMethodAndPush(t, "tcp")
@@ -519,12 +842,22 @@ func TestStalledWriteTimesOutAndDeadPeerExpiresUnderBackpressure(t *testing.T) {
 				t.Fatal("server write did not reach the stalled connection")
 			}
 			select {
-			case err := <-done:
-				if !errors.Is(err, tc.want) {
-					t.Fatalf("server terminal = %v, want %v", err, tc.want)
+			case exit := <-exits:
+				if !errors.Is(exit.Err, tc.want) {
+					t.Fatalf("session terminal = %v, want %v", exit.Err, tc.want)
 				}
 			case <-time.After(3 * time.Second):
-				t.Fatal("server did not terminate under blocked write")
+				t.Fatal("session did not terminate under blocked write")
+			}
+			// One stalled session must not bring down the server.
+			select {
+			case err := <-done:
+				t.Fatalf("server terminated for one stalled session: %v", err)
+			default:
+			}
+			cancel()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Fatalf("server shutdown = %v", err)
 			}
 			if device.closes.Load() != 0 {
 				t.Fatal("server closed borrowed tunnel")
@@ -785,9 +1118,11 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 
 		t.Run("live_parent_peer_timeout/"+network, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
+			exits := make(chan sessionExit, 1)
 			server, port, device, app, done, joined := startSessionServer(t, network, testServerConfig(t, pki), ctx, cancel, func(s *Server) {
 				s.pingTimeout = time.Second
 				s.pingInterval = 10 * time.Second
+				s.sessionDone = func(exit sessionExit) { exits <- exit }
 			})
 			raw := dialRawClient(t, network, port, pki)
 			defer raw.close()
@@ -800,8 +1135,17 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 				t.Fatal(err)
 			}
 			readCancel()
-			awaitTerminal(t, server, done, joined, ErrPeerTimeout)
+			select {
+			case exit := <-exits:
+				if !errors.Is(exit.Err, ErrPeerTimeout) {
+					t.Fatalf("dead-peer session exit = %v, want ErrPeerTimeout", exit.Err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("session did not report ErrPeerTimeout with live parent")
+			}
+			// Persistent server remains live until explicitly canceled.
 			cancel()
+			awaitTerminal(t, server, done, joined, context.Canceled)
 			if device.closes.Load() != 0 {
 				t.Fatal("server closed borrowed tunnel")
 			}
@@ -810,7 +1154,10 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 
 	t.Run("live_parent_peer_eof/tcp", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
-		server, port, device, app, done, joined := startSessionServer(t, "tcp", testServerConfig(t, pki), ctx, cancel, nil)
+		exits := make(chan sessionExit, 1)
+		server, port, device, app, done, joined := startSessionServer(t, "tcp", testServerConfig(t, pki), ctx, cancel, func(s *Server) {
+			s.sessionDone = func(exit sessionExit) { exits <- exit }
+		})
 		raw := dialRawClient(t, "tcp", port, pki)
 		raw.sendKeyMethodAndPush(t, "tcp")
 		raw.sendPacket(t, ipv4Packet("10.49.0.2", "10.49.0.1", []byte("bye")))
@@ -823,8 +1170,16 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 		}
 		readCancel()
 		raw.close()
-		awaitTerminal(t, server, done, joined, control.ErrTransport)
+		select {
+		case exit := <-exits:
+			if !errors.Is(exit.Err, control.ErrTransport) {
+				t.Fatalf("peer EOF session exit = %v, want control.ErrTransport", exit.Err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("session did not report control.ErrTransport on peer EOF")
+		}
 		cancel()
+		awaitTerminal(t, server, done, joined, context.Canceled)
 		if device.closes.Load() != 0 {
 			t.Fatal("server closed borrowed tunnel")
 		}
@@ -843,11 +1198,15 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 				accepted <- conn
 			}
 		}()
-		srv, err := NewTCP(testServerConfig(t, pki), newCountedListener(t))
+		cfg := testServerConfig(t, pki)
+		cfg.RekeyInterval = -1
+		srv, err := NewTCP(cfg, newCountedListener(t))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer srv.Close()
+		exits := make(chan sessionExit, 1)
+		srv.sessionDone = func(exit sessionExit) { exits <- exit }
 		rawClientDone := make(chan *rawClient, 1)
 		go func() {
 			c := dialRawClient(t, "tcp", uint16(listener.Addr().(*net.TCPAddr).Port), pki)
@@ -875,7 +1234,7 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		keys.PacketLimit = 1024
+		keys.PacketLimit = 1
 		limited, err := data.NewChannel(session.info.PeerID, false, keys)
 		if err != nil {
 			t.Fatal(err)
@@ -885,18 +1244,27 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 		defer deviceRaw.Close()
 		defer app.Close()
 		device := &countedTunnel{PacketConn: deviceRaw}
-		done := make(chan error, 1)
-		go func() { done <- runServerSession(t.Context(), device, session) }()
-		if err := app.WritePacket(t.Context(), ipv4Packet("10.49.0.1", "10.49.0.2", []byte("limit"))); err != nil {
-			t.Fatal(err)
-		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			srv.runSession(t.Context(), device, session)
+		}()
+		// Enqueue two packets directly to the session outbound channel so packet #2
+		// hits the hard key packet limit (PacketLimit == 1) before rekey completes.
+		session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("limit-1")))
+		session.enqueueOutbound(ipv4Packet("10.49.0.1", "10.49.0.2", []byte("limit-2")))
 		select {
-		case err := <-done:
-			if !errors.Is(err, data.ErrKeyLimit) {
-				t.Fatalf("runServerSession at key limit = %v, want data.ErrKeyLimit", err)
+		case exit := <-exits:
+			if !errors.Is(exit.Err, data.ErrKeyLimit) {
+				t.Fatalf("runSession at key limit = %v, want data.ErrKeyLimit", exit.Err)
 			}
 		case <-time.After(3 * time.Second):
-			t.Fatal("runServerSession did not return data.ErrKeyLimit")
+			t.Fatal("runSession did not return data.ErrKeyLimit")
+		}
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("runSession goroutine did not exit")
 		}
 		if device.closes.Load() != 0 {
 			t.Fatal("server closed borrowed tunnel")

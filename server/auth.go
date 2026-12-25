@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 )
@@ -18,6 +19,20 @@ const (
 	PasswordOnly
 )
 
+// DuplicatePolicy controls whether multiple concurrent sessions may share the
+// same authenticated UserID. The zero value rejects duplicate sessions.
+type DuplicatePolicy uint8
+
+const (
+	DuplicateReject DuplicatePolicy = iota
+	DuplicateAllow
+)
+
+// ErrDuplicateIdentity reports that an authenticated candidate's UserID is
+// already active under DuplicateReject. On the wire the peer receives only a
+// generic AUTH_FAILED message.
+var ErrDuplicateIdentity = errors.New("OpenVPN server duplicate authenticated identity")
+
 // AuthRequest is the bounded handshake request passed to Authenticator.
 // Password is borrowed only for the duration of the call and must not be
 // retained or logged. CertificateFingerprint is the SHA-256 of the verified
@@ -31,15 +46,16 @@ type AuthRequest struct {
 
 // Authenticator authorizes one validated inbound candidate and returns an
 // opaque stable account ID. The caller owns account lookup, credential checks
-// and disabled/expiry/quota policy. The callback runs synchronously on Start's
-// admission path, must honor context cancellation, must return promptly, and
-// must not call Close or another blocking lifecycle method on the same Server
-// from inside the callback. Arbitrary error text and panic payloads are
+// and disabled/expiry/quota policy. The callback may be invoked concurrently
+// across independent initial and soft-reset rekey handshakes and must be
+// concurrency-safe; it must honor context cancellation, must return promptly,
+// and must not call Close or another blocking lifecycle method on the same
+// Server from inside the callback. Arbitrary error text and panic payloads are
 // redacted; the callback must not retain or log Password.
 type Authenticator func(context.Context, AuthRequest) (userID string, err error)
 
 func serverAuthConfig(cfg Config) (tlscontrol.ServerAuthMode, tls.ClientAuthType, tlscontrol.ServerAuthenticator, error) {
-	if cfg.AuthMode > PasswordOnly {
+	if cfg.AuthMode > PasswordOnly || cfg.DuplicatePolicy > DuplicateAllow {
 		return 0, 0, nil, ErrConfig
 	}
 	hasRoots := cfg.ClientCAs != nil && len(cfg.ClientCAs.Subjects()) != 0

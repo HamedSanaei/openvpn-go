@@ -206,7 +206,7 @@ type codec struct {
 
 func newCodec(p Protection, timestamp uint32) codec {
 	c := codec{Protection: p, timestamp: timestamp}
-	if p.mode == TLSCryptV2 {
+	if p.mode == TLSCryptV2 && len(p.wrapped) != 0 {
 		c.counter = earlyCounter
 	}
 	return c
@@ -259,6 +259,20 @@ func (c *codec) seal(packet wire.ControlPacket) ([]byte, error) {
 }
 
 func (c *codec) open(packet []byte) (wire.ControlPacket, uint32, uint32, error) {
+	if c.mode == TLSCryptV2 && len(c.wrapped) == 0 && len(packet) >= wire.PrefixSize {
+		op := wire.Opcode(packet[0] >> 3)
+		if op == wire.ClientV3 || op == wire.WrappedKey {
+			var err error
+			packet, _, err = splitWrappedKey(packet)
+			if err != nil {
+				return wire.ControlPacket{}, 0, 0, err
+			}
+		}
+	}
+	return c.openCore(packet)
+}
+
+func (c *codec) openCore(packet []byte) (wire.ControlPacket, uint32, uint32, error) {
 	if len(packet) <= wire.PrefixSize+c.overhead() {
 		return wire.ControlPacket{}, 0, 0, wire.ErrPacket
 	}

@@ -163,37 +163,46 @@ support; inner IPv6 was not qualified on this lab.
 This is scoped qualification, not full Access Server certification.
 [Detailed evidence, reproduction and remaining modes](ACCESS_SERVER.md).
 
-## Experimental native server slice (A02)
+## Experimental native server slices (A02–A06)
 
-The `server` package provides one bounded, mutually authenticated TLS-mode
-IPv4 subnet session per instance over a caller-owned TCP listener or UDP
-socket. It uses plain outer control framing, key method 2 with TLS exporter
-keys, DATA_V2, fixed 1500-byte MTU, fixed keymethod/push timers (10/60 s),
-an 8-second pending-candidate handshake cap inside the 15-second global
-admission window (with a bounded 250 ms TLS-alert flush on rejected candidates)
-and a fixed client address. Historical A02 certificate-only wording: that slice intentionally rejected
-tls-auth, tls-crypt, tls-crypt-v2, classic key method 2, DATA_V1, compression,
-epoch, password authentication, IPv6 tunnel addresses and floating; a matched
-soft-reset/rekey closes the session. A03 below adds the explicit opt-in
-authentication modes. Because plain outer control does not cryptographically
-authenticate soft resets, this check only matches session IDs (experimental
-A02; broader protection belongs to #234/#235). No production or multi-client
-claim is made.
+The `server` package provides a bounded, multi-client TLS-mode OpenVPN server
+over a caller-owned TCP listener or UDP socket (experimental; production
+qualification and roadmap slices #236+ remain separate).
 
-A03 adds opt-in inbound authentication modes through `Config.AuthMode` and
-`Config.Authenticate`: certificate-only (zero value), certificate+password,
-optional certificate+password, and password-only. The callback runs synchronously on admission, receives a
-borrowed password slice (cleared immediately after authorization), verified-
-certificate presence/fingerprint and the candidate context, and returns an
-opaque stable user ID; it must honor context and must not call Close/lifecycle
-methods on the same server. Arbitrary backend errors and panics are redacted
-to generic `AUTH_FAILED` after the required key-method response. Certificate modes require explicit roots and support
-additive leaf pins, complete signed CRL snapshots and optional explicit
-client-purpose checks; policy is snapshotted at construction, checked at
-handshake time, and not hot-reloaded. Certificate-only without a callback
-derives a stable `cert:<leaf-der-sha256>` ID; callbacks can deliberately map
-renewed certificates to the same account. A single Server still admits one
-session; duplicate-session policy and accounting remain #235/#238.
+**Deliberate lifecycle evolution from A02/A03 to A04–A06:**
+- `Server.Start` now runs persistently until parent `ctx` cancellation,
+  `Server.Close()`, or an unrecoverable transport/tunnel error instead of
+  returning when the first session exits.
+- The historical A02 15-second global one-shot admission window is replaced by
+  bounded persistent admission: each candidate handshake and rekey retains a
+  bounded per-candidate timeout (default 8 s), finite pending handshakes
+  (`MaxPending`), global pre-verification UDP crypto rate limiting, and
+  stateless UDP cookies (`CookieAuto`/`CookieForced`).
+- Fixed-address configuration (`ClientIP`/`ClientIPv6`) preserves a single
+  usable slot (`MaxSessions` defaults to 1; explicit `MaxSessions` exceeding
+  allocatable pool slots fails closed with `ErrConfig`).
+- `TunnelMTU` is capped by the fixed transport frame budget
+  (`transport.DefaultPacketSize - data.Overhead` = 16360; min 68 IPv4 / 1280
+  IPv6).
+- `Config.Authenticate` may be called concurrently across independent initial
+  and soft-reset rekey handshakes and must be concurrency-safe; the borrowed
+  `tunnel.PacketConn` must honor context cancellation (a stalled shared host
+  tunnel device is a shared resource limitation).
+
+**Historical A02/A03 baseline:** A02 introduced a single-session plain-control
+IPv4 subnet slice with 1500-byte MTU and matched-soft-reset disconnect. A03
+added opt-in inbound authentication modes (`CertificateOnly`,
+`CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`),
+additive leaf pins, construction-time CRL snapshots, optional explicit
+client-purpose checks, and bounded `AUTH_FAILED` flush/peer-close handling
+(250 ms budget, 4096-byte discard). A04–A06 extend this baseline with dynamic
+IPv4/IPv6 pools (`subnet`, `net30`, `p2p`, dual-stack), `tls-auth`/`tls-crypt`/
+`tls-crypt-v2` + stateless cookies, duplicate-identity policy
+(`DuplicateReject`/`DuplicateAllow`), immutable rekey identity continuity, and
+independent multi-client keepalive/rekey/rollover. Classic key method 2,
+DATA_V1, compression, epoch, UDP floating (#239), continuous CRL reload,
+accounting/disconnect APIs (#238), and production capacity qualification remain
+excluded.
 
 Local tests exercise constructor validation, exactly-once ownership, Close
 before/during Start, canceled admission, stalled TCP, pending UDP, failed TLS
@@ -231,19 +240,71 @@ outbound Go client to pinned stock-server regressions passed under `-race`
 for 2.6.23 (`Control/Data/DataRekey/TLSAuthVariants/NegotiationPolicy`, 31.10s)
 and 2.7.9 (including `Community27EpochPolicy`, 26.05s).
 
+On 2026-12-25 in the same isolated `unshare --net` Ubuntu x86_64 namespace on
+verified code commit `ad9537dc5a64fa853906a2dd389f1f4aef41d09d` with Go
+1.26.11 and `-race`, the combined inbound (`TestNativeServerOpenVPN*`) and
+outbound Go client regression suite passed against both pinned Community
+peers. The table uses counts and durations from the rerun on
+`b521895a806f31cba8ce044780cabff6c0d279d0` (documentation-only over that
+code):
+
+| Peer | Executable SHA-256 | Inbound leaf scenarios | Outbound leaf scenarios | Top-level suites | PASS log lines | Result |
+|---|---|---|---|---|---|---|
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | 58/58 pass (6/6 suites) | 170/170 pass (8/8 suites) | 14/14 pass | 244 PASS, 0 FAIL, 0 SKIP | PASS in 90.40s. |
+| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | 58/58 pass (6/6 suites) | 168/168 applicable pass (7/7 applicable suites; 1 version-gated skip) | 13/13 applicable pass; 1 skip | 241 PASS, 0 FAIL, 1 SKIP | Applicable suites PASS in 99.38s. |
+
+An earlier execution on code head `ad9537dc5a64fa853906a2dd389f1f4aef41d09d`
+took 91.20s for 2.7.9 and 97.85s for 2.6.23; the rerun on
+`b521895a806f31cba8ce044780cabff6c0d279d0` produced the same counts in 90.40s
+and 99.38s. Counts are separated as follows: top-level suites are the
+`go test -run` test functions; leaf scenarios are tests with no child
+subtests, each counted once; PASS log lines additionally include parent group
+lines emitted after their children pass. A skipped test is never counted as
+passed.
+
+Inbound coverage is 58/58 leaf scenarios across 6/6 suites: 12/12 cert-only
+transport/TLS/cipher combinations, 2/2 untrusted-client rejections, 16/16
+positive and 6/6 negative auth-mode cases, 4/4 pin/CRL policy denials, 10/10
+outer control protection and forced-cookie modes (UDP/TCP ×
+`plain`+`CookieForced`, `tls-auth`, `tls-crypt`, `tls-crypt-v2` non-cookie,
+`tls-crypt-v2`+`CookieForced`), and 8/8 pool/topology/rekey leaf cases
+(concurrent dual-stack dynamic pool verifying parsed `PUSH_REPLY`
+addresses/topology with bidirectional IPv4 and IPv6 payloads, disconnect
+isolation and lease reuse; IPv6-only dynamic pool with bidirectional IPv6
+payload; `net30` and `p2p` topologies with parsed push configuration; UDP/TCP
+peer-initiated `--reneg-sec 2` and UDP server-initiated `tls-crypt` in-session
+data-channel rekey with strictly one `Initialization Sequence Completed` and
+bidirectional traffic before/after; and rekey identity-mismatch
+`AUTH_FAILED` teardown).
+
+Outbound coverage on 2.7.9 is 170/170 leaf scenarios across 8/8 suites:
+`TestControlOpenVPN26` (25 leaf scenarios; 27 PASS log lines including its
+top-level and parent `authentication` group line),
+`TestDataOpenVPN26` (120), `TestDataIPv6OpenVPN26` (1),
+`TestDataRekeyOpenVPN26` (2), `TestTLSAuthVariantsOpenVPN26` (8),
+`TestNegotiationPolicyOpenVPN26` (5 leaf scenarios; 7 PASS log lines including
+its top-level and parent `optional_transport_hints` group line),
+`TestNativeUDPFrameLimitInAuthenticatedMTU` (7), and
+`TestCommunity27EpochPolicy` (2). The earlier per-suite listing of 23 for
+`TestControlOpenVPN26` and 4 for `TestNegotiationPolicyOpenVPN26` counted
+4-space result lines (including the parent group lines and omitting deeper
+nested leaf cases); the leaf totals reconcile to 170 as listed here. On
+2.6.23 the same 7 applicable outbound suites pass 168/168 applicable leaf
+scenarios; `TestCommunity27EpochPolicy` is a single version-gated SKIP leaf
+requiring 2.7.9 and is not counted as a 2.6.23 pass, so the 2.6.23 log has
+241 PASS lines and 1 SKIP line. `TestLegacyCommunityAEADPolicy` also reports
+SKIP on this host because the pinned OpenVPN 2.4.12/2.5.11 reference binaries
+are not installed; it is not counted as a pass. Focused P2 corrections on
+this code add deterministic TCP/UDP early-rekey ordering and replay checks,
+genuine sealed client-reset and wrapped-key admission fixtures, bounded
+token-bucket and IP-table isolation checks, and race-clean supervisor/
+rekey-denial lifecycle coverage.
+
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
-with a manually configured disposable TUN address; epoch, rekey and production
-server policies are excluded by A02. A skipped run is not evidence of
-interoperability. Outbound Go client to pinned stock-server regression on the
-same production code passed under the race detector for 2.6.23
-(`TestControlOpenVPN26`, `TestDataOpenVPN26`, `TestDataRekeyOpenVPN26`, 32.22s)
-and 2.7.9 (the same three plus `TestTLSAuthVariantsOpenVPN26`,
-`TestNegotiationPolicyOpenVPN26` and `TestCommunity27EpochPolicy`, 27.73s).
-The bounded candidate regression and rejected-TLS-candidate availability tests
-passed repeated focused runs on the final head (20/20 no-CGO and 5/5 race for
-rejected candidate sequences, including the abandoned-candidate regression;
-an earlier 30/30 no-CGO and 10/10 race repeat of the rejected-candidate test
-also passed before the alert-flush change).
+with disposable TUN addresses configured from parsed, verified `PUSH_REPLY`
+assignments; epoch, UDP floating (#239), accounting/disconnect APIs (#238) and
+production server qualification (#236+) remain outside this slice. A skipped
+run is not evidence of interoperability.
 
 ## Evidence records
 
