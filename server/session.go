@@ -103,6 +103,13 @@ func runServerSession(ctx context.Context, packets tunnel.PacketConn, session *s
 	}
 
 shutdown:
+	// If the server run context was already canceled (parent cancellation,
+	// parent deadline, or explicit Close), preserve that shutdown cause over
+	// teardown-induced transport errors emitted concurrently by sibling
+	// cancel listeners (such as the UDP dispatcher context or owned-socket
+	// close). While ctx remains live, worker failures (ErrPeerTimeout,
+	// ErrRekeyUnsupported, data.ErrKeyLimit, control.ErrTransport, etc.) are
+	// returned unmodified.
 	terminal := context.Cause(sessionCtx)
 	if ctx.Err() != nil {
 		terminal = context.Cause(ctx)

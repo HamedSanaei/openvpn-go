@@ -185,7 +185,7 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 			if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
 				return nil, ctxError(ctx, err)
 			}
-			if err := rejectServerAuth(ctx, conn, stream); err != nil {
+			if err := rejectServerAuth(ctx, conn, reader, stream); err != nil {
 				return nil, err
 			}
 		}

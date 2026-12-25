@@ -636,3 +636,270 @@ func TestBlockedBorrowedTunnelReadAndWriteClosePromptly(t *testing.T) {
 		})
 	}
 }
+
+type manualDeadlineContext struct {
+	context.Context
+	mu       sync.Mutex
+	done     chan struct{}
+	err      error
+	deadline time.Time
+}
+
+func newManualDeadlineContext(parent context.Context) *manualDeadlineContext {
+	ctx := &manualDeadlineContext{Context: parent, done: make(chan struct{})}
+	stop := context.AfterFunc(parent, func() {
+		ctx.finish(parent.Err(), time.Time{})
+	})
+	go func() {
+		<-ctx.done
+		stop()
+	}()
+	return ctx
+}
+
+func (c *manualDeadlineContext) finish(err error, deadline time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return
+	}
+	c.err = err
+	c.deadline = deadline
+	close(c.done)
+}
+
+func (c *manualDeadlineContext) expire() {
+	c.finish(context.DeadlineExceeded, time.Now())
+}
+
+func (c *manualDeadlineContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.deadline.IsZero() {
+		return c.deadline, true
+	}
+	return c.Context.Deadline()
+}
+
+func (c *manualDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func TestEstablishedSessionShutdownCauses(t *testing.T) {
+	pki := testPKI(t)
+	startSessionServer := func(t *testing.T, network string, cfg Config, ctx context.Context, stopParent func(), edit func(*Server)) (*Server, uint16, *countedTunnel, tunnel.PacketConn, <-chan error, *atomic.Bool) {
+		t.Helper()
+		server, port := authTestServer(t, network, cfg)
+		if edit != nil {
+			edit(server)
+		}
+		deviceRaw, app := testkit.PacketPipe(8, transport.DefaultPacketSize)
+		t.Cleanup(func() {
+			_ = deviceRaw.Close()
+			_ = app.Close()
+		})
+		device := &countedTunnel{PacketConn: deviceRaw}
+		done := make(chan error, 1)
+		go func() { done <- server.Start(ctx, device) }()
+		var joined atomic.Bool
+		t.Cleanup(func() {
+			if !joined.CompareAndSwap(false, true) {
+				return
+			}
+			if stopParent != nil {
+				stopParent()
+			}
+			select {
+			case err := <-done:
+				if err == nil {
+					t.Errorf("server Start returned nil during cleanup")
+				}
+				if closeErr := server.Close(); closeErr != nil {
+					t.Errorf("server Close during cleanup: %v", closeErr)
+				}
+			case <-time.After(5 * time.Second):
+				t.Errorf("server Start did not finish during cleanup")
+			}
+		})
+		return server, port, device, app, done, &joined
+	}
+	awaitTerminal := func(t *testing.T, server *Server, done <-chan error, joined *atomic.Bool, want error) {
+		t.Helper()
+		joined.Store(true)
+		select {
+		case err := <-done:
+			if !errors.Is(err, want) {
+				t.Fatalf("server terminal = %v, want %v", err, want)
+			}
+			if closeErr := server.Close(); closeErr != nil {
+				t.Fatalf("server Close: %v", closeErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("server Start did not finish within 5s (want %v)", want)
+		}
+	}
+
+	for _, network := range []string{"tcp", "udp"} {
+		t.Run("close/"+network, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			server, port, device, app, done, joined := startSessionServer(t, network, testServerConfig(t, pki), ctx, cancel, nil)
+			stopClient := connectAndCheckPayload(t, testClientConfig(pki, network, port), app)
+			if err := server.Close(); err != nil {
+				t.Fatal(err)
+			}
+			awaitTerminal(t, server, done, joined, ErrClosed)
+			stopClient()
+			cancel()
+			if device.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+
+		t.Run("parent_cancel/"+network, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			server, port, device, app, done, joined := startSessionServer(t, network, testServerConfig(t, pki), ctx, cancel, nil)
+			stopClient := connectAndCheckPayload(t, testClientConfig(pki, network, port), app)
+			cancel()
+			awaitTerminal(t, server, done, joined, context.Canceled)
+			stopClient()
+			if device.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+
+		t.Run("parent_deadline/"+network, func(t *testing.T) {
+			parent := newManualDeadlineContext(t.Context())
+			server, port, device, app, done, joined := startSessionServer(t, network, testServerConfig(t, pki), parent, parent.expire, nil)
+			stopClient := connectAndCheckPayload(t, testClientConfig(pki, network, port), app)
+			parent.expire()
+			awaitTerminal(t, server, done, joined, context.DeadlineExceeded)
+			stopClient()
+			if device.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+
+		t.Run("live_parent_peer_timeout/"+network, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			server, port, device, app, done, joined := startSessionServer(t, network, testServerConfig(t, pki), ctx, cancel, func(s *Server) {
+				s.pingTimeout = time.Second
+				s.pingInterval = 10 * time.Second
+			})
+			raw := dialRawClient(t, network, port, pki)
+			defer raw.close()
+			raw.sendKeyMethodAndPush(t, network)
+			raw.sendPacket(t, ipv4Packet("10.49.0.2", "10.49.0.1", []byte("alive")))
+			readCtx, readCancel := context.WithTimeout(t.Context(), 2*time.Second)
+			buf := make([]byte, 2048)
+			if _, err := app.ReadPacket(readCtx, buf); err != nil {
+				readCancel()
+				t.Fatal(err)
+			}
+			readCancel()
+			awaitTerminal(t, server, done, joined, ErrPeerTimeout)
+			cancel()
+			if device.closes.Load() != 0 {
+				t.Fatal("server closed borrowed tunnel")
+			}
+		})
+	}
+
+	t.Run("live_parent_peer_eof/tcp", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		server, port, device, app, done, joined := startSessionServer(t, "tcp", testServerConfig(t, pki), ctx, cancel, nil)
+		raw := dialRawClient(t, "tcp", port, pki)
+		raw.sendKeyMethodAndPush(t, "tcp")
+		raw.sendPacket(t, ipv4Packet("10.49.0.2", "10.49.0.1", []byte("bye")))
+		readCtx, readCancel := context.WithTimeout(t.Context(), 2*time.Second)
+		buf := make([]byte, 2048)
+		if _, err := app.ReadPacket(readCtx, buf); err != nil {
+			readCancel()
+			raw.close()
+			t.Fatal(err)
+		}
+		readCancel()
+		raw.close()
+		awaitTerminal(t, server, done, joined, control.ErrTransport)
+		cancel()
+		if device.closes.Load() != 0 {
+			t.Fatal("server closed borrowed tunnel")
+		}
+	})
+
+	t.Run("live_parent_key_limit", func(t *testing.T) {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			conn, acceptErr := listener.Accept()
+			if acceptErr == nil {
+				accepted <- conn
+			}
+		}()
+		srv, err := NewTCP(testServerConfig(t, pki), newCountedListener(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer srv.Close()
+		rawClientDone := make(chan *rawClient, 1)
+		go func() {
+			c := dialRawClient(t, "tcp", uint16(listener.Addr().(*net.TCPAddr).Port), pki)
+			c.sendKeyMethodAndPush(t, "tcp")
+			rawClientDone <- c
+		}()
+		var serverConn net.Conn
+		select {
+		case serverConn = <-accepted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("did not accept key-limit test connection")
+		}
+		session, err := srv.handshakeTCP(t.Context(), serverConn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw *rawClient
+		select {
+		case raw = <-rawClientDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("raw client did not complete handshake")
+		}
+		defer raw.close()
+		keys, err := session.link.DataKeys()
+		if err != nil {
+			t.Fatal(err)
+		}
+		keys.PacketLimit = 1024
+		limited, err := data.NewChannel(session.info.PeerID, false, keys)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session.channel = limited
+		deviceRaw, app := testkit.PacketPipe(8, transport.DefaultPacketSize)
+		defer deviceRaw.Close()
+		defer app.Close()
+		device := &countedTunnel{PacketConn: deviceRaw}
+		done := make(chan error, 1)
+		go func() { done <- runServerSession(t.Context(), device, session) }()
+		if err := app.WritePacket(t.Context(), ipv4Packet("10.49.0.1", "10.49.0.2", []byte("limit"))); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, data.ErrKeyLimit) {
+				t.Fatalf("runServerSession at key limit = %v, want data.ErrKeyLimit", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("runServerSession did not return data.ErrKeyLimit")
+		}
+		if device.closes.Load() != 0 {
+			t.Fatal("server closed borrowed tunnel")
+		}
+	})
+}
