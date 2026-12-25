@@ -231,6 +231,19 @@ outbound Go client to pinned stock-server regressions passed under `-race`
 for 2.6.23 (`Control/Data/DataRekey/TLSAuthVariants/NegotiationPolicy`, 31.10s)
 and 2.7.9 (including `Community27EpochPolicy`, 26.05s).
 
+On 2026-12-25 in the same isolated `unshare --net` Ubuntu x86_64 namespace
+against pinned OpenVPN Community 2.6.23 (SHA-256
+`5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481`, Go 1.26.11,
+`-race`), the expanded native server suite (`TestNativeServerOpenVPN*`) passed
+all 53 subtests in 55.61s: 12/12 cert-only combos, 2/2 untrusted-client
+rejections, 16/16 positive and 6/6 negative auth-mode cases, 4/4 pin/CRL
+policy denials, 10/10 outer control protection and forced-cookie modes
+(UDP/TCP × `plain`+`CookieForced`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`
+non-cookie, `tls-crypt-v2`+`CookieForced`), concurrent multi-client dynamic
+pool with dual-stack IPv4/IPv6 push and isolation across peer disconnect, and
+UDP/TCP official-client `--reneg-sec 2` soft-reset rekey with bidirectional
+payloads before and after rekey.
+
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with a manually configured disposable TUN address; epoch, rekey and production
 server policies are excluded by A02. A skipped run is not evidence of
