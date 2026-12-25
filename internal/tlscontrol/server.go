@@ -34,8 +34,15 @@ const (
 	serverAlertFlushTimeout = 250 * time.Millisecond
 )
 
-// ServerOptions selects the fixed A02 tunnel parameters and authenticated
-// capabilities published after the key-method exchange.
+// ServerAssignment carries the unique peer ID and tunnel configuration
+// allocated for one authorized inbound session.
+type ServerAssignment struct {
+	PeerID uint32
+	Tunnel tunnel.Configuration
+}
+
+// ServerOptions selects the tunnel parameters, authentication policy and
+// optional admission callback published after the key-method exchange.
 type ServerOptions struct {
 	TLS          *tls.Config
 	Network      string
@@ -43,11 +50,16 @@ type ServerOptions struct {
 	ClientIP     netip.Addr
 	Prefix       netip.Prefix
 	PeerID       uint32
+	Tunnel       tunnel.Configuration
 	TunnelMTU    int
 	PingInterval time.Duration
 	PingTimeout  time.Duration
 	AuthMode     ServerAuthMode
 	Authenticate ServerAuthenticator
+	// Admit optionally reserves the authenticated identity, unique peer ID
+	// and tunnel addresses after authorization succeeds and before KM2/PUSH
+	// replies are written. If EstablishServer fails afterward, release is run.
+	Admit func(ServerIdentity) (ServerAssignment, func(), error)
 }
 
 // ServerTLSConfig validates and snapshots the server identity and explicit
@@ -165,7 +177,7 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 
 	reader := bufio.NewReaderSize(conn, 4096)
 	observability.Enter(ctx, observability.PhaseKeyMethodRead)
-	request, err := readServerKeyRequest(ctx, reader)
+	request, err := readServerKeyRequestForCipher(ctx, reader, "")
 	if err != nil {
 		return nil, ctxError(ctx, err)
 	}
@@ -191,12 +203,46 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 		}
 		return nil, authErr
 	}
+
+	var assignment ServerAssignment
+	var release func()
+	committed := false
+	defer func() {
+		if !committed && release != nil {
+			release()
+		}
+	}()
+	if opts.Admit != nil {
+		var admitErr error
+		assignment, release, admitErr = opts.Admit(identity)
+		if admitErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if errors.Is(admitErr, ErrAuth) {
+				observability.Enter(ctx, observability.PhaseKeyMethodWrite)
+				if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
+					return nil, ctxError(ctx, err)
+				}
+				if err := rejectServerAuth(ctx, conn, stream); err != nil && !errors.Is(err, ErrAuth) {
+					return nil, err
+				}
+			}
+			return nil, admitErr
+		}
+	} else {
+		assignment = staticServerAssignment(opts)
+	}
+	if err := validateServerAssignment(assignment, opts.TunnelMTU); err != nil {
+		return nil, err
+	}
+
 	observability.Enter(ctx, observability.PhaseKeyMethodWrite)
 	if err := writeServerKeyMethod(conn, opts, cipher); err != nil {
 		return nil, ctxError(ctx, err)
 	}
 	observability.Enter(ctx, observability.PhasePush)
-	pushReply, err := buildServerPushReply(opts, cipher)
+	pushReply, err := buildServerPushReplyForAssignment(assignment, opts, cipher)
 	if err != nil {
 		return nil, err
 	}
@@ -210,28 +256,115 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 		return nil, err
 	}
 
+	mtu := effectiveServerMTU(opts.TunnelMTU, assignment.Tunnel.MTU)
+	assignedTunnel := assignment.Tunnel
+	assignedTunnel.MTU = uint16(mtu)
 	info := Negotiation{
 		Cipher:       cipher,
-		PeerID:       opts.PeerID,
+		PeerID:       assignment.PeerID,
 		DataV1:       false,
 		TLSVersion:   conn.ConnectionState().Version,
 		Derivation:   crypt.TLSExporter,
 		PingInterval: opts.PingInterval,
 		PingTimeout:  opts.PingTimeout,
-		Tunnel: tunnel.Configuration{
-			IPv4:        netip.PrefixFrom(opts.ClientIP, opts.Prefix.Bits()),
-			GatewayIPv4: opts.Gateway,
-			Topology:    tunnel.TopologySubnet,
-			MTU:         uint16(opts.TunnelMTU),
-		},
-		PacketMTU: opts.TunnelMTU,
+		Tunnel:       assignedTunnel,
+		PacketMTU:    mtu,
 	}
+	committed = true
 	return &ServerLink{
 		Info: info, Identity: identity, stream: stream, reader: reader, conn: conn, pushReply: pushReply,
 	}, nil
 }
 
-func validateServerOptions(opts ServerOptions) error {
+// EstablishServerRekey authenticates one server soft-reset generation over
+// stream, reverifies certificate policy and credentials, enforces immutable
+// account identity continuity against originalIdentity, and completes the
+// key-method exchange without PUSH.
+func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts ServerOptions, previous Negotiation, originalIdentity ServerIdentity) (_ *ServerLink, failure error) {
+	defer func() { failure = streamError(stream, failure) }()
+	if err := validateServerAuthAndTLS(opts); err != nil {
+		return nil, err
+	}
+	if previous.Cipher == "" || !validUserID(originalIdentity.UserID) {
+		return nil, ErrConfig
+	}
+	observability.Enter(ctx, observability.PhaseResetACK)
+	if err := stream.WaitReady(ctx); err != nil {
+		return nil, err
+	}
+	observability.Enter(ctx, observability.PhaseTLS)
+	conn := tls.Server(stream.Conn(), opts.TLS.Clone())
+	if err := conn.HandshakeContext(ctx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		flushCtx, cancel := context.WithTimeout(ctx, serverAlertFlushTimeout)
+		_ = stream.Drain(flushCtx)
+		cancel()
+		return nil, classifyServerTLS(err)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
+	} else if err := conn.SetDeadline(time.Time{}); err != nil {
+		return nil, err
+	}
+	done := make(chan struct{})
+	stopDeadline := context.AfterFunc(ctx, func() {
+		defer close(done)
+		conn.SetDeadline(time.Now())
+	})
+	defer func() {
+		if !stopDeadline() {
+			<-done
+		}
+		conn.SetDeadline(time.Time{})
+	}()
+
+	reader := bufio.NewReaderSize(conn, 4096)
+	observability.Enter(ctx, observability.PhaseKeyMethodRead)
+	request, err := readServerKeyRequestForCipher(ctx, reader, previous.Cipher)
+	if err != nil {
+		return nil, ctxError(ctx, err)
+	}
+	defer request.clear()
+	identity, authErr := authorizeServerRequest(ctx, conn, opts, request)
+	request.clear()
+	if authErr == nil && identity.UserID != originalIdentity.UserID {
+		authErr = ErrAuth
+	}
+	if authErr != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(authErr, ErrAuth) {
+			observability.Enter(ctx, observability.PhaseKeyMethodWrite)
+			if err := writeServerKeyMethod(conn, opts, previous.Cipher); err == nil {
+				_ = rejectServerAuth(ctx, conn, stream)
+			}
+		}
+		return nil, authErr
+	}
+	observability.Enter(ctx, observability.PhaseKeyMethodWrite)
+	if err := writeServerKeyMethod(conn, opts, previous.Cipher); err != nil {
+		return nil, ctxError(ctx, err)
+	}
+	observability.Enter(ctx, observability.PhaseRekeyDrain)
+	if err := stream.Drain(ctx); err != nil {
+		return nil, ctxError(ctx, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	info := previous
+	info.TLSVersion = conn.ConnectionState().Version
+	return &ServerLink{
+		Info: info, Identity: originalIdentity, stream: stream, reader: reader, conn: conn,
+	}, nil
+}
+
+func validateServerAuthAndTLS(opts ServerOptions) error {
 	if opts.TLS == nil || len(opts.TLS.Certificates) == 0 {
 		return ErrConfig
 	}
@@ -260,30 +393,106 @@ func validateServerOptions(opts ServerOptions) error {
 	if opts.Network != "udp" && opts.Network != "tcp" {
 		return ErrConfig
 	}
-	if !opts.Prefix.IsValid() || !opts.Prefix.Addr().Is4() || opts.Prefix.Addr().Is4In6() ||
-		opts.Prefix.Bits() < 1 || opts.Prefix.Bits() > 30 ||
-		!opts.Gateway.Is4() || opts.Gateway.Is4In6() || opts.Gateway.Zone() != "" ||
-		!opts.ClientIP.Is4() || opts.ClientIP.Is4In6() || opts.ClientIP.Zone() != "" {
-		return ErrConfig
-	}
-	network := opts.Prefix.Masked()
-	if !network.Contains(opts.Gateway) || !network.Contains(opts.ClientIP) || opts.Gateway == opts.ClientIP {
-		return ErrConfig
-	}
-	if !usableHost(opts.Gateway, opts.Prefix.Bits()) || !usableHost(opts.ClientIP, opts.Prefix.Bits()) {
-		return ErrConfig
-	}
 	mtu := opts.TunnelMTU
 	if mtu == 0 {
 		mtu = 1500
 	}
-	if mtu < 68 || mtu > 65535 || opts.PeerID >= 0xffffff {
+	if mtu < 68 || mtu > 65535 {
 		return ErrConfig
+	}
+	return nil
+}
+
+func validateServerOptions(opts ServerOptions) error {
+	if err := validateServerAuthAndTLS(opts); err != nil {
+		return err
 	}
 	if opts.PingInterval <= 0 || opts.PingTimeout <= 0 ||
 		opts.PingInterval%time.Second != 0 || opts.PingTimeout%time.Second != 0 ||
 		opts.PingInterval/time.Second > 65535 || opts.PingTimeout/time.Second > 65535 {
 		return ErrConfig
+	}
+	if opts.Admit != nil {
+		return nil
+	}
+	return validateServerAssignment(staticServerAssignment(opts), opts.TunnelMTU)
+}
+
+func staticServerAssignment(opts ServerOptions) ServerAssignment {
+	if opts.Tunnel.IPv4.IsValid() || opts.Tunnel.IPv6.IsValid() {
+		return ServerAssignment{PeerID: opts.PeerID, Tunnel: opts.Tunnel}
+	}
+	return ServerAssignment{
+		PeerID: opts.PeerID,
+		Tunnel: tunnel.Configuration{
+			IPv4:        netip.PrefixFrom(opts.ClientIP, opts.Prefix.Bits()),
+			GatewayIPv4: opts.Gateway,
+			Topology:    tunnel.TopologySubnet,
+			MTU:         uint16(opts.TunnelMTU),
+		},
+	}
+}
+
+func effectiveServerMTU(optMTU int, tunnelMTU uint16) int {
+	if tunnelMTU != 0 {
+		return int(tunnelMTU)
+	}
+	if optMTU != 0 {
+		return optMTU
+	}
+	return 1500
+}
+
+func validateServerAssignment(assignment ServerAssignment, optMTU int) error {
+	if assignment.PeerID >= 0xffffff {
+		return ErrConfig
+	}
+	t := assignment.Tunnel
+	if !t.IPv4.IsValid() && !t.IPv6.IsValid() {
+		return ErrConfig
+	}
+	mtu := effectiveServerMTU(optMTU, t.MTU)
+	if mtu < 68 || mtu > 65535 {
+		return ErrConfig
+	}
+	if t.IPv4.IsValid() {
+		top := t.Topology
+		if top == "" {
+			top = tunnel.TopologySubnet
+		}
+		clientIP := t.IPv4.Addr()
+		if !vpnAddress(clientIP, true) || !vpnAddress(t.GatewayIPv4, true) || clientIP == t.GatewayIPv4 {
+			return ErrConfig
+		}
+		switch top {
+		case tunnel.TopologySubnet:
+			bits := t.IPv4.Bits()
+			if bits < 1 || bits > 30 {
+				return ErrConfig
+			}
+			network := t.IPv4.Masked()
+			if !network.Contains(t.GatewayIPv4) || !usableHost(t.GatewayIPv4, bits) || !usableHost(clientIP, bits) {
+				return ErrConfig
+			}
+		case tunnel.TopologyNet30:
+			if t.IPv4.Bits() != 30 || !vpnAddress(t.IPv4Peer, true) || clientIP == t.IPv4Peer ||
+				!t.IPv4.Masked().Contains(t.IPv4Peer) || !usableHost(clientIP, 30) || !usableHost(t.IPv4Peer, 30) {
+				return ErrConfig
+			}
+		case tunnel.TopologyP2P:
+			if t.IPv4.Bits() != 32 || !vpnAddress(t.IPv4Peer, true) || clientIP == t.IPv4Peer {
+				return ErrConfig
+			}
+		default:
+			return ErrConfig
+		}
+	}
+	if t.IPv6.IsValid() {
+		if mtu < 1280 || t.IPv6.Bits() < 1 || t.IPv6.Bits() > 126 ||
+			!vpnAddress(t.IPv6.Addr(), false) || !vpnAddress(t.IPv6Peer, false) ||
+			!vpnAddress(t.GatewayIPv6, false) || t.IPv6.Addr() == t.IPv6Peer {
+			return ErrConfig
+		}
 	}
 	return nil
 }
@@ -336,6 +545,10 @@ func (r *serverKeyRequest) clear() {
 }
 
 func readServerKeyRequest(ctx context.Context, r *bufio.Reader) (serverKeyRequest, error) {
+	return readServerKeyRequestForCipher(ctx, r, "")
+}
+
+func readServerKeyRequestForCipher(ctx context.Context, r *bufio.Reader, requiredCipher string) (serverKeyRequest, error) {
 	var result serverKeyRequest
 	var header [serverKeyHeaderSize]byte
 	defer clear(header[:])
@@ -401,7 +614,7 @@ func readServerKeyRequest(ctx context.Context, r *bufio.Reader) (serverKeyReques
 				result.clear()
 				return result, ErrNegotiation
 			}
-			cipher, err := selectServerCipher(value)
+			cipher, err := selectServerCipherFor(value, requiredCipher)
 			if err != nil {
 				result.clear()
 				return result, err
@@ -418,6 +631,10 @@ func readServerKeyRequest(ctx context.Context, r *bufio.Reader) (serverKeyReques
 }
 
 func selectServerCipher(peerInfo []byte) (string, error) {
+	return selectServerCipherFor(peerInfo, "")
+}
+
+func selectServerCipherFor(peerInfo []byte, requiredCipher string) (string, error) {
 	var haveProto, haveCiphers bool
 	var flags uint64
 	clientCiphers := make(map[string]bool)
@@ -463,6 +680,14 @@ func selectServerCipher(peerInfo []byte) (string, error) {
 	}
 	runtime, err := crypt.RuntimeDataCiphers(supported, false)
 	if err != nil {
+		return "", ErrNegotiation
+	}
+	if requiredCipher != "" {
+		for _, name := range runtime {
+			if name == requiredCipher && clientCiphers[name] {
+				return name, nil
+			}
+		}
 		return "", ErrNegotiation
 	}
 	for _, name := range runtime {
@@ -513,17 +738,45 @@ func writeServerKeyMethod(w io.Writer, opts ServerOptions, cipher string) error 
 }
 
 func buildServerPushReply(opts ServerOptions, cipher string) ([]byte, error) {
-	mtu := opts.TunnelMTU
-	if mtu == 0 {
-		mtu = 1500
+	return buildServerPushReplyForAssignment(staticServerAssignment(opts), opts, cipher)
+}
+
+func buildServerPushReplyForAssignment(assignment ServerAssignment, opts ServerOptions, cipher string) ([]byte, error) {
+	mtu := effectiveServerMTU(opts.TunnelMTU, assignment.Tunnel.MTU)
+	t := assignment.Tunnel
+	var parts []string
+	parts = append(parts, "PUSH_REPLY")
+	if t.IPv4.IsValid() {
+		top := t.Topology
+		if top == "" {
+			top = tunnel.TopologySubnet
+		}
+		parts = append(parts, "route-gateway "+t.GatewayIPv4.String())
+		parts = append(parts, "topology "+string(top))
+		switch top {
+		case tunnel.TopologySubnet:
+			mask := net.CIDRMask(t.IPv4.Bits(), 32)
+			parts = append(parts, "ifconfig "+t.IPv4.Addr().String()+" "+net.IP(mask).String())
+		case tunnel.TopologyNet30, tunnel.TopologyP2P:
+			parts = append(parts, "ifconfig "+t.IPv4.Addr().String()+" "+t.IPv4Peer.String())
+		default:
+			return nil, ErrConfig
+		}
 	}
-	mask := net.CIDRMask(opts.Prefix.Bits(), 32)
-	message := "PUSH_REPLY,route-gateway " + opts.Gateway.String() +
-		",topology subnet,ping " + strconv.FormatInt(int64(opts.PingInterval/time.Second), 10) +
-		",ping-restart " + strconv.FormatInt(int64(opts.PingTimeout/time.Second), 10) +
-		",ifconfig " + opts.ClientIP.String() + " " + net.IP(mask).String() +
-		",peer-id " + strconv.FormatUint(uint64(opts.PeerID), 10) +
-		",cipher " + cipher + ",protocol-flags tls-ekm,tun-mtu " + strconv.Itoa(mtu)
+	if t.IPv6.IsValid() {
+		parts = append(parts, "tun-ipv6")
+		parts = append(parts, "ifconfig-ipv6 "+t.IPv6.String()+" "+t.IPv6Peer.String())
+		parts = append(parts, "route-ipv6-gateway "+t.GatewayIPv6.String())
+	}
+	parts = append(parts,
+		"ping "+strconv.FormatInt(int64(opts.PingInterval/time.Second), 10),
+		"ping-restart "+strconv.FormatInt(int64(opts.PingTimeout/time.Second), 10),
+		"peer-id "+strconv.FormatUint(uint64(assignment.PeerID), 10),
+		"cipher "+cipher,
+		"protocol-flags tls-ekm",
+		"tun-mtu "+strconv.Itoa(mtu),
+	)
+	message := strings.Join(parts, ",")
 	if len(message)+1 > maxCommand {
 		return nil, ErrNegotiation
 	}
