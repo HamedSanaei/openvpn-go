@@ -240,27 +240,41 @@ outbound Go client to pinned stock-server regressions passed under `-race`
 for 2.6.23 (`Control/Data/DataRekey/TLSAuthVariants/NegotiationPolicy`, 31.10s)
 and 2.7.9 (including `Community27EpochPolicy`, 26.05s).
 
-On 2026-12-25 in the same isolated `unshare --net` Ubuntu x86_64 namespace
-against pinned OpenVPN Community 2.6.23 (SHA-256
-`5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481`, Go 1.26.11,
-`-race`), the combined inbound (`TestNativeServerOpenVPN*`, 58/58 subtests)
-and outbound Go client regression (`TestControlOpenVPN26`, `TestDataOpenVPN26`,
-`TestDataRekeyOpenVPN26`, `TestTLSAuthVariantsOpenVPN26`,
-`TestNegotiationPolicyOpenVPN26`) suite passed in 98.39s: 12/12 cert-only
-combos, 2/2 untrusted-client rejections, 16/16 positive and 6/6 negative
-auth-mode cases, 4/4 pin/CRL policy denials, 10/10 outer control protection
-and forced-cookie modes (UDP/TCP × `plain`+`CookieForced`, `tls-auth`,
-`tls-crypt`, `tls-crypt-v2` non-cookie, `tls-crypt-v2`+`CookieForced`), and
-8/8 pool/topology/rekey cases (concurrent dual-stack dynamic pool verifying
+On 2026-12-25 in the same isolated `unshare --net` Ubuntu x86_64 namespace on
+the final corrected A04–A06 code (Go 1.26.11, `-race`), the combined inbound
+(`TestNativeServerOpenVPN*`) and outbound Go client regression suite passed
+against both pinned Community peers:
+
+| Peer | Executable SHA-256 | Inbound | Outbound | Result |
+|---|---|---|---|---|
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | 58/58 leaf reference subtests (6/6 test groups) | 8/8 suites, 170/170 leaf scenarios | 14/14 top-level suites, 244 PASS lines, 0 FAIL, 0 SKIP; 91.20s. |
+| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | 58/58 leaf reference subtests (6/6 test groups) | 7/7 applicable suites, 168/168 applicable leaf scenarios | 13/13 applicable top-level suites, 241 PASS lines, 0 FAIL, 1 SKIP; 97.85s. |
+
+Inbound coverage is 12/12 cert-only transport/TLS/cipher combinations, 2/2
+untrusted-client rejections, 16/16 positive and 6/6 negative auth-mode cases,
+4/4 pin/CRL policy denials, 10/10 outer control protection and forced-cookie
+modes (UDP/TCP × `plain`+`CookieForced`, `tls-auth`, `tls-crypt`,
+`tls-crypt-v2` non-cookie, `tls-crypt-v2`+`CookieForced`), and 8/8
+pool/topology/rekey leaf cases (concurrent dual-stack dynamic pool verifying
 parsed `PUSH_REPLY` addresses/topology with bidirectional IPv4 and IPv6
 payloads, disconnect isolation and lease reuse; IPv6-only dynamic pool with
 bidirectional IPv6 payload; `net30` and `p2p` topologies with parsed push
 configuration; UDP/TCP peer-initiated `--reneg-sec 2` and UDP server-initiated
 `tls-crypt` in-session data-channel rekey with strictly one `Initialization
 Sequence Completed` and bidirectional traffic before/after; and rekey
-identity-mismatch `AUTH_FAILED` teardown). OpenVPN 2.7.9 was not present on
-this local host for the A04–A06 rerun and remains pending independent 2.7.9
-verification.
+identity-mismatch `AUTH_FAILED` teardown). Outbound coverage is
+`TestControlOpenVPN26` (23), `TestDataOpenVPN26` (120),
+`TestDataIPv6OpenVPN26` (1), `TestDataRekeyOpenVPN26` (2),
+`TestTLSAuthVariantsOpenVPN26` (8), `TestNegotiationPolicyOpenVPN26` (4),
+`TestNativeUDPFrameLimitInAuthenticatedMTU` (7), and for 2.7.9
+`TestCommunity27EpochPolicy` (2). Under 2.6.23, `TestCommunity27EpochPolicy`
+is a version-gated SKIP requiring 2.7.9 and is not counted as a 2.6.23 pass.
+`TestLegacyCommunityAEADPolicy` also reports SKIP on this host because the
+pinned OpenVPN 2.4.12/2.5.11 reference binaries are not installed; it is not
+counted as a pass. Focused P2 corrections on this code add deterministic
+TCP/UDP early-rekey ordering and replay checks, genuine sealed client-reset
+and wrapped-key admission fixtures, bounded token-bucket and IP-table
+isolation checks, and race-clean supervisor/rekey-denial lifecycle coverage.
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with disposable TUN addresses configured from parsed, verified `PUSH_REPLY`
