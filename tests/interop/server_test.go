@@ -609,14 +609,18 @@ func TestNativeServerOpenVPNAuth(t *testing.T) {
 
 	for _, network := range []string{"tcp", "udp"} {
 		for _, tc := range []struct {
-			name     string
-			mode     openserver.AuthMode
-			password string
-			cert     bool
-			wantAuth bool
+			name      string
+			mode      openserver.AuthMode
+			password  string
+			cert      bool
+			wantAuth  bool
+			configure func(*openserver.Config)
 		}{
-			{"wrong_password", openserver.PasswordOnly, "wrong-synthetic", false, true},
-			{"cert_password_missing_cert", openserver.CertificateAndPassword, "synthetic-password", false, false},
+			{"wrong_password", openserver.PasswordOnly, "wrong-synthetic", false, true, nil},
+			{"cert_password_missing_cert", openserver.CertificateAndPassword, "synthetic-password", false, false, nil},
+			{"optional_policy_missing_cert", openserver.OptionalCertificateAndPassword, "synthetic-password", false, false, func(c *openserver.Config) {
+				c.ClientFingerprints = []string{testkit.Fingerprint(pki.Client)}
+			}},
 		} {
 			t.Run(network+"/"+tc.name, func(t *testing.T) {
 				cfg := nativeServerConfig(t, pki)
@@ -624,6 +628,9 @@ func TestNativeServerOpenVPNAuth(t *testing.T) {
 				cfg.Authenticate = verify
 				if cfg.AuthMode == openserver.PasswordOnly {
 					cfg.ClientCAs = nil
+				}
+				if tc.configure != nil {
+					tc.configure(&cfg)
 				}
 				port, _ := startNativeTestServer(t, network, cfg)
 				dir := t.TempDir()

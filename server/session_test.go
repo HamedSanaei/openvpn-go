@@ -67,6 +67,11 @@ func testCAPool(t *testing.T, pki testkit.PKI) *x509.CertPool {
 
 func dialRawClient(t *testing.T, network string, port uint16, pki testkit.PKI) *rawClient {
 	t.Helper()
+	return dialRawClientWithIdentity(t, network, port, pki, pki.Client, false)
+}
+
+func dialRawClientWithIdentity(t *testing.T, network string, port uint16, pki testkit.PKI, identityData testkit.Identity, forceCertificate bool) *rawClient {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	tcp := network == "tcp"
@@ -106,15 +111,23 @@ func dialRawClient(t *testing.T, network string, port uint16, pki testkit.PKI) *
 		t.Fatal(err)
 	}
 	client.local, client.peer = stream.KeyContext()
-	identity, err := tls.X509KeyPair(pki.Client.Certificate, pki.Client.PrivateKey)
+	identity, err := tls.X509KeyPair(identityData.Certificate, identityData.PrivateKey)
 	if err != nil {
 		client.close()
 		t.Fatal(err)
 	}
-	client.tls = tls.Client(stream.Conn(), &tls.Config{
-		RootCAs: testCAPool(t, pki), Certificates: []tls.Certificate{identity},
-		ServerName: testkit.TestServerName, MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS13,
-	})
+	tlsConfig := &tls.Config{
+		RootCAs: testCAPool(t, pki), ServerName: testkit.TestServerName,
+		MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS13,
+	}
+	if forceCertificate {
+		tlsConfig.GetClientCertificate = func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+			return &identity, nil
+		}
+	} else {
+		tlsConfig.Certificates = []tls.Certificate{identity}
+	}
+	client.tls = tls.Client(stream.Conn(), tlsConfig)
 	if err := client.tls.HandshakeContext(ctx); err != nil {
 		client.close()
 		t.Fatal(err)

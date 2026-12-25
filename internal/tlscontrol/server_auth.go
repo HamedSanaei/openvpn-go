@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/hex"
+	"errors"
 	"github.com/hamedsanaei/openvpn-go/internal/control"
 	"strings"
 	"time"
@@ -84,16 +86,20 @@ func NewServerTLSConfig(params ServerTLSConfigParams) (*tls.Config, error) {
 	if params.ClientCAs == nil || len(params.ClientCAs.Subjects()) == 0 {
 		return nil, ErrConfig
 	}
+	if len(params.ClientFingerprints) > 32 || len(params.ClientCRL) > 1<<20 {
+		return nil, ErrConfig
+	}
 	trust, err := ParseServerTrust(params.ClientFingerprints, bytes.Clone(params.ClientCRL))
 	if err != nil {
 		return nil, ErrConfig
 	}
 	cfg.ClientCAs = params.ClientCAs.Clone()
 	requiresCertificate := len(trust.pins) != 0 || len(trust.crls) != 0 || params.RequireClientPurpose
+	allowAbsent := params.ClientAuth == tls.VerifyClientCertIfGiven && !requiresCertificate
 	requirePurpose := params.RequireClientPurpose
 	cfg.VerifyConnection = func(state tls.ConnectionState) error {
 		if len(state.PeerCertificates) == 0 {
-			if params.ClientAuth == tls.VerifyClientCertIfGiven && !requiresCertificate {
+			if allowAbsent {
 				return nil
 			}
 			return ErrCertificate
@@ -105,12 +111,34 @@ func NewServerTLSConfig(params ServerTLSConfigParams) (*tls.Config, error) {
 		if !trust.verify(leaf, state.VerifiedChains, time.Now()) {
 			return ErrCertificate
 		}
+		if !keyUsageAllowsSigning(leaf) {
+			return ErrCertificate
+		}
 		if requirePurpose && !clientCertificatePurpose(leaf) {
 			return ErrCertificate
 		}
 		return nil
 	}
 	return cfg, nil
+}
+
+var keyUsageExtensionOID = asn1.ObjectIdentifier{2, 5, 29, 15}
+
+// keyUsageAllowsSigning rejects a present KeyUsage extension that excludes
+// digitalSignature while preserving compatibility with certificates that omit
+// the extension entirely.
+func keyUsageAllowsSigning(leaf *x509.Certificate) bool {
+	present := false
+	for _, extension := range leaf.Extensions {
+		if extension.Id.Equal(keyUsageExtensionOID) {
+			present = true
+			break
+		}
+	}
+	if !present {
+		return true
+	}
+	return leaf.KeyUsage&x509.KeyUsageDigitalSignature != 0
 }
 
 func clientCertificatePurpose(leaf *x509.Certificate) bool {
@@ -153,6 +181,9 @@ func authorizeServerRequest(ctx context.Context, conn *tls.Conn, opts ServerOpti
 			if ctx.Err() != nil {
 				return ServerIdentity{}, ctx.Err()
 			}
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return ServerIdentity{}, err
+			}
 			return ServerIdentity{}, ErrAuth
 		}
 		if !validUserID(userID) {
@@ -172,6 +203,9 @@ func authorizeServerRequest(ctx context.Context, conn *tls.Conn, opts ServerOpti
 }
 
 func callServerAuthenticator(ctx context.Context, fn ServerAuthenticator, request ServerAuthRequest) (id string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	defer func() {
 		if recover() != nil {
 			id, err = "", ErrAuth

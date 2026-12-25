@@ -23,12 +23,18 @@ import (
 	"net/netip"
 )
 
-// Config describes one mutually authenticated, IPv4 subnet-mode tunnel.
-// The caller supplies an immutable certificate chain with its private key
-// and an explicit trust pool for client certificates. Gateway is the server
-// address with its subnet length. ClientIP is a distinct host in that subnet.
-// Fixed ClientIP is an A02 constraint. Address assignment will evolve before
-// the multi-client API stabilizes. Host network setup belongs to the caller.
+// Config describes one IPv4 subnet-mode server session. The caller supplies
+// an immutable certificate chain with its private key and, for certificate
+// modes, an explicit client trust pool. Gateway is the server address with its
+// subnet length; ClientIP is a distinct host in that subnet. Fixed ClientIP is
+// an A02 constraint. AuthMode controls certificate/password policy; the zero
+// value is certificate-only. PasswordOnly requires Authenticate and rejects
+// ClientCAs/pins/CRL/purpose settings. In OptionalCertificateAndPassword,
+// absence of a certificate is accepted only when no pin, CRL or explicit
+// client-purpose policy is configured. Calls to Authenticate are synchronous
+// on the admission path and require context cooperation; CRL/pin snapshots are
+// checked at handshake time. Address assignment and multi-client policy will
+// evolve later. Host network setup belongs to the caller.
 type Config struct {
 	Certificate  tls.Certificate
 	ClientCAs    *x509.CertPool

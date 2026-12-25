@@ -171,10 +171,11 @@ socket. It uses plain outer control framing, key method 2 with TLS exporter
 keys, DATA_V2, fixed 1500-byte MTU, fixed keymethod/push timers (10/60 s),
 an 8-second pending-candidate handshake cap inside the 15-second global
 admission window (with a bounded 250 ms TLS-alert flush on rejected candidates)
-and a fixed client address. It intentionally rejects tls-auth, tls-crypt,
-tls-crypt-v2, classic key method 2, DATA_V1, compression, epoch, password
-authentication, IPv6 tunnel addresses and floating; a matched soft-reset/rekey
-closes the session. Because plain outer control does not cryptographically
+and a fixed client address. Historical A02 certificate-only wording: that slice intentionally rejected
+tls-auth, tls-crypt, tls-crypt-v2, classic key method 2, DATA_V1, compression,
+epoch, password authentication, IPv6 tunnel addresses and floating; a matched
+soft-reset/rekey closes the session. A03 below adds the explicit opt-in
+authentication modes. Because plain outer control does not cryptographically
 authenticate soft resets, this check only matches session IDs (experimental
 A02; broader protection belongs to #234/#235). No production or multi-client
 claim is made.
@@ -220,9 +221,11 @@ On the same isolated Linux host, `TestNativeServerOpenVPNAuth` passed all 16
 positive combinations per pinned client (2.6.23 and 2.7.9): certificate+password,
 optional certificate+password with and without certificate, and password-only
 over TCP/UDP and TLS 1.2/1.3 with AES-256-GCM, with bidirectional IPv4 payloads.
-Wrong-password (generic `AUTH_FAILED` after key-method response) and
-missing-certificate rejection passed for TCP/UDP on both versions; explicit
-pin-mismatch and revoked-client CRL denial passed for TCP/UDP on both versions.
+Wrong-password (generic `AUTH_FAILED` after key-method response), required
+missing-certificate and optional-mode missing-certificate-with-pin rejection
+passed for TCP/UDP on both versions; explicit pin mismatch and revoked-client
+CRL denial passed for TCP/UDP on both versions. Negative auth cases use TLS
+1.3; positive auth cases cover both TLS 1.2 and 1.3.
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with a manually configured disposable TUN address; epoch, rekey and production

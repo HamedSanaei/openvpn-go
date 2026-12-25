@@ -124,7 +124,7 @@ func newServer(cfg Config, network string) (*Server, error) {
 		return nil, err
 	}
 	tlsConfig, err := tlscontrol.NewServerTLSConfig(tlscontrol.ServerTLSConfigParams{
-		Certificate: cfg.Certificate, ClientCAs: cloneCA(cfg.ClientCAs), ClientAuth: clientAuth,
+		Certificate: cfg.Certificate, ClientCAs: cfg.ClientCAs, ClientAuth: clientAuth,
 		ClientFingerprints: cfg.ClientFingerprints, ClientCRL: cfg.ClientCRL,
 		RequireClientPurpose: cfg.RequireClientPurpose,
 	})

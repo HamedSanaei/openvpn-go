@@ -172,6 +172,7 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 	defer request.clear()
 	identity, authErr := authorizeServerRequest(ctx, conn, opts, request)
 	cipher := request.cipher
+	request.clear()
 	if authErr != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -328,6 +329,7 @@ type serverKeyRequest struct {
 func (r *serverKeyRequest) clear() {
 	clear(r.password)
 	r.password = nil
+	r.username = ""
 }
 
 func readServerKeyRequest(ctx context.Context, r *bufio.Reader) (serverKeyRequest, error) {

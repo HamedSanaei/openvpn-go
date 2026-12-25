@@ -113,8 +113,8 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 ## Client and server SDK
 
 - [x] [A01](https://github.com/HamedSanaei/openvpn-go/issues/230) Define the server contract, inventory role-specific logic and enforce build dependencies. Verify both directions of shared data keys. [Decision and evidence](adr/0011-server-boundaries.md)
-- [x] [A03](https://github.com/HamedSanaei/openvpn-go/issues/232) Add opt-in inbound authentication modes, caller-owned callback, pins/CRL/purpose policy and immutable leaf-derived or caller-mapped identity without schema changes. [Auth tests](../server/auth_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A02](https://github.com/HamedSanaei/openvpn-go/issues/231) Implement the single-session TCP and UDP experimental server slice in [ADR 0011](adr/0011-server-boundaries.md). Official Community 2.6.23 and 2.7.9 clients passed all 12 matrix combinations per version; Go-client and negative lifecycle/data tests are included. [Server tests](../server/basic_test.go) · [Interop harness](../tests/interop/server_test.go)
+- [x] [A03](https://github.com/HamedSanaei/openvpn-go/issues/232) Add opt-in inbound authentication modes, caller-owned callback, pins/CRL/purpose policy and immutable leaf-derived or caller-mapped identity without schema changes. [Auth tests](../server/auth_test.go) · [Interop harness](../tests/interop/server_test.go)
 
 ## Requirement mapping
 

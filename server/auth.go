@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 )
@@ -32,8 +31,11 @@ type AuthRequest struct {
 
 // Authenticator authorizes one validated inbound candidate and returns an
 // opaque stable account ID. The caller owns account lookup, credential checks
-// and disabled/expiry/quota policy. Arbitrary error text is redacted; the
-// callback must honor context cancellation and must not retain Password.
+// and disabled/expiry/quota policy. The callback runs synchronously on Start's
+// admission path, must honor context cancellation, must return promptly, and
+// must not call Close or another blocking lifecycle method on the same Server
+// from inside the callback. Arbitrary error text and panic payloads are
+// redacted; the callback must not retain or log Password.
 type Authenticator func(context.Context, AuthRequest) (userID string, err error)
 
 func serverAuthConfig(cfg Config) (tlscontrol.ServerAuthMode, tls.ClientAuthType, tlscontrol.ServerAuthenticator, error) {
@@ -74,11 +76,4 @@ func serverAuthConfig(cfg Config) (tlscontrol.ServerAuthMode, tls.ClientAuthType
 		}
 	}
 	return mode, clientAuth, authenticate, nil
-}
-
-func cloneCA(pool *x509.CertPool) *x509.CertPool {
-	if pool == nil {
-		return nil
-	}
-	return pool.Clone()
 }

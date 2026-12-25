@@ -106,10 +106,12 @@ func TestAuthModesEndToEnd(t *testing.T) {
 				}
 				var calls atomic.Int32
 				var gotFP [32]byte
+				var borrowedPassword []byte
 				if tc.mode != CertificateOnly {
 					cfg.Authenticate = func(ctx context.Context, request AuthRequest) (string, error) {
 						calls.Add(1)
 						gotFP = request.CertificateFingerprint
+						borrowedPassword = request.Password
 						if request.Username != "alice" || string(request.Password) != "secret" {
 							return "", errors.New("denied")
 						}
@@ -158,6 +160,14 @@ func TestAuthModesEndToEnd(t *testing.T) {
 						}
 						if gotFP != wantFP {
 							t.Fatal("certificate fingerprint mismatch")
+						}
+						for _, b := range borrowedPassword {
+							if b != 0 {
+								t.Fatal("borrowed password buffer was not cleared before handshake completion")
+							}
+						}
+						if len(borrowedPassword) == 0 {
+							t.Fatal("borrowed password was not observed")
 						}
 					}
 				case <-time.After(2 * time.Second):
@@ -500,5 +510,109 @@ func TestDefaultCertIdentityIsStableAndLeafSpecific(t *testing.T) {
 				t.Fatalf("different leaves collided: %q", a)
 			}
 		})
+	}
+}
+
+func TestOptionalCertificatePolicyAndCertOnlyCallback(t *testing.T) {
+	pki := testPKI(t)
+	deviceRaw, app := testkit.PacketPipe(8, transport.DefaultPacketSize)
+	defer deviceRaw.Close()
+	defer app.Close()
+
+	// Optional mode: absent cert is accepted only without extra cert policy.
+	cfg := testServerConfig(t, pki)
+	cfg.AuthMode = OptionalCertificateAndPassword
+	cfg.ClientFingerprints = []string{testkit.Fingerprint(pki.Client)}
+	var optionalCalls atomic.Int32
+	cfg.Authenticate = func(context.Context, AuthRequest) (string, error) {
+		optionalCalls.Add(1)
+		return "optional-user", nil
+	}
+	server, port := authTestServer(t, "tcp", cfg)
+	candidateErrs := make(chan error, 1)
+	server.candidateDone = func(err error) { candidateErrs <- err }
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- server.Start(ctx, deviceRaw) }()
+	bad, err := client.New(passwordClientConfig(pki, "tcp", port, "alice", "secret", false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = bad.Connect(t.Context())
+	_ = bad.Close()
+	if err == nil {
+		t.Fatal("optional mode accepted absent certificate while pin policy required one")
+	}
+	select {
+	case serverErr := <-candidateErrs:
+		if !errors.Is(serverErr, tlscontrol.ErrCertificate) || optionalCalls.Load() != 0 {
+			t.Fatalf("optional absent rejection = %v calls=%d", serverErr, optionalCalls.Load())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("optional absent cert was not rejected")
+	}
+	cancel()
+	<-done
+
+	// Certificate-only callback can approve/map and deny using certificate-only input.
+	secondLeaf := pki.IssueClient(t, 44, nil)
+	mapping := map[string]string{
+		strings.ToLower(strings.ReplaceAll(testkit.Fingerprint(pki.Client), ":", "")): "account-existing",
+		strings.ToLower(strings.ReplaceAll(testkit.Fingerprint(secondLeaf), ":", "")): "account-existing",
+	}
+	connectIdentity := func(network string, identity testkit.Identity) (tlscontrol.ServerIdentity, error) {
+		serverRaw, port := authTestServer(t, network, func() Config {
+			c := testServerConfig(t, pki)
+			c.AuthMode = CertificateOnly
+			c.Authenticate = func(ctx context.Context, req AuthRequest) (string, error) {
+				if id, ok := mapping[strings.ToLower(hex.EncodeToString(req.CertificateFingerprint[:]))]; ok {
+					return id, nil
+				}
+				return "", errors.New("denied")
+			}
+			return c
+		}())
+		dev, _ := testkit.PacketPipe(8, transport.DefaultPacketSize)
+		defer dev.Close()
+		ids := make(chan tlscontrol.ServerIdentity, 1)
+		serverRaw.identityDone = func(id tlscontrol.ServerIdentity) { ids <- id }
+		runCtx, runCancel := context.WithCancel(t.Context())
+		defer runCancel()
+		go func() { _ = serverRaw.Start(runCtx, dev) }()
+		clientCfg := testClientConfig(pki, network, port)
+		clientCfg.TLS.Certificate, clientCfg.TLS.PrivateKey = identity.Certificate, identity.PrivateKey
+		c, err := client.New(clientCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = c.Connect(t.Context())
+		if err != nil {
+			_ = c.Close()
+			runCancel()
+			return tlscontrol.ServerIdentity{}, err
+		}
+		select {
+		case id := <-ids:
+			_ = c.Close()
+			runCancel()
+			return id, nil
+		case <-time.After(2 * time.Second):
+			_ = c.Close()
+			t.Fatal("identity not published")
+			return tlscontrol.ServerIdentity{}, nil
+		}
+	}
+	first, err := connectIdentity("tcp", pki.Client)
+	if err != nil || first.UserID != "account-existing" || !first.HasCertificate {
+		t.Fatalf("first cert-only mapping = %+v, %v", first, err)
+	}
+	renewed, err := connectIdentity("tcp", secondLeaf)
+	if err != nil || renewed.UserID != first.UserID || renewed.CertificateFingerprint == first.CertificateFingerprint {
+		t.Fatalf("renewed cert mapping = %+v, %v", renewed, err)
+	}
+	deniedLeaf := pki.IssueClient(t, 45, nil)
+	if _, err := connectIdentity("tcp", deniedLeaf); err == nil {
+		t.Fatal("certificate-only callback denial was accepted")
 	}
 }
