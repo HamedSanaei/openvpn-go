@@ -79,16 +79,6 @@ func (s *Server) handleTCPCandidate(runCtx context.Context, packets tunnel.Packe
 	s.runSession(runCtx, packets, session)
 }
 
-func (s *Server) handshakeTCP(ctx context.Context, conn net.Conn) (*serverSession, error) {
-	sessionCtx, cancelSession := context.WithCancelCause(ctx)
-	session, err := s.handshakeTCPWithContext(ctx, sessionCtx, cancelSession, conn)
-	if err != nil {
-		cancelSession(err)
-		return nil, err
-	}
-	return session, nil
-}
-
 func (s *Server) handshakeTCPWithContext(ctx, sessionCtx context.Context, cancelSession context.CancelCauseFunc, conn net.Conn) (*serverSession, error) {
 	remote := ""
 	if addr := conn.RemoteAddr(); addr != nil {

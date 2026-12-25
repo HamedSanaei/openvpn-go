@@ -610,35 +610,6 @@ func (s *Server) serverAssignment(peerID uint32, lease addressLease) tlscontrol.
 	}
 }
 
-func (s *Server) admitReservation(identity tlscontrol.ServerIdentity) (tlscontrol.ServerAssignment, addressLease, func(), error) {
-	s.sessionsMu.Lock()
-	peerID, lease, err := s.admitReservationLocked(identity)
-	s.sessionsMu.Unlock()
-	if err != nil {
-		return tlscontrol.ServerAssignment{}, addressLease{}, nil, err
-	}
-	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(func() {
-			// Follow the same lock order as allocation (sessionsMu -> pool/peerIDs)
-			// so capacity, activeUsers, peer IDs and IP leases release atomically.
-			s.sessionsMu.Lock()
-			s.pool.Release(lease)
-			s.peerIDs.Release(peerID)
-			if s.reservedCount > 0 {
-				s.reservedCount--
-			}
-			if count := s.activeUsers[identity.UserID]; count <= 1 {
-				delete(s.activeUsers, identity.UserID)
-			} else {
-				s.activeUsers[identity.UserID] = count - 1
-			}
-			s.sessionsMu.Unlock()
-		})
-	}
-	return s.serverAssignment(peerID, lease), lease, release, nil
-}
-
 // reserveSession atomically reserves bounded resources and publishes one
 // authorized pending lifecycle record. It is called only after authentication
 // has produced a valid identity. Routing indexes are not populated until

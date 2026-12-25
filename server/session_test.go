@@ -1289,8 +1289,11 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("did not accept key-limit test connection")
 		}
-		session, err := srv.handshakeTCP(t.Context(), serverConn)
+		sessionCtx, cancelSession := context.WithCancelCause(t.Context())
+		t.Cleanup(func() { cancelSession(context.Canceled) })
+		session, err := srv.handshakeTCPWithContext(t.Context(), sessionCtx, cancelSession, serverConn)
 		if err != nil {
+			cancelSession(err)
 			t.Fatal(err)
 		}
 		var raw *rawClient

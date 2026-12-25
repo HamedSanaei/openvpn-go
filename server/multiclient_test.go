@@ -780,10 +780,18 @@ func TestSessionReservationHeldUntilWorkersExit(t *testing.T) {
 				t.Fatalf("lease released before worker exited: pool=%d peerIDs=%d",
 					srv.pool.InUse(), srv.peerIDs.InUse())
 			}
-			if _, _, _, err := srv.admitReservation(tlscontrol.ServerIdentity{UserID: "user:bob"}); !errors.Is(err, ErrPoolExhausted) {
+			probeReserve := func(identity tlscontrol.ServerIdentity) error {
+				candidate := &serverSession{identity: identity}
+				if _, err := srv.reserveSession(identity, candidate); err != nil {
+					return err
+				}
+				srv.releaseSession(candidate)
+				return nil
+			}
+			if err := probeReserve(tlscontrol.ServerIdentity{UserID: "user:bob"}); !errors.Is(err, ErrPoolExhausted) {
 				t.Fatalf("new identity admitted before old worker exited: err=%v", err)
 			}
-			if _, _, _, err := srv.admitReservation(tlscontrol.ServerIdentity{UserID: "user:alice"}); err == nil {
+			if err := probeReserve(tlscontrol.ServerIdentity{UserID: "user:alice"}); err == nil {
 				t.Fatal("duplicate identity admitted before old worker exited")
 			}
 			select {

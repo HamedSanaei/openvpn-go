@@ -215,9 +215,7 @@ func TestSessionAccountingExactIPv4IPv6AndSourceDrops(t *testing.T) {
 		final.SourceOwnershipDrops != snapshot.SourceOwnershipDrops {
 		t.Fatalf("final snapshot = %+v, live = %+v", final, snapshot)
 	}
-	waitForTestCondition(t, 5*time.Second, "completed lifecycle cleanup", func() bool {
-		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
-	})
+	waitEmptySessionState(t, srv, "completed lifecycle cleanup")
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("server shutdown = %v", err)
@@ -426,9 +424,7 @@ func TestSessionAccountingQueueOverflowShutdownAndFailedWrite(t *testing.T) {
 		t.Fatalf("failing tunnel calls = %d, want 1", failing.failed.Load())
 	}
 	c1.stop()
-	waitForTestCondition(t, 3*time.Second, "failed-write reservation release", func() bool {
-		return srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
-	})
+	waitEmptySessionState(t, srv, "failed-write reservation release")
 	// The server must remain healthy for a fresh session after a failed write.
 	c2 := startRunningClient(t, testClientConfig(pki, "tcp", port))
 	waitForTestCondition(t, 3*time.Second, "replacement active session", func() bool {
@@ -560,13 +556,7 @@ func TestSessionFinalAccountingFreezesStaleRouteEnqueue(t *testing.T) {
 			}
 
 			release()
-			waitForTestCondition(t, 3*time.Second, "finalized old session release", func() bool {
-				srv.sessionsMu.RLock()
-				defer srv.sessionsMu.RUnlock()
-				return len(srv.sessions) == 0 && srv.reservedCount == 0 &&
-					len(srv.activeUsers) == 0 && len(srv.byIP) == 0 && len(srv.byPeerID) == 0 &&
-					srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
-			})
+			waitEmptySessionState(t, srv, "finalized old session release")
 			old.stop()
 			if afterOld := sessionSnapshotLocked(oldSession); afterOld != final {
 				t.Fatalf("old session accounting changed after release:\nbefore=%+v\nafter=%+v", final, afterOld)
@@ -632,12 +622,7 @@ func TestSessionFinalAccountingFreezesStaleRouteEnqueue(t *testing.T) {
 				t.Fatalf("duplicate final callback: %+v", extra)
 			default:
 			}
-			waitForTestCondition(t, 3*time.Second, "fresh owner cleanup", func() bool {
-				srv.sessionsMu.RLock()
-				defer srv.sessionsMu.RUnlock()
-				return len(srv.sessions) == 0 && srv.reservedCount == 0 &&
-					len(srv.activeUsers) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
-			})
+			waitEmptySessionState(t, srv, "fresh owner cleanup")
 			cancel()
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Fatalf("server shutdown = %v", err)
@@ -709,9 +694,7 @@ func TestSessionPolicyInitialDenialRekeyDenialAndDisableRace(t *testing.T) {
 			t.Fatalf("policy denial message = %q", message)
 		}
 		closeRaw()
-		waitForTestCondition(t, 3*time.Second, "initial policy denial cleanup", func() bool {
-			return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
-		})
+		waitEmptySessionState(t, srv, "initial policy denial cleanup")
 		if policyCalls.Load() != 1 || seenUser.Load().(string) == "" || !strings.HasPrefix(seenUser.Load().(string), "cert:") {
 			t.Fatalf("certificate-only policy identity = %v calls=%d", seenUser.Load(), policyCalls.Load())
 		}
@@ -889,7 +872,9 @@ func TestSessionPolicyInitialDenialRekeyDenialAndDisableRace(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- srv.Start(ctx, device) }()
 
-				alice, err := client.New(passwordClientConfig(pki, network, port, "alice", "pw", true))
+				aliceCfg := passwordClientConfig(pki, network, port, "alice", "pw", true)
+				aliceCfg.HandshakeTimeout = 2 * time.Second
+				alice, err := client.New(aliceCfg)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -917,15 +902,6 @@ func TestSessionPolicyInitialDenialRekeyDenialAndDisableRace(t *testing.T) {
 				}
 				releaseGate()
 				select {
-				case err := <-connectDone:
-					if err == nil {
-						t.Fatal("late policy success activated a disconnected pending candidate")
-					}
-				case <-time.After(5 * time.Second):
-					t.Fatal("pending candidate did not terminate after late policy success")
-				}
-				_ = alice.Close()
-				select {
 				case candidateErr := <-candidateErrs:
 					if !errors.Is(candidateErr, ErrSessionDisconnected) {
 						t.Fatalf("late-success pending candidate error = %v, want ErrSessionDisconnected", candidateErr)
@@ -934,6 +910,15 @@ func TestSessionPolicyInitialDenialRekeyDenialAndDisableRace(t *testing.T) {
 					t.Fatal("late-success pending candidate did not report terminal cause")
 				}
 				waitEmptySessionState(t, srv, "late-success pending cleanup")
+				select {
+				case err := <-connectDone:
+					if err == nil {
+						t.Fatal("late policy success activated a disconnected pending candidate")
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("pending candidate did not terminate after late policy success")
+				}
+				_ = alice.Close()
 				select {
 				case snapshot := <-finals:
 					t.Fatalf("unactivated pending session delivered final callback: %+v", snapshot)
@@ -1376,9 +1361,7 @@ func TestSessionDisconnectTargetedConcurrentAndLifecycle(t *testing.T) {
 		t.Fatalf("bob final snapshot = %+v", bobFinal)
 	}
 	bob.stop()
-	waitForTestCondition(t, 3*time.Second, "all disconnected sessions released", func() bool {
-		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
-	})
+	waitEmptySessionState(t, srv, "all disconnected sessions released")
 	if srv.DisconnectUser("acct:bob") != 0 || srv.DisconnectSession(bobSnap.ID) {
 		t.Fatal("completed identity/session still accepted disconnect")
 	}
@@ -1420,9 +1403,7 @@ func TestSessionPendingDisconnectAndRekeyDisconnect(t *testing.T) {
 			t.Fatal("pending DisconnectSession request accounting incorrect")
 		}
 		closeRaw()
-		waitForTestCondition(t, 3*time.Second, "pending disconnect cleanup", func() bool {
-			return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
-		})
+		waitEmptySessionState(t, srv, "pending disconnect cleanup")
 		select {
 		case final := <-finals:
 			t.Fatalf("pending session produced final callback: %+v", final)
@@ -1681,9 +1662,7 @@ func TestSessionAccountingRekeyContinuity(t *testing.T) {
 				t.Fatalf("duplicate final snapshot after rekey: %+v", extra)
 			default:
 			}
-			waitForTestCondition(t, 3*time.Second, "rekey session cleanup", func() bool {
-				return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
-			})
+			waitEmptySessionState(t, srv, "rekey session cleanup")
 			cancel()
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Fatalf("server shutdown = %v", err)
@@ -1827,9 +1806,7 @@ func TestSessionConcurrentSnapshotsAndDisconnect(t *testing.T) {
 	alice1.stop()
 	alice2.stop()
 	bob.stop()
-	waitForTestCondition(t, 3*time.Second, "concurrent stats disconnect cleanup", func() bool {
-		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0
-	})
+	waitEmptySessionState(t, srv, "concurrent stats disconnect cleanup")
 	seenFinal := map[uint64]bool{alice1ID: true, alice2ID: true}
 	for len(seenFinal) < 3 {
 		select {
@@ -1889,17 +1866,20 @@ func TestSessionFinalCallbackConcurrencyPanicDetachedAndNoGrowth(t *testing.T) {
 	cfg.MaxSessions = 4
 	cfg.DuplicatePolicy = DuplicateAllow
 	var srv *Server
-	var callbackCalls atomic.Int32
-	var panicNext atomic.Bool
+	var callbackMu sync.Mutex
+	callbackCounts := make(map[uint64]int)
+	var panicID atomic.Uint64
 	cfg.OnSessionClosed = func(snapshot SessionSnapshot) {
-		callbackCalls.Add(1)
 		// Callback executes outside internal locks and receives detached values.
 		_ = srv.Sessions()
 		_ = srv.Stats()
 		if snapshot.ID == 0 || snapshot.UserID == "" || snapshot.EndedAt.IsZero() || snapshot.Online {
 			panic("snapshot sanity panic only if malformed")
 		}
-		if panicNext.Swap(false) {
+		callbackMu.Lock()
+		callbackCounts[snapshot.ID]++
+		callbackMu.Unlock()
+		if snapshot.ID == panicID.Load() {
 			panic("synthetic callback failure")
 		}
 	}
@@ -1909,28 +1889,100 @@ func TestSessionFinalCallbackConcurrencyPanicDetachedAndNoGrowth(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- srv.Start(ctx, device) }()
 
-	for i := 0; i < 4; i++ {
-		rc := startRunningClient(t, testClientConfig(pki, "tcp", port))
-		checkBidirectional(t, rc, serverApp, "callback-cycle")
-		if i == 1 {
-			panicNext.Store(true)
+	clients := make([]*runningClient, 4)
+	for i := range clients {
+		clients[i] = startRunningClient(t, testClientConfig(pki, "tcp", port))
+	}
+	waitForTestCondition(t, 5*time.Second, "four active concurrent callback sessions", func() bool {
+		sessions := srv.Sessions()
+		if len(sessions) != 4 {
+			return false
 		}
-		rc.stop()
-		waitForTestCondition(t, 5*time.Second, "session closed callback", func() bool {
-			return callbackCalls.Load() == int32(i+1)
+		for _, snapshot := range sessions {
+			if !snapshot.Online {
+				return false
+			}
+		}
+		return true
+	})
+	ids := make([]uint64, len(clients))
+	for i, rc := range clients {
+		ids[i] = sessionSnapshotByPeer(t, srv, rc.info.PeerID).ID
+	}
+	panicID.Store(ids[0])
+
+	// Close all four sessions simultaneously so callbacks actually execute
+	// concurrently; one callback panics and must be recovered exactly once.
+	var accepted atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, id := range ids {
+		id := id
+		wg.Go(func() {
+			<-start
+			if srv.DisconnectSession(id) {
+				accepted.Add(1)
+			}
 		})
 	}
+	close(start)
+	wg.Wait()
+	if accepted.Load() != int32(len(ids)) {
+		t.Fatalf("concurrent DisconnectSession accepted %d, want %d", accepted.Load(), len(ids))
+	}
+	waitForTestCondition(t, 5*time.Second, "concurrent callbacks completed and sessions removed", func() bool {
+		if !serverSessionStateEmpty(srv) {
+			return false
+		}
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		if len(callbackCounts) != len(ids) {
+			return false
+		}
+		for _, id := range ids {
+			if callbackCounts[id] != 1 {
+				return false
+			}
+		}
+		return true
+	})
 	stats := srv.Stats()
 	if stats.SessionCallbackFailures != 1 {
 		t.Fatalf("callback failure counter = %d, want 1", stats.SessionCallbackFailures)
 	}
-	waitForTestCondition(t, 5*time.Second, "no completed session registry growth", func() bool {
-		return len(srv.Sessions()) == 0 && srv.pool.InUse() == 0 && srv.peerIDs.InUse() == 0 && srv.reservedCount == 0
-	})
-	// Server remains healthy after callback panic cleanup.
+	for _, rc := range clients {
+		rc.stop()
+	}
+
+	// Server remains healthy after callback panic cleanup; final callback
+	// synchronization uses actual lifecycle removal, not callback entry.
 	healthy := startRunningClient(t, testClientConfig(pki, "tcp", port))
+	var healthyID uint64
+	waitForTestCondition(t, 3*time.Second, "healthy session after callback panic", func() bool {
+		for _, snapshot := range srv.Sessions() {
+			if snapshot.PeerID == healthy.info.PeerID && snapshot.Online {
+				healthyID = snapshot.ID
+				return true
+			}
+		}
+		return false
+	})
+	if healthyID == 0 || healthyID == panicID.Load() {
+		t.Fatalf("healthy session ID = %d, panicID=%d", healthyID, panicID.Load())
+	}
 	checkBidirectional(t, healthy, serverApp, "healthy-after-callback-panic")
 	healthy.stop()
+	waitForTestCondition(t, 5*time.Second, "no completed session registry growth", func() bool {
+		if !serverSessionStateEmpty(srv) {
+			return false
+		}
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		return len(callbackCounts) == len(ids)+1 && callbackCounts[healthyID] == 1
+	})
+	if got := srv.Stats().SessionCallbackFailures; got != 1 {
+		t.Fatalf("callback failure counter after healthy session = %d, want 1", got)
+	}
 	cancel()
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("server shutdown = %v", err)
