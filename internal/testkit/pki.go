@@ -31,6 +31,7 @@ type PKI struct {
 	Server Identity
 	Client Identity
 	issuer *ecdsa.PrivateKey
+	root   *x509.Certificate
 }
 
 func NewPKI(t testing.TB) PKI {
@@ -85,17 +86,57 @@ func newPKIWithEdits(t testing.TB, duration time.Duration, serverEdit, clientEdi
 		clientEdit(client)
 	}
 
+	block, _ := pem.Decode(ca.Certificate)
+	signedRoot, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return PKI{
 		CA:     ca.Certificate,
-		Server: sign(t, server, root, key(t), rootKey),
-		Client: sign(t, client, root, key(t), rootKey),
+		Server: sign(t, server, signedRoot, key(t), rootKey),
+		Client: sign(t, client, signedRoot, key(t), rootKey),
 		issuer: rootKey,
+		root:   signedRoot,
 	}
 }
 
-func (p PKI) ServerFingerprint() string {
-	block, _ := pem.Decode(p.Server.Certificate)
+func (p PKI) ServerFingerprint() string { return Fingerprint(p.Server) }
+
+// Fingerprint returns the colon-separated SHA-256 of the leaf DER.
+func Fingerprint(identity Identity) string {
+	block, _ := pem.Decode(identity.Certificate)
 	return strings.ReplaceAll(fmt.Sprintf("% X", sha256.Sum256(block.Bytes)), " ", ":")
+}
+
+// IssueClient signs an additional client leaf with this PKI's issuer key.
+func (p PKI) IssueClient(t testing.TB, serial int64, edit func(*x509.Certificate)) Identity {
+	t.Helper()
+	now := time.Now()
+	client := certificate(serial, "OpenVPN test client", now, time.Hour)
+	client.KeyUsage = x509.KeyUsageDigitalSignature
+	client.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	if edit != nil {
+		edit(client)
+	}
+	return sign(t, client, p.root, key(t), p.issuer)
+}
+
+// RevocationList issues a complete CRL for this PKI's issuer.
+func (p PKI) RevocationList(t testing.TB, now time.Time, revoked ...int64) []byte {
+	t.Helper()
+	list := &x509.RevocationList{
+		Number: big.NewInt(1), ThisUpdate: now.Add(-time.Minute), NextUpdate: now.Add(time.Minute),
+	}
+	for _, serial := range revoked {
+		list.RevokedCertificateEntries = append(list.RevokedCertificateEntries, x509.RevocationListEntry{
+			SerialNumber: big.NewInt(serial), RevocationTime: now.Add(-time.Minute),
+		})
+	}
+	raw, err := x509.CreateRevocationList(rand.Reader, list, p.root, p.issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "X509 CRL", Bytes: raw})
 }
 
 func (p PKI) CRL(t testing.TB, now time.Time, revoked bool) []byte {

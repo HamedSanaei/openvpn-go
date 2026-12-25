@@ -41,8 +41,12 @@ disclosure in [CLEAN_ROOM.md](CLEAN_ROOM.md) applies. A01 adds no
 third-party source, fixtures or runtime dependencies. A02 reuses those public
 references and existing generated PKI/packet helpers for an independently
 authored server implementation; it adds no third-party source, fixtures,
-runtime dependencies or database schema. Official OpenVPN executables remain
-test-only reference clients in the isolated interop harness.
+runtime dependencies or database schema. A03 extends only synthetic test PKI
+helpers for same-issuer client leaves and CRLs and uses the public OpenVPN
+manual/authentication concepts for certificate and password wire behavior. It
+adds no third-party source, runtime dependency, database schema or copied
+implementation code. Official OpenVPN executables remain test-only reference
+clients in the isolated interop harness.
 
 Protocol citations identify interoperable behavior. Keep upstream code,
 expressive text, and tests out of project code and fixtures unless a

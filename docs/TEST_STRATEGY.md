@@ -62,7 +62,7 @@ work to these requirements.
 | NFR-008 | M6 | Compare module, tooling and fixture inventory to the provenance ledger. All external versions, notices, scopes and review decisions are recorded. |
 | NFR-009 | M1, M6 | Verify formatting, unit tests, race and vet on pull requests. Retain release fuzz, vulnerability and license/SBOM evidence. |
 | NFR-010 | M6, M7 | Reconcile all published claims against observed server version, transport, TLS/authentication, cipher and packet format records. Claim only cases with reproducible passing evidence. |
-| NFR-015 | A01, A02 | Check the production import graph before building. Reject forbidden edges in synthetic graphs. Verify client and server packet directions against independent vectors and rerun the client interoperability matrix. For A02, run constructor, close, admission, TLS negative, key-method/push bounds, UDP queue and data validation tests under the race detector; run `TestNativeServerOpenVPN` with pinned Community 2.6.23 and 2.7.9 clients on Linux. |
+| NFR-015 | A01, A02, A03 | Check the production import graph before building. Reject forbidden edges in synthetic graphs. Verify client and server packet directions against independent vectors and rerun the client interoperability matrix. For A02, run constructor, close, admission, TLS negative, key-method/push bounds, UDP queue and data validation tests under the race detector. For A03, cover all auth modes, backends/panics/cancellation redaction, trusted-issuer KU/EKU/pin/CRL/purpose negatives, optional absent-cert policy, stable/mapped identities and snapshot isolation; run `TestNativeServerOpenVPN*` with pinned Community 2.6.23 and 2.7.9 clients on Linux. |
 
 ## Execution and evidence
 

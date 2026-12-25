@@ -3,6 +3,7 @@ package tlscontrol
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -195,4 +196,292 @@ func TestServerTLSConfigSnapshotsCallerCertificateBytes(t *testing.T) {
 		!bytes.Equal(cfg.Certificates[0].Leaf.Raw, original) {
 		t.Fatal("server TLS configuration retained caller-backed certificate bytes")
 	}
+}
+
+func serverKeyRequestFrame(t *testing.T, fields []string) []byte {
+	t.Helper()
+	frame := make([]byte, serverKeyHeaderSize)
+	frame[4] = keyMethod
+	for _, value := range fields {
+		if value == "" {
+			frame = binary.BigEndian.AppendUint16(frame, 0)
+			continue
+		}
+		frame = binary.BigEndian.AppendUint16(frame, uint16(len(value)+1))
+		frame = append(frame, value...)
+		frame = append(frame, 0)
+	}
+	return frame
+}
+
+func TestServerKeyMethodCredentialsAndBounds(t *testing.T) {
+	options := "V4,dev-type tun,key-method 2"
+	peer := "IV_PROTO=10\nIV_CIPHERS=AES-256-GCM\n"
+	valid := serverKeyRequestFrame(t, []string{options, "alice", "secret-pass", peer})
+	request, err := readServerKeyRequest(t.Context(), bufio.NewReader(bytes.NewReader(valid)))
+	if err != nil || request.cipher != crypt.AES256GCM || request.username != "alice" ||
+		string(request.password) != "secret-pass" {
+		t.Fatalf("credentials parse = %+v, %v", request, err)
+	}
+	password := request.password
+	request.clear()
+	if len(password) == 0 || password[0] != 0 {
+		t.Fatal("password buffer was not cleared")
+	}
+	absent := serverKeyRequestFrame(t, []string{options, "", "", peer})
+	request, err = readServerKeyRequest(t.Context(), bufio.NewReader(bytes.NewReader(absent)))
+	if err != nil || request.username != "" || len(request.password) != 0 {
+		t.Fatalf("absent credentials parse = %+v, %v", request, err)
+	}
+	// Embedded NUL, missing terminator, invalid UTF-8 and oversized fields fail.
+	embedded := serverKeyRequestFrame(t, []string{options, "al", "x", peer})
+	embedded[len(embedded)-len(peer)-len("x")-1-4] = 0
+	for _, malformed := range [][]byte{
+		embedded,
+		valid[:len(valid)-1],
+		serverKeyRequestFrame(t, []string{options, "inv\xff", "pass", peer}),
+		serverKeyRequestFrame(t, []string{options, string(bytes.Repeat([]byte{'a'}, maxKeyString)), "pass", peer}),
+	} {
+		if _, err := readServerKeyRequest(t.Context(), bufio.NewReader(bytes.NewReader(malformed))); err == nil {
+			t.Fatal("malformed credentials accepted")
+		}
+	}
+}
+
+func TestServerAuthenticatorCancellationRedactionAndPanic(t *testing.T) {
+	request := ServerAuthRequest{Username: "alice", Password: []byte("secret-pass")}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	var canceledCalls int
+	if _, err := callServerAuthenticator(ctx, func(context.Context, ServerAuthRequest) (string, error) {
+		canceledCalls++
+		return "late-user", nil
+	}, request); !errors.Is(err, context.Canceled) || canceledCalls != 0 {
+		t.Fatalf("canceled callback result = %v calls=%d", err, canceledCalls)
+	}
+	if _, err := callServerAuthenticator(t.Context(), func(context.Context, ServerAuthRequest) (string, error) {
+		return "", context.Canceled
+	}, request); !errors.Is(err, context.Canceled) {
+		t.Fatalf("explicit canceled result = %v", err)
+	}
+	if _, err := callServerAuthenticator(t.Context(), func(context.Context, ServerAuthRequest) (string, error) {
+		return "", context.DeadlineExceeded
+	}, request); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("explicit deadline result = %v", err)
+	}
+	for _, tc := range []struct {
+		mode ServerAuthMode
+		req  serverKeyRequest
+		want error
+	}{
+		{ServerPasswordOnly, serverKeyRequest{}, ErrAuth},
+		{ServerPasswordOnly, serverKeyRequest{username: "alice"}, ErrAuth},
+		{ServerCertAndPassword, serverKeyRequest{username: "alice"}, ErrAuth},
+		{ServerCertOnly, serverKeyRequest{username: "alice"}, ErrNegotiation},
+		{ServerCertOnly, serverKeyRequest{password: []byte("x")}, ErrNegotiation},
+	} {
+		calls := 0
+		opts := ServerOptions{AuthMode: tc.mode, Authenticate: func(context.Context, ServerAuthRequest) (string, error) {
+			calls++
+			return "id", nil
+		}}
+		if _, err := authorizeServerRequest(t.Context(), nil, opts, tc.req); !errors.Is(err, tc.want) || calls != 0 {
+			t.Fatalf("mode=%d request=%+v error=%v calls=%d", tc.mode, tc.req, err, calls)
+		}
+	}
+	if _, err := callServerAuthenticator(t.Context(), func(context.Context, ServerAuthRequest) (string, error) {
+		return "", errors.New("backend secret detail")
+	}, request); !errors.Is(err, ErrAuth) {
+		t.Fatalf("callback error = %v", err)
+	}
+	if _, err := callServerAuthenticator(t.Context(), func(context.Context, ServerAuthRequest) (string, error) {
+		panic("synthetic panic secret")
+	}, request); !errors.Is(err, ErrAuth) {
+		t.Fatalf("callback panic = %v", err)
+	}
+	for _, id := range []string{"", "   ", "bad\nid", string(bytes.Repeat([]byte{'a'}, 129))} {
+		if validUserID(id) {
+			t.Fatalf("invalid user ID accepted: %q", id)
+		}
+	}
+}
+
+func TestServerTLSConfigKeyUsagePurposeAndOptionalPolicy(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	root := parseTestCertificate(t, pki.CA)
+	missingKU := pki.IssueClient(t, 20, func(c *x509.Certificate) { c.KeyUsage = 0 })
+	keyEncOnly := pki.IssueClient(t, 21, func(c *x509.Certificate) { c.KeyUsage = x509.KeyUsageKeyEncipherment })
+	missingEKU := pki.IssueClient(t, 22, func(c *x509.Certificate) { c.ExtKeyUsage = nil })
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	cert, err := tls.X509KeyPair(pki.Server.Certificate, pki.Server.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateFor := func(identity testkit.Identity) tls.ConnectionState {
+		leaf := parseTestCertificate(t, identity.Certificate)
+		return tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{leaf},
+			VerifiedChains:   [][]*x509.Certificate{{leaf, root}},
+		}
+	}
+	defaultCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	strictCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
+		RequireClientPurpose: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		cfg      *tls.Config
+		identity testkit.Identity
+		wantErr  bool
+	}{
+		{"default_missing_ku_compatible", defaultCfg, missingKU, false},
+		{"default_key_encipherment_only_rejected", defaultCfg, keyEncOnly, true},
+		{"default_missing_eku_compatible", defaultCfg, missingEKU, false},
+		{"default_explicit_client_ok", defaultCfg, pki.Client, false},
+		{"strict_missing_ku_rejected", strictCfg, missingKU, true},
+		{"strict_missing_eku_rejected", strictCfg, missingEKU, true},
+		{"strict_explicit_client_ok", strictCfg, pki.Client, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.cfg.VerifyConnection(stateFor(tc.identity))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("VerifyConnection = %v, want error %t", err, tc.wantErr)
+			}
+		})
+	}
+	optional, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.VerifyClientCertIfGiven,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := optional.VerifyConnection(tls.ConnectionState{}); err != nil {
+		t.Fatalf("optional absent certificate rejected without extra policy: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*ServerTLSConfigParams)
+	}{
+		{"optional_absent_pin_rejected", func(p *ServerTLSConfigParams) { p.ClientFingerprints = []string{testkit.Fingerprint(pki.Client)} }},
+		{"optional_absent_crl_rejected", func(p *ServerTLSConfigParams) {
+			p.ClientCRL = pki.RevocationList(t, time.Now(), 22)
+		}},
+		{"optional_absent_purpose_rejected", func(p *ServerTLSConfigParams) { p.RequireClientPurpose = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			params := ServerTLSConfigParams{Certificate: cert, ClientCAs: roots, ClientAuth: tls.VerifyClientCertIfGiven}
+			tc.edit(&params)
+			cfg, err := NewServerTLSConfig(params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.VerifyConnection(tls.ConnectionState{}); !errors.Is(err, ErrCertificate) {
+				t.Fatalf("absent cert with extra policy = %v, want ErrCertificate", err)
+			}
+		})
+	}
+}
+
+func TestServerTLSConfigSnapshotsPolicyInputs(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	root := parseTestCertificate(t, pki.CA)
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	cert, err := tls.X509KeyPair(pki.Server.Certificate, pki.Server.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := func(identity testkit.Identity) tls.ConnectionState {
+		leaf := parseTestCertificate(t, identity.Certificate)
+		return tls.ConnectionState{
+			PeerCertificates: []*x509.Certificate{leaf},
+			VerifiedChains:   [][]*x509.Certificate{{leaf, root}},
+		}
+	}
+	otherLeaf := pki.IssueClient(t, 8, nil)
+
+	// Pin snapshot is enforced independently of CRL/roots.
+	pins := []string{testkit.Fingerprint(pki.Client)}
+	pinCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientFingerprints: pins,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pinCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("original allowed pin rejected: %v", err)
+	}
+	if err := pinCfg.VerifyConnection(state(otherLeaf)); !errors.Is(err, ErrCertificate) {
+		t.Fatalf("original pin did not reject other leaf: %v", err)
+	}
+	pins[0] = "00:00"
+	if err := pinCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("mutated pin array affected snapshot: %v", err)
+	}
+
+	// CRL snapshot is enforced independently of pins.
+	revoked := pki.IssueClient(t, 7, nil)
+	crl := pki.RevocationList(t, time.Now(), 7)
+	crlCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
+		ClientCRL: crl,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := crlCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("non-revoked leaf rejected by CRL: %v", err)
+	}
+	if err := crlCfg.VerifyConnection(state(revoked)); !errors.Is(err, ErrCertificate) {
+		t.Fatalf("revoked leaf was not rejected: %v", err)
+	}
+	for i := range crl {
+		crl[i] = 0
+	}
+	if err := crlCfg.VerifyConnection(state(revoked)); !errors.Is(err, ErrCertificate) {
+		t.Fatalf("mutated CRL bytes affected snapshot: %v", err)
+	}
+	if err := crlCfg.VerifyConnection(state(pki.Client)); err != nil {
+		t.Fatalf("mutated CRL rejected allowed leaf: %v", err)
+	}
+
+	// The client root pool is cloned at construction.
+	rootCfg, err := NewServerTLSConfig(ServerTLSConfigParams{
+		Certificate: cert, ClientCAs: roots, ClientAuth: tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := testkit.NewPKI(t)
+	roots.AddCert(parseTestCertificate(t, other.CA))
+	otherClient := parseTestCertificate(t, other.Client.Certificate)
+	if _, err := otherClient.Verify(x509.VerifyOptions{
+		Roots: rootCfg.ClientCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err == nil {
+		t.Fatal("caller root pool mutation affected cloned ServerTLSConfig trust")
+	}
+}
+
+func parseTestCertificate(t *testing.T, data []byte) *x509.Certificate {
+	t.Helper()
+	block, _ := pem.Decode(data)
+	if block == nil {
+		t.Fatal("invalid certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
 }
