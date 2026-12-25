@@ -211,8 +211,10 @@ same production code passed under the race detector for 2.6.23
 and 2.7.9 (the same three plus `TestTLSAuthVariantsOpenVPN26`,
 `TestNegotiationPolicyOpenVPN26` and `TestCommunity27EpochPolicy`, 27.73s).
 The bounded candidate regression and rejected-TLS-candidate availability tests
-passed repeated focused runs (30/30 no-CGO and 5/5 race for unavailable
-candidates; 20/20 no-CGO and 5/5 race for rejected candidate sequences).
+passed repeated focused runs on the final head (20/20 no-CGO and 5/5 race for
+rejected candidate sequences, including the abandoned-candidate regression;
+an earlier 30/30 no-CGO and 10/10 race repeat of the rejected-candidate test
+also passed before the alert-flush change).
 
 ## Evidence records
 
