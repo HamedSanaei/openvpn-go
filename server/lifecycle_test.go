@@ -261,6 +261,56 @@ func TestCloseDuringAdmissionStalledTCPAndUDP(t *testing.T) {
 	}
 }
 
+func parseTestCertificate(t *testing.T, data []byte) *x509.Certificate {
+	t.Helper()
+	block, _ := pem.Decode(data)
+	if block == nil {
+		t.Fatal("invalid test certificate PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func addTestCA(t *testing.T, pool *x509.CertPool, ca []byte) {
+	t.Helper()
+	pool.AddCert(parseTestCertificate(t, ca))
+}
+
+func verifyFixtureClient(t *testing.T, caPEM []byte, identity testkit.Identity, want string, wantInvalid error) {
+	t.Helper()
+	roots := x509.NewCertPool()
+	addTestCA(t, roots, caPEM)
+	leaf := parseTestCertificate(t, identity.Certificate)
+	_, err := leaf.Verify(x509.VerifyOptions{
+		Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, CurrentTime: time.Now(),
+	})
+	if want == "" {
+		if err != nil {
+			t.Fatalf("expected valid fixture client: %v", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("fixture client unexpectedly verified: %s", want)
+	}
+	switch want {
+	case "unknown authority":
+		var unknown x509.UnknownAuthorityError
+		if !errors.As(err, &unknown) {
+			t.Fatalf("fixture client error = %v, want unknown authority", err)
+		}
+	case "certificate invalid":
+		var invalid x509.CertificateInvalidError
+		wantInvalidErr := wantInvalid.(*x509.CertificateInvalidError)
+		if !errors.As(err, &invalid) || invalid.Reason != wantInvalidErr.Reason {
+			t.Fatalf("fixture client error = %v, want %v", err, wantInvalidErr.Reason)
+		}
+	}
+}
+
 func startTestServer(t *testing.T, network string, cfg Config) (*Server, uint16, *countedTunnel, tunnel.PacketConn) {
 	t.Helper()
 	var server *Server
@@ -304,9 +354,16 @@ func TestServerRejectsUnauthorizedTLSAndAcceptsNextCandidate(t *testing.T) {
 	serverEKU := testkit.NewPKIWithClient(t, func(c *x509.Certificate) {
 		c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 	})
+	verifyFixtureClient(t, pki.CA, pki.Client, "", nil)
+	verifyFixtureClient(t, pki.CA, other.Client, "unknown authority", nil)
+	verifyFixtureClient(t, expired.CA, expired.Client, "certificate invalid", &x509.CertificateInvalidError{Reason: x509.Expired})
+	verifyFixtureClient(t, serverEKU.CA, serverEKU.Client, "certificate invalid", &x509.CertificateInvalidError{Reason: x509.IncompatibleUsage})
 	for _, network := range []string{"tcp", "udp"} {
 		t.Run(network, func(t *testing.T) {
-			server, port, device, serverApp := startTestServer(t, network, testServerConfig(t, pki))
+			serverCfg := testServerConfig(t, pki)
+			addTestCA(t, serverCfg.ClientCAs, expired.CA)
+			addTestCA(t, serverCfg.ClientCAs, serverEKU.CA)
+			server, port, device, serverApp := startTestServer(t, network, serverCfg)
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan error, 1)
 			go func() { done <- server.Start(ctx, device) }()

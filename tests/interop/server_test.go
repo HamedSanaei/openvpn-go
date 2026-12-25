@@ -224,6 +224,66 @@ func testNativeServerCase(t *testing.T, peer string, pki testkit.PKI, network, t
 	}
 }
 
+func awaitTLSRejection(logPath string, exited <-chan struct{}, timeout time.Duration) (bool, error) {
+	deadline := time.Now().Add(timeout)
+	for {
+		raw, err := os.ReadFile(logPath)
+		if err != nil {
+			return false, err
+		}
+		if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
+			return false, errors.New("untrusted client connected")
+		}
+		processExited := false
+		select {
+		case <-exited:
+			processExited = true
+		default:
+		}
+		reachedHandshake := bytes.Contains(raw, []byte("VERIFY OK: depth=0"))
+		// A rejected client sees either the server's TLS alert or an immediate
+		// transport reset after its server certificate was verified. Unrelated
+		// startup/configuration/TUN errors never reach depth-0 verification.
+		rejected := reachedHandshake && (bytes.Contains(raw, []byte("Received fatal SSL alert")) ||
+			bytes.Contains(raw, []byte("TLS Error")) || bytes.Contains(raw, []byte("Connection reset")))
+		if rejected {
+			return true, nil
+		}
+		if processExited {
+			if !reachedHandshake {
+				return false, errors.New("client exited before the TLS handshake")
+			}
+			return false, errors.New("client exited without a TLS rejection")
+		}
+		if time.Now().After(deadline) {
+			return false, errors.New("client did not fail promptly")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestAwaitTLSRejectionHandlesPreExitedChild(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "client.log")
+	if err := os.WriteFile(file, []byte("VERIFY OK: depth=0\nReceived fatal SSL alert: unknown CA\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	close(exited)
+	rejected, err := awaitTLSRejection(file, exited, time.Second)
+	if err != nil || !rejected {
+		t.Fatalf("pre-exited rejection = %t, %v", rejected, err)
+	}
+	badFile := filepath.Join(t.TempDir(), "bad.log")
+	if err := os.WriteFile(badFile, []byte("Options error: --dev is invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	badExit := make(chan struct{})
+	close(badExit)
+	if rejected, err := awaitTLSRejection(badFile, badExit, time.Second); err == nil || rejected {
+		t.Fatalf("unrelated startup error accepted as TLS rejection: %t, %v", rejected, err)
+	}
+}
+
 func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
 	peer := interopPeer(t)
 	version := os.Getenv("OPENVPN_INTEROP_VERSION")
@@ -279,54 +339,54 @@ func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
 			}
 			defer log.Close()
 			clientCtx, clientCancel := context.WithTimeout(ctx, 6*time.Second)
-			defer clientCancel()
 			cmd := exec.CommandContext(clientCtx, peer, "--config", file,
 				"--disable-dco", "--ifconfig-noexec", "--route-noexec",
 				"--connect-retry-max", "1", "--connect-retry", "1", "1", "--verb", "4")
 			cmd.Stdout, cmd.Stderr = log, log
 			if err := cmd.Start(); err != nil {
+				clientCancel()
 				t.Fatal(err)
 			}
-			done := make(chan error, 1)
-			go func() { done <- cmd.Wait() }()
-			rejected := false
-			deadline := time.Now().Add(6 * time.Second)
-			for time.Now().Before(deadline) {
-				raw, _ := os.ReadFile(log.Name())
-				if bytes.Contains(raw, []byte("Initialization Sequence Completed")) {
-					t.Fatalf("untrusted client connected:\n%s", raw)
-				}
-				if bytes.Contains(raw, []byte("fatal SSL alert")) ||
-					bytes.Contains(raw, []byte("TLS Error")) ||
-					bytes.Contains(raw, []byte("Exiting due to fatal error")) {
-					rejected = true
-					break
-				}
-				select {
-				case err := <-done:
-					raw, _ = os.ReadFile(log.Name())
-					if err == nil {
-						t.Fatalf("untrusted client exited successfully:\n%s", raw)
+			var waitErr error
+			exited := make(chan struct{})
+			go func() {
+				waitErr = cmd.Wait()
+				close(exited)
+			}()
+			var reapOnce sync.Once
+			reap := func() {
+				reapOnce.Do(func() {
+					clientCancel()
+					select {
+					case <-exited:
+					case <-time.After(2 * time.Second):
+						_ = cmd.Process.Kill()
+						select {
+						case <-exited:
+						case <-time.After(2 * time.Second):
+						}
 					}
-					if !bytes.Contains(raw, []byte("fatal SSL alert")) &&
-						!bytes.Contains(raw, []byte("TLS Error")) &&
-						!bytes.Contains(raw, []byte("Exiting due to fatal error")) {
-						t.Fatalf("untrusted client exited without TLS rejection:\n%s", raw)
-					}
-					rejected = true
-				default:
-				}
-				if rejected {
-					break
-				}
-				time.Sleep(20 * time.Millisecond)
+				})
 			}
-			if !rejected {
+			t.Cleanup(func() {
+				reap()
+				if t.Failed() {
+					raw, _ := os.ReadFile(log.Name())
+					t.Logf("untrusted-client diagnostics:\n%s", raw)
+				}
+				_ = exec.Command("ip", "link", "del", "dev", device).Run()
+			})
+			rejected, err := awaitTLSRejection(log.Name(), exited, 6*time.Second)
+			if err != nil || !rejected {
 				raw, _ := os.ReadFile(log.Name())
-				t.Fatalf("untrusted client did not fail promptly:\n%s", raw)
+				t.Fatalf("untrusted client rejection = %t, %v; wait=%v\n%s", rejected, err, waitErr, raw)
 			}
-			clientCancel()
-			<-done
+			reap()
+			select {
+			case <-exited:
+			default:
+				t.Fatal("untrusted client process was not reaped")
+			}
 			select {
 			case err := <-serverDone:
 				t.Fatalf("server terminated while rejecting untrusted client: %v", err)
@@ -341,7 +401,6 @@ func TestNativeServerOpenVPNRejectsUntrustedClient(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("server did not cancel")
 			}
-			_ = exec.Command("ip", "link", "del", "dev", device).Run()
 		})
 	}
 }
