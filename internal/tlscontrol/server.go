@@ -296,6 +296,9 @@ func usableHost(addr netip.Addr, bits int) bool {
 }
 
 func classifyServerTLS(err error) error {
+	if errors.Is(err, ErrCertificate) {
+		return ErrCertificate
+	}
 	var verify *tls.CertificateVerificationError
 	var unknown x509.UnknownAuthorityError
 	var invalid x509.CertificateInvalidError

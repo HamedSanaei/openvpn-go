@@ -74,6 +74,9 @@ func dialRawClientWithIdentity(t *testing.T, network string, port uint16, pki te
 	t.Helper()
 	client, err := dialRawClientAttempt(t, network, port, pki, identityData, forceCertificate)
 	if err != nil {
+		if client != nil {
+			client.close()
+		}
 		t.Fatal(err)
 	}
 	return client
@@ -138,8 +141,7 @@ func dialRawClientAttempt(t *testing.T, network string, port uint16, pki testkit
 	}
 	client.tls = tls.Client(stream.Conn(), tlsConfig)
 	if err := client.tls.HandshakeContext(ctx); err != nil {
-		client.close()
-		return nil, err
+		return client, err
 	}
 	client.reader = bufio.NewReaderSize(client.tls, 4096)
 	return client, nil

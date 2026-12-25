@@ -467,7 +467,11 @@ func launchNativeAuthClient(t *testing.T, peer, profile, device string) func() {
 			case <-exited:
 			case <-time.After(2 * time.Second):
 				_ = cmd.Process.Kill()
-				<-exited
+				select {
+				case <-exited:
+				case <-time.After(2 * time.Second):
+					t.Errorf("native client did not exit after kill")
+				}
 			}
 		})
 	}
@@ -714,7 +718,11 @@ func expectNativeAuthFailure(t *testing.T, peer, profile, device string, wantAut
 			case <-exited:
 			case <-time.After(2 * time.Second):
 				_ = cmd.Process.Kill()
-				<-exited
+				select {
+				case <-exited:
+				case <-time.After(2 * time.Second):
+					t.Errorf("native client did not exit after kill")
+				}
 			}
 		})
 	}
@@ -803,7 +811,11 @@ func TestNativeServerOpenVPNClientPolicyDenial(t *testing.T) {
 						case <-exited:
 						case <-time.After(2 * time.Second):
 							_ = cmd.Process.Kill()
-							<-exited
+							select {
+							case <-exited:
+							case <-time.After(2 * time.Second):
+								t.Errorf("native client did not exit after kill")
+							}
 						}
 					})
 				}

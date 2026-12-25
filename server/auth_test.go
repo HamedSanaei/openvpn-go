@@ -679,7 +679,6 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 
 	// The same live server admits a valid peer and forwards real payload.
 	good := connectAndCheckPayload(t, passwordClientConfig(pki, "tcp", port, "alice", "secret", true), app)
-	good.Close()
 	select {
 	case <-identities:
 	case <-time.After(2 * time.Second):
@@ -689,6 +688,7 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("server shutdown = %v", err)
 	}
+	good.Close()
 
 	// Real TLS path: incompatible KeyUsage is rejected by default; absent
 	// KeyUsage remains compatible by default.
@@ -713,6 +713,9 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 			go func() { _ = serverRaw.Start(runCtx, dev) }()
 			leaf := pki.IssueClient(t, 70, tc.edit)
 			raw, handshakeErr := dialRawClientAttempt(t, "tcp", port, pki, leaf, true)
+			if raw != nil {
+				defer raw.close()
+			}
 			if tc.wantGood {
 				if handshakeErr != nil {
 					t.Fatal(handshakeErr)
@@ -723,15 +726,11 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 				case <-time.After(2 * time.Second):
 					t.Fatal("absent KU leaf was not admitted")
 				}
-				raw.close()
 			} else {
-				if raw != nil {
-					raw.close()
-				}
 				select {
 				case serverErr := <-errs:
 					if !errors.Is(serverErr, tlscontrol.ErrCertificate) {
-						t.Fatalf("incompatible KU rejection = %v", serverErr)
+						t.Fatalf("incompatible KU rejection = %v (client handshake=%v)", serverErr, handshakeErr)
 					}
 				case <-time.After(2 * time.Second):
 					t.Fatal("incompatible KU leaf was not rejected")
