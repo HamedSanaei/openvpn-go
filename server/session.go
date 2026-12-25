@@ -104,6 +104,9 @@ func runServerSession(ctx context.Context, packets tunnel.PacketConn, session *s
 
 shutdown:
 	terminal := context.Cause(sessionCtx)
+	if ctx.Err() != nil {
+		terminal = context.Cause(ctx)
+	}
 	if terminal == nil {
 		terminal = ctx.Err()
 	}

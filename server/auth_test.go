@@ -9,6 +9,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,21 +57,34 @@ func passwordClientConfig(pki testkit.PKI, network string, port uint16, username
 	return cfg
 }
 
-func connectAndCheckPayload(t *testing.T, cfg client.Config, serverApp transport.PacketConn) *client.Client {
+func connectAndCheckPayload(t *testing.T, cfg client.Config, serverApp transport.PacketConn) (*client.Client, func()) {
 	t.Helper()
 	c, err := client.New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Connect(t.Context()); err != nil {
+		_ = c.Close()
 		t.Fatal(err)
 	}
 	clientDevice, clientApp := testkit.PacketPipe(8, transport.DefaultPacketSize)
-	defer clientDevice.Close()
-	defer clientApp.Close()
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() { _ = c.Run(ctx, clientDevice) }()
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = c.Run(ctx, clientDevice)
+	}()
+	var stopOnce sync.Once
+	stop := func() {
+		stopOnce.Do(func() {
+			cancel()
+			_ = c.Close()
+			<-runDone
+			_ = clientDevice.Close()
+			_ = clientApp.Close()
+		})
+	}
+	t.Cleanup(stop)
 	if err := clientApp.WritePacket(t.Context(), ipv4Packet("10.49.0.2", "10.49.0.1", []byte("auth-ok"))); err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +95,16 @@ func connectAndCheckPayload(t *testing.T, cfg client.Config, serverApp transport
 	if err != nil || string(buf[20:n]) != "auth-ok" {
 		t.Fatalf("payload after auth = %d %v", n, err)
 	}
-	return c
+	if err := serverApp.WritePacket(t.Context(), ipv4Packet("10.49.0.1", "10.49.0.2", []byte("auth-reply"))); err != nil {
+		t.Fatal(err)
+	}
+	readCtx, readCancel = context.WithTimeout(t.Context(), 2*time.Second)
+	n, err = clientApp.ReadPacket(readCtx, buf)
+	readCancel()
+	if err != nil || string(buf[20:n]) != "auth-reply" {
+		t.Fatalf("reverse payload after auth = %d %v", n, err)
+	}
+	return c, stop
 }
 
 func TestAuthModesEndToEnd(t *testing.T) {
@@ -138,8 +161,7 @@ func TestAuthModesEndToEnd(t *testing.T) {
 				} else {
 					clientCfg = passwordClientConfig(pki, network, port, "alice", "secret", tc.cert)
 				}
-				clientConn := connectAndCheckPayload(t, clientCfg, app)
-				defer clientConn.Close()
+				_, stopClient := connectAndCheckPayload(t, clientCfg, app)
 				select {
 				case identity := <-identities:
 					if tc.mode == CertificateOnly {
@@ -178,6 +200,7 @@ func TestAuthModesEndToEnd(t *testing.T) {
 				if err := <-done; !errors.Is(err, context.Canceled) {
 					t.Fatalf("server shutdown = %v", err)
 				}
+				stopClient()
 			})
 		}
 	}
@@ -235,12 +258,12 @@ func TestAuthRejectsWrongCredentialsWithoutLeaking(t *testing.T) {
 			if calls.Load() != 1 {
 				t.Fatalf("callback calls = %d", calls.Load())
 			}
-			goodClient := connectAndCheckPayload(t, passwordClientConfig(pki, network, port, "alice", "synthetic-password", true), app)
-			defer goodClient.Close()
+			_, stopGood := connectAndCheckPayload(t, passwordClientConfig(pki, network, port, "alice", "synthetic-password", true), app)
 			cancel()
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Fatalf("server shutdown = %v", err)
 			}
+			stopGood()
 		})
 	}
 }
@@ -482,7 +505,8 @@ func TestDefaultCertIdentityIsStableAndLeafSpecific(t *testing.T) {
 				server.identityDone = func(identity tlscontrol.ServerIdentity) { identities <- identity }
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				go func() { _ = server.Start(ctx, deviceRaw) }()
+				done := make(chan error, 1)
+				go func() { done <- server.Start(ctx, deviceRaw) }()
 				clientCfg := testClientConfig(pki, "tcp", port)
 				clientCfg.TLS.Certificate, clientCfg.TLS.PrivateKey = id.Certificate, id.PrivateKey
 				c, err := client.New(clientCfg)
@@ -495,9 +519,12 @@ func TestDefaultCertIdentityIsStableAndLeafSpecific(t *testing.T) {
 				select {
 				case got := <-identities:
 					cancel()
+					<-done
 					_ = c.Close()
 					return got.UserID
 				case <-time.After(2 * time.Second):
+					cancel()
+					<-done
 					_ = c.Close()
 					t.Fatal("identity missing")
 					return ""
@@ -580,7 +607,8 @@ func TestOptionalCertificatePolicyAndCertOnlyCallback(t *testing.T) {
 		serverRaw.identityDone = func(id tlscontrol.ServerIdentity) { ids <- id }
 		runCtx, runCancel := context.WithCancel(t.Context())
 		defer runCancel()
-		go func() { _ = serverRaw.Start(runCtx, dev) }()
+		done := make(chan error, 1)
+		go func() { done <- serverRaw.Start(runCtx, dev) }()
 		clientCfg := testClientConfig(pki, network, port)
 		clientCfg.TLS.Certificate, clientCfg.TLS.PrivateKey = identity.Certificate, identity.PrivateKey
 		c, err := client.New(clientCfg)
@@ -591,14 +619,18 @@ func TestOptionalCertificatePolicyAndCertOnlyCallback(t *testing.T) {
 		if err != nil {
 			_ = c.Close()
 			runCancel()
+			<-done
 			return tlscontrol.ServerIdentity{}, err
 		}
 		select {
 		case id := <-ids:
-			_ = c.Close()
 			runCancel()
+			<-done
+			_ = c.Close()
 			return id, nil
 		case <-time.After(2 * time.Second):
+			runCancel()
+			<-done
 			_ = c.Close()
 			t.Fatal("identity not published")
 			return tlscontrol.ServerIdentity{}, nil
@@ -678,7 +710,7 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 	dropCancel()
 
 	// The same live server admits a valid peer and forwards real payload.
-	good := connectAndCheckPayload(t, passwordClientConfig(pki, "tcp", port, "alice", "secret", true), app)
+	_, stopGood := connectAndCheckPayload(t, passwordClientConfig(pki, "tcp", port, "alice", "secret", true), app)
 	select {
 	case <-identities:
 	case <-time.After(2 * time.Second):
@@ -688,7 +720,7 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("server shutdown = %v", err)
 	}
-	good.Close()
+	stopGood()
 
 	// Real TLS path: incompatible KeyUsage is rejected by default; absent
 	// KeyUsage remains compatible by default.
@@ -710,7 +742,8 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 			serverRaw.identityDone = func(id tlscontrol.ServerIdentity) { ids <- id }
 			runCtx, runCancel := context.WithCancel(t.Context())
 			defer runCancel()
-			go func() { _ = serverRaw.Start(runCtx, dev) }()
+			subDone := make(chan error, 1)
+			go func() { subDone <- serverRaw.Start(runCtx, dev) }()
 			leaf := pki.IssueClient(t, 70, tc.edit)
 			raw, handshakeErr := dialRawClientAttempt(t, "tcp", port, pki, leaf, true)
 			if raw != nil {
@@ -742,6 +775,7 @@ func TestOptionalModePresentedInvalidCertificatesAndMissingCredentials(t *testin
 				}
 			}
 			runCancel()
+			<-subDone
 		})
 	}
 }
@@ -826,7 +860,8 @@ func TestPasswordOnlyVerifiesServerIdentity(t *testing.T) {
 	defer dev.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	go func() { _ = server.Start(ctx, dev) }()
+	done := make(chan error, 1)
+	go func() { done <- server.Start(ctx, dev) }()
 	for _, edit := range []func(*client.Config){
 		func(c *client.Config) { c.TLS.CA = other.CA },
 		func(c *client.Config) { c.Endpoints[0].ServerName = "wrong.example.test" },
@@ -844,4 +879,6 @@ func TestPasswordOnlyVerifiesServerIdentity(t *testing.T) {
 			t.Fatalf("server identity rejection = %v calls=%d", err, calls.Load())
 		}
 	}
+	cancel()
+	<-done
 }
