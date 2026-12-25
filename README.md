@@ -319,7 +319,10 @@ refresh liveness or bill session counters. Candidate work is bounded by an
 independent server-wide token bucket using the configured admission rate/burst,
 a one-second candidate age limit, and at most one queued plus one in-flight
 candidate per eligible session; there is no instantaneous cryptographic cutoff
-claim. Closing/canceled sessions stop accepting candidates, drain queued work
+claim. With the maximum 4096 sessions, worst-case retained candidate packet
+bytes are bounded by two 16 KiB transport-limit packets per active session
+(128 MiB excluding address, channel and allocator overhead); slots are not
+preallocated packet buffers. Closing/canceled sessions stop accepting candidates, drain queued work
 and account drops before the final snapshot/callback; current-generation traffic
 may migrate during a pending rekey while a later rekey continues over the new
 endpoint, and in-flight old-endpoint writes may finish. `Server.Stats()` exposes

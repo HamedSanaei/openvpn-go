@@ -63,7 +63,10 @@
 // Actual verification work is bounded by token-bucket admitted candidates,
 // finite candidate age, and at most one queued plus one in-flight candidate per
 // eligible session; it is not an instantaneous global cryptographic cutoff
-// claim. The existing session worker verifies each candidate with the existing
+// claim. With the maximum 4096 sessions, worst-case retained candidate packet
+// bytes are bounded by two 16 KiB transport-limit packets per active session
+// (128 MiB excluding address, channel and allocator overhead); slots are not
+// preallocated packet buffers. The existing session worker verifies each candidate with the existing
 // data channel under dataPlane.mu and requires its actual current cryptographic
 // generation (not only the 3-bit wire key ID), a strictly newer packet ID than
 // the current authenticated high-water mark within the key packet limit, and

@@ -249,8 +249,15 @@ separate).
   queued plus one in-flight in the existing inbound worker; no new goroutine)
   and expire after one second. The bound is token-bucket admitted candidates,
   finite candidate age and the per-session queue/in-flight limit, not an
-  instantaneous global cryptographic cutoff.
-- The existing session worker, while holding `dataPlane.mu`, performs a single
+  instantaneous global cryptographic cutoff. With the maximum 4096 sessions,
+  retained candidate packet bytes are bounded by two 16 KiB transport-limit
+  packets per active session (128 MiB excluding address/channel/allocator
+  overhead); slots are not preallocated packet buffers.
+- The existing inbound worker schedules fairly between ready bound traffic and
+migration candidates: after processing a candidate (accepted or rejected), an
+already-ready ordinary bound frame gets one deterministic opportunity before the
+next candidate, while candidate-only progress continues nonblocking. The worker,
+while holding `dataPlane.mu`, performs a single
   `Channel.OpenOwned` and requires the actual current cryptographic generation,
   a strictly newer packet ID than the current authenticated high-water mark,
   within the key packet limit, and either exact OpenVPN keepalive or valid
@@ -463,17 +470,17 @@ cookies in the `unshare --net` Ubuntu x86_64 lab:
 
 | Peer | Executable SHA-256 | Modes | Result |
 |---|---|---|---|
-| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | Plain, `tls-crypt`, `tls-crypt-v2` (all `CookieForced`): fresh payload + keepalive migration + later rekey | 3/3 modes passed in 18.56s (fresh payload/cumulative accounting/identity, keepalive no payload billing, later rekey, final cleanup). |
-| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | Plain, `tls-crypt`, `tls-crypt-v2` (all `CookieForced`): fresh payload + keepalive migration + later rekey | 3/3 modes passed in 18.78s (fresh payload/cumulative accounting/identity, keepalive no payload billing, later rekey, final cleanup). |
+| Community 2.6.23 | `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481` | Plain, `tls-crypt`, `tls-crypt-v2` (all `CookieForced`): fresh payload + keepalive migration + later rekey | 3/3 modes passed in 18.45s (fresh payload/cumulative accounting/identity, keepalive no payload billing, later rekey, final cleanup). |
+| Community 2.7.9 | `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c` | Plain, `tls-crypt`, `tls-crypt-v2` (all `CookieForced`): fresh payload + keepalive migration + later rekey | 3/3 modes passed in 18.91s (fresh payload/cumulative accounting/identity, keepalive no payload billing, later rekey, final cleanup). |
 
 The full A10 combined inbound/outbound interop regression rerun with
 `TestNativeServerOpenVPNUDPFloat` included under `-race` passed against both
 pinned peers: 2.7.9 reached 17/17 top-level suites (66/66 inbound leaf cases
 across 9/9 suites plus 170/170 outbound leaf cases), 255 PASS log lines,
-0 FAIL, 0 SKIP, package 115.679s (123s wall); 2.6.23 reached 16 applicable
+0 FAIL, 0 SKIP, package 116.547s (120s wall); 2.6.23 reached 16 applicable
 top-level suites plus 1 version-gated `TestCommunity27EpochPolicy` SKIP
 (66/66 inbound leaf cases across 9/9 suites plus 168/168 applicable outbound
-leaf cases), 252 PASS log lines, 0 FAIL, 1 SKIP, package 122.082s (124s wall).
+leaf cases), 252 PASS log lines, 0 FAIL, 1 SKIP, package 122.861s (125s wall).
 
 ## Evidence records
 
