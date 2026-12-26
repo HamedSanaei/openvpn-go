@@ -674,8 +674,10 @@ operational evaluation rather than full production capacity certification.
 
 ### 2026-12-26 A11/A12 native server adapter and pinned-peer qualification
 
-Executed on tested implementation/test head
-`5ed8dd81f2e3fadae37bdb68ab1cfec29fbfe7ad` on base `9e82950d63dc2e457e4e683771aacddfd2c3f5c6`
+Executed on qualification implementation/test head
+`5ed8dd81f2e3fadae37bdb68ab1cfec29fbfe7ad` (follow-up example-only commit
+`ec8eddc718c43ed859cab62e467d9d80b56f3b11` re-verified by example unit/race
+and both-peer executable smoke) on base `9e82950d63dc2e457e4e683771aacddfd2c3f5c6`
 in an isolated `unshare --net --mount --propagation private` lab with private
 `/run/netns` and explicit `OPENVPN_ADAPTER_TEST=1` / `OPENVPN_TUN_TEST=1` opt-in.
 Local verification used pinned Go 1.26.11 in WSL Ubuntu 24.04.4 for main

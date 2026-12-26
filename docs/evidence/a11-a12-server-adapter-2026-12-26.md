@@ -8,10 +8,14 @@ capacity certification and do not claim the full OpenVPN compatibility matrix.
 ## Environment and pins
 
 - Repository base: `9e82950d63dc2e457e4e683771aacddfd2c3f5c6`; branch
-  `feat/server-adapter-a11-a12`. Tested implementation/test head:
+  `feat/server-adapter-a11-a12`. Qualification implementation/test head:
   `5ed8dd81f2e3fadae37bdb68ab1cfec29fbfe7ad` (includes adapter, example,
-  interop tests and review fixes). Remaining docs/evidence changes after that
-  head are documentation-only.
+  interop tests and review fixes). Follow-up example-only commit
+  `ec8eddc718c43ed859cab62e467d9d80b56f3b11` (verified TUN name/shutdown error
+  join) was re-verified by `examples/server` unit/race tests and both-peer
+  `TestNativeServerExampleExecutableAdapter` smoke runs (2.6.23 `13.02s`,
+  2.7.9 `13.32s`, race). Remaining docs/evidence changes after those heads are
+  documentation-only.
 - Host: Windows 10 Pro 26H2 build 26300; WSL2 Ubuntu 24.04.4 LTS (x86_64),
   kernel `6.6.114.1-microsoft-standard-WSL2`, GCC 13.3.0, OpenSSL 3.0.13.
 - Go: repository-pinned WSL `go1.26.11 linux/amd64` for main build/test/race/
