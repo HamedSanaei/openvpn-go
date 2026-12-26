@@ -293,7 +293,13 @@ func TestConcurrentCloseAndPacketOperations(t *testing.T) {
 			_ = d.Close()
 		}()
 	}
-	closes.Wait()
+	closesDone := make(chan struct{})
+	go func() { closes.Wait(); close(closesDone) }()
+	select {
+	case <-closesDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent Close calls did not return promptly")
+	}
 	done := make(chan struct{})
 	go func() { ops.Wait(); close(done) }()
 	select {
@@ -326,8 +332,14 @@ func TestLinuxTUNPacketConn(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
-	if _, err := Open(Config{Name: name, MTU: 1500}); err == nil {
+	if duplicate, err := Open(Config{Name: name, MTU: 1500}); err == nil {
+		_ = duplicate.Close()
 		t.Fatal("opened an already owned TUN interface")
+	}
+	loBefore, err := net.InterfaceByName("lo")
+	if err != nil {
+		_ = d.Close()
+		t.Fatalf("sentinel loopback unavailable: %v", err)
 	}
 	if _, err := net.InterfaceByName(name); err != nil {
 		_ = d.Close()
@@ -415,5 +427,9 @@ func TestLinuxTUNPacketConn(t *testing.T) {
 			t.Fatalf("TUN interface %q persisted after Close", name)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+	loAfter, err := net.InterfaceByName("lo")
+	if err != nil || loAfter.Index != loBefore.Index {
+		t.Fatalf("unrelated loopback interface changed: before=%+v after=%+v err=%v", loBefore, loAfter, err)
 	}
 }

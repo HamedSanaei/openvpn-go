@@ -19,8 +19,9 @@ import (
 const pollInterval = 50 * time.Millisecond
 
 // Device is an exclusively owned, nonpersistent Layer 3 Linux TUN adapter.
-// It implements tunnel.PacketConn. The caller owns the device and must Close
-// it after Server.Start returns and all borrowed operations have finished.
+// It implements tunnel.PacketConn. A zero Device is not usable; obtain one
+// through Open. The caller owns the device and must Close it after
+// Server.Start returns and all borrowed operations have finished.
 type Device struct {
 	fd     int
 	name   string
@@ -62,9 +63,14 @@ func Open(cfg Config) (*Device, error) {
 		_ = unix.Close(fd)
 		return nil, fmt.Errorf("create tun %q: %w", cfg.Name, err)
 	}
+	actual := req.Name()
+	if actual != cfg.Name {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("%w: kernel created interface name %q for requested %q", ErrConfig, actual, cfg.Name)
+	}
 	life, cancel := context.WithCancel(context.Background())
 	d := &Device{
-		fd: fd, name: cfg.Name, mtu: cfg.MTU, buffer: make([]byte, transport.MaxPacketSize+1),
+		fd: fd, name: actual, mtu: cfg.MTU, buffer: make([]byte, transport.MaxPacketSize+1),
 		life: life, cancel: cancel,
 	}
 	d.cond = sync.NewCond(&d.mu)
@@ -239,9 +245,6 @@ func (d *Device) Close() error {
 		d.mu.Lock()
 		d.closing = true
 		d.cancel()
-		d.mu.Unlock()
-
-		d.mu.Lock()
 		for d.ops > 0 {
 			d.cond.Wait()
 		}

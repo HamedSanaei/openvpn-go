@@ -5,6 +5,7 @@ package interop_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -28,6 +30,9 @@ import (
 
 func requireAdapterLabPrivileges(t *testing.T) {
 	t.Helper()
+	if os.Getenv("OPENVPN_ADAPTER_TEST") != "1" {
+		t.Skip("set OPENVPN_ADAPTER_TEST=1 explicitly inside a disposable network and mount namespace; opt-in is not itself isolation")
+	}
 	if os.Geteuid() != 0 {
 		t.Skip("real adapter interoperability requires root/CAP_NET_ADMIN in an isolated Linux network namespace")
 	}
@@ -36,6 +41,134 @@ func requireAdapterLabPrivileges(t *testing.T) {
 	}
 	if _, err := exec.LookPath("ip"); err != nil {
 		t.Skipf("real adapter interoperability requires iproute2: %v", err)
+	}
+}
+
+var adapterLabSequence atomic.Uint32
+
+func adapterIP(t *testing.T, args ...string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if output, err := exec.CommandContext(ctx, "ip", args...).CombinedOutput(); err != nil {
+		t.Fatalf("prepare isolated network: %v: %s", err, output)
+	}
+}
+
+func adapterIPCommand(args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "ip", args...).CombinedOutput()
+}
+
+func adapterAbsent(output []byte, err error) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(string(output))
+	for _, marker := range []string{
+		"cannot find device", "does not exist", "no such device", "no such file", "no such process", "not found",
+	} {
+		if strings.Contains(text, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyAdapterInterfaceAbsent(t *testing.T, name string) {
+	t.Helper()
+	if _, err := net.InterfaceByName(name); err == nil {
+		t.Errorf("owned interface %q persisted after cleanup", name)
+	}
+}
+
+func verifyAdapterNSInterfaceAbsent(t *testing.T, ns, name string) {
+	t.Helper()
+	output, err := adapterIPCommand("-n", ns, "link", "show", "dev", name)
+	if err == nil {
+		t.Errorf("owned interface %q persisted in namespace %q", name, ns)
+		return
+	}
+	if !adapterAbsent(output, err) {
+		t.Errorf("verify interface %q absent in namespace %q: %v: %s", name, ns, err, output)
+	}
+}
+
+type adapterNetwork struct {
+	ns         string
+	serverTUN  string
+	clientTUN  string
+	serverVeth string
+	clientVeth string
+}
+
+func startAdapterNetwork(t *testing.T, suffix string) *adapterNetwork {
+	t.Helper()
+	seq := adapterLabSequence.Add(1) % 100
+	suffix = fmt.Sprintf("%s%02d", suffix, seq)
+	ns := fmt.Sprintf("a11%s%d", suffix, os.Getpid()%10000)
+	serverVeth := "a11v" + suffix + "s"
+	clientVeth := "a11v" + suffix + "c"
+	serverTUN := "a11s" + suffix
+	clientTUN := "tun" + suffix
+	for _, name := range []string{ns, serverVeth, clientVeth, serverTUN, clientTUN} {
+		if len(name) > 15 {
+			t.Fatalf("adapter lab resource name %q exceeds IFNAMSIZ", name)
+		}
+	}
+	loBefore, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatalf("isolated lab requires loopback: %v", err)
+	}
+	sentinelRoute := fmt.Sprintf("198.51.%d.0/24", 100+int(seq))
+	adapterIP(t, "route", "add", sentinelRoute, "dev", "lo")
+	t.Cleanup(func() {
+		loAfter, err := net.InterfaceByName("lo")
+		if err != nil || loAfter.Index != loBefore.Index {
+			t.Errorf("sentinel loopback changed: before=%+v after=%+v err=%v", loBefore, loAfter, err)
+		}
+		output, err := adapterIPCommand("route", "show")
+		if err != nil || !bytes.Contains(output, []byte(sentinelRoute)) {
+			t.Errorf("sentinel route %s changed during lab: %v: %s", sentinelRoute, err, output)
+		}
+		if out, err := adapterIPCommand("route", "del", sentinelRoute, "dev", "lo"); err != nil && !adapterAbsent(out, err) {
+			t.Errorf("delete sentinel route: %v: %s", err, out)
+		}
+		if out, err := adapterIPCommand("route", "show"); err != nil || bytes.Contains(out, []byte(sentinelRoute)) {
+			t.Errorf("sentinel route persisted after cleanup: %v: %s", err, out)
+		}
+	})
+
+	adapterIP(t, "netns", "add", ns)
+	t.Cleanup(func() {
+		verifyAdapterNSInterfaceAbsent(t, ns, clientTUN)
+		if output, err := adapterIPCommand("netns", "del", ns); err != nil && !adapterAbsent(output, err) {
+			t.Errorf("delete namespace %s: %v: %s", ns, err, output)
+		}
+		if _, err := os.Stat("/run/netns/" + ns); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("namespace %s persisted after cleanup: %v", ns, err)
+		}
+	})
+	adapterIP(t, "link", "add", clientVeth, "type", "veth", "peer", "name", serverVeth)
+	t.Cleanup(func() {
+		if output, err := adapterIPCommand("link", "del", serverVeth); err != nil && !adapterAbsent(output, err) {
+			t.Errorf("delete server veth: %v: %s", err, output)
+		}
+		verifyAdapterInterfaceAbsent(t, serverVeth)
+		verifyAdapterNSInterfaceAbsent(t, ns, clientVeth)
+	})
+	adapterIP(t, "link", "set", clientVeth, "netns", ns)
+	adapterIP(t, "addr", "add", "192.0.2.1/30", "dev", serverVeth)
+	adapterIP(t, "link", "set", serverVeth, "up")
+	adapterIP(t, "-6", "addr", "add", "2001:db8:49::1/64", "dev", serverVeth, "nodad")
+	adapterIP(t, "-n", ns, "link", "set", "lo", "up")
+	adapterIP(t, "-n", ns, "addr", "add", "192.0.2.2/30", "dev", clientVeth)
+	adapterIP(t, "-n", ns, "link", "set", clientVeth, "up")
+	adapterIP(t, "-n", ns, "-6", "addr", "add", "2001:db8:49::2/64", "dev", clientVeth, "nodad")
+	return &adapterNetwork{
+		ns: ns, serverTUN: serverTUN, clientTUN: clientTUN,
+		serverVeth: serverVeth, clientVeth: clientVeth,
 	}
 }
 
@@ -106,6 +239,20 @@ func (s *adapterService) serveUDP(conn net.PacketConn) {
 	}()
 }
 
+func writeAdapterAll(w io.Writer, payload []byte) error {
+	for len(payload) != 0 {
+		n, err := w.Write(payload)
+		if err != nil {
+			return err
+		}
+		if n <= 0 || n > len(payload) {
+			return io.ErrShortWrite
+		}
+		payload = payload[n:]
+	}
+	return nil
+}
+
 func (s *adapterService) serveTCP(listener net.Listener) {
 	s.wg.Add(1)
 	go func() {
@@ -138,7 +285,7 @@ func (s *adapterService) serveTCP(listener net.Listener) {
 					if err != nil {
 						return
 					}
-					if _, err := conn.Write(buf[:n]); err != nil {
+					if err := writeAdapterAll(conn, buf[:n]); err != nil {
 						return
 					}
 				}
@@ -184,31 +331,20 @@ func startAdapterLab(t *testing.T, pki testkit.PKI, suffix, network, proto, remo
 	if remoteAddr.Is6() {
 		family = "6"
 	}
-	ns := fmt.Sprintf("a11%s%d", suffix, os.Getpid()%10000)
-	serverVeth := "a11v" + suffix + "s"
-	clientVeth := "a11v" + suffix + "c"
-	serverTUN := "a11s" + suffix
-	clientTUN := "tun" + suffix
-
-	testIP(t, "netns", "add", ns)
-	t.Cleanup(func() { _ = exec.Command("ip", "netns", "del", ns).Run() })
-	testIP(t, "link", "add", clientVeth, "type", "veth", "peer", "name", serverVeth)
-	t.Cleanup(func() { _ = exec.Command("ip", "link", "del", serverVeth).Run() })
-	testIP(t, "link", "set", clientVeth, "netns", ns)
-	testIP(t, "addr", "add", "192.0.2.1/30", "dev", serverVeth)
-	testIP(t, "link", "set", serverVeth, "up")
-	testIP(t, "-6", "addr", "add", "2001:db8:49::1/64", "dev", serverVeth, "nodad")
-	testIP(t, "-n", ns, "link", "set", "lo", "up")
-	testIP(t, "-n", ns, "addr", "add", "192.0.2.2/30", "dev", clientVeth)
-	testIP(t, "-n", ns, "link", "set", clientVeth, "up")
-	testIP(t, "-n", ns, "-6", "addr", "add", "2001:db8:49::2/64", "dev", clientVeth, "nodad")
+	netw := startAdapterNetwork(t, suffix)
+	ns, clientTUN, serverTUN := netw.ns, netw.clientTUN, netw.serverTUN
 
 	cfg := nativeServerConfig(t, pki)
 	cfg.GatewayIPv6 = netip.MustParsePrefix("fd49::1/64")
 	cfg.ClientIPv6 = netip.MustParseAddr("fd49::2")
 	cfg.MaxSessions = 1
-	finals := make(chan openserver.SessionSnapshot, 1)
-	cfg.OnSessionClosed = func(snapshot openserver.SessionSnapshot) { finals <- snapshot }
+	finals := make(chan openserver.SessionSnapshot, 2)
+	cfg.OnSessionClosed = func(snapshot openserver.SessionSnapshot) {
+		select {
+		case finals <- snapshot:
+		default:
+		}
+	}
 
 	var server *openserver.Server
 	var port uint16
@@ -236,7 +372,11 @@ func startAdapterLab(t *testing.T, pki testkit.PKI, suffix, network, proto, remo
 			t.Fatal(err)
 		}
 	}
-	t.Cleanup(func() { _ = server.Close() })
+	t.Cleanup(func() {
+		if err := server.Close(); err != nil {
+			t.Errorf("close native adapter server: %v", err)
+		}
+	})
 
 	device, err := tun.Open(tun.Config{Name: serverTUN, MTU: 1500})
 	if err != nil {
@@ -246,10 +386,25 @@ func startAdapterLab(t *testing.T, pki testkit.PKI, suffix, network, proto, remo
 		}
 		t.Fatalf("open server real TUN adapter: %v", err)
 	}
-	t.Cleanup(func() { _ = device.Close() })
-	testIP(t, "link", "set", "dev", serverTUN, "mtu", "1500", "up")
-	testIP(t, "addr", "add", "10.49.0.1/24", "dev", serverTUN)
-	testIP(t, "-6", "addr", "add", "fd49::1/64", "dev", serverTUN, "nodad")
+	t.Cleanup(func() {
+		if err := device.Close(); err != nil {
+			t.Errorf("close server real TUN adapter: %v", err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if _, err := net.InterfaceByName(serverTUN); err != nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("owned TUN interface %q persisted after close", serverTUN)
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	adapterIP(t, "link", "set", "dev", serverTUN, "mtu", "1500", "up")
+	adapterIP(t, "addr", "add", "10.49.0.1/24", "dev", serverTUN)
+	adapterIP(t, "-6", "addr", "add", "fd49::1/64", "dev", serverTUN, "nodad")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	serverDone := make(chan error, 1)
@@ -258,13 +413,17 @@ func startAdapterLab(t *testing.T, pki testkit.PKI, suffix, network, proto, remo
 		cancel()
 		select {
 		case err := <-serverDone:
-			if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, openserver.ErrClosed) {
+			if err == nil {
+				t.Errorf("native adapter server Start returned nil")
+			} else if !errors.Is(err, context.Canceled) && !errors.Is(err, openserver.ErrClosed) {
 				t.Errorf("native adapter server shutdown: %v", err)
 			}
 		case <-time.After(5 * time.Second):
-			t.Error("native adapter server did not stop during cleanup")
+			t.Errorf("native adapter server did not stop during cleanup")
 		}
-		_ = server.Close()
+		if err := server.Close(); err != nil {
+			t.Errorf("close native adapter server: %v", err)
+		}
 	})
 
 	_, targets := startAdapterService(t)
@@ -297,6 +456,18 @@ func waitAdapterClientConnected(t *testing.T, logPath string, exited <-chan stru
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func configureAdapterClientTUN(t *testing.T, ns, device string, push parsedPushAssignment) {
+	t.Helper()
+	if !push.ip4.IsValid() || !push.gw4.IsValid() || !push.ip6.IsValid() || !push.gw6.IsValid() {
+		t.Fatalf("incomplete pushed tunnel assignment: %+v", push)
+	}
+	adapterIP(t, "-n", ns, "link", "set", "dev", device, "mtu", "1500", "up")
+	adapterIP(t, "-n", ns, "addr", "add", push.ip4.String()+"/32", "dev", device)
+	adapterIP(t, "-n", ns, "-6", "addr", "add", push.ip6.String(), "dev", device, "nodad")
+	adapterIP(t, "-n", ns, "route", "add", push.gw4.String()+"/32", "dev", device)
+	adapterIP(t, "-n", ns, "-6", "route", "add", push.gw6.String()+"/128", "dev", device)
 }
 
 func waitAdapterSession(t *testing.T, server *openserver.Server, description string,
@@ -342,6 +513,7 @@ func waitAdapterFinal(t *testing.T, finals <-chan openserver.SessionSnapshot, li
 			final.InvalidPayloadDrops < live.InvalidPayloadDrops ||
 			final.SourceOwnershipDrops < live.SourceOwnershipDrops ||
 			final.AuthenticationDrops < live.AuthenticationDrops ||
+			final.InboundQueueDrops < live.InboundQueueDrops ||
 			final.OutboundQueueDrops < live.OutboundQueueDrops ||
 			final.EarlyRekeyDrops < live.EarlyRekeyDrops ||
 			final.ForwardingWriteDrops < live.ForwardingWriteDrops ||
@@ -370,8 +542,8 @@ func waitAdapterSessionsRemoved(t *testing.T, server *openserver.Server) {
 }
 
 func TestNativeServerOpenVPNAdapter(t *testing.T) {
-	peer := interopPeer(t)
 	requireAdapterLabPrivileges(t)
+	peer := interopPeer(t)
 	pki := testkit.NewPKI(t)
 	for _, tc := range []struct {
 		name, suffix, network, proto, remote string
@@ -440,17 +612,28 @@ func testNativeServerAdapterCase(t *testing.T, peer string, pki testkit.PKI, suf
 		_ = log.Close()
 	})
 
-	waitAdapterClientConnected(t, logPath, exited, 8*time.Second)
-	testIP(t, "-n", lab.ns, "link", "set", "dev", lab.clientTUN, "mtu", "1500", "up")
-	testIP(t, "-n", lab.ns, "addr", "add", "10.49.0.2/32", "dev", lab.clientTUN)
-	testIP(t, "-n", lab.ns, "-6", "addr", "add", "fd49::2/64", "dev", lab.clientTUN, "nodad")
-	testIP(t, "-n", lab.ns, "route", "add", "10.49.0.1/32", "dev", lab.clientTUN)
-	testIP(t, "-n", lab.ns, "-6", "route", "add", "fd49::1/128", "dev", lab.clientTUN)
+	rawLog := waitAdapterClientConnected(t, logPath, exited, 8*time.Second)
+	push := parseNativePushReply(t, rawLog)
+	if push.topology != "subnet" ||
+		push.ip4 != netip.MustParseAddr("10.49.0.2") || push.mask4 != "255.255.255.0" ||
+		push.gw4 != netip.MustParseAddr("10.49.0.1") ||
+		push.ip6 != netip.MustParsePrefix("fd49::2/64") || push.gw6 != netip.MustParseAddr("fd49::1") ||
+		!push.hasPeer || push.cipher != "AES-256-GCM" {
+		t.Fatalf("unexpected official adapter PUSH_REPLY assignment: %+v\n%s", push, rawLog)
+	}
+	if !bytes.Contains(rawLog, []byte("tun-mtu 1500")) ||
+		!bytes.Contains(rawLog, []byte("Data Channel: cipher 'AES-256-GCM'")) ||
+		!bytes.Contains(rawLog, []byte("Control Channel: TLSv")) {
+		t.Fatalf("official adapter negotiated settings not observed in log:\n%s", rawLog)
+	}
+	configureAdapterClientTUN(t, lab.ns, lab.clientTUN, push)
 
-	probe := exec.CommandContext(t.Context(), "ip", "netns", "exec", lab.ns,
+	probeCtx, stopProbe := context.WithTimeout(t.Context(), 10*time.Second)
+	probe := exec.CommandContext(probeCtx, "ip", "netns", "exec", lab.ns,
 		mustExecutable(t), "-test.run", "^TestNativeServerAdapterClientProbe$", "-test.v")
-	probe.Env = append(os.Environ(), "OPENVPN_ADAPTER_PROBE=1", "OPENVPN_ADAPTER_TARGETS="+lab.targets)
+	probe.Env = append(os.Environ(), "OPENVPN_ADAPTER_TEST=1", "OPENVPN_ADAPTER_PROBE=1", "OPENVPN_ADAPTER_TARGETS="+lab.targets)
 	out, err := probe.CombinedOutput()
+	stopProbe()
 	if err != nil || !bytes.Contains(out, []byte("adapter-probe-ok")) {
 		t.Fatalf("namespace application probe failed: %v\n%s", err, out)
 	}
@@ -499,18 +682,18 @@ func probeAdapterTargets(spec string) error {
 		}
 		_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
 		payload := []byte("adapter-" + network)
-		if _, err := conn.Write(payload); err != nil {
+		if err := writeAdapterAll(conn, payload); err != nil {
 			_ = conn.Close()
 			return fmt.Errorf("write %s: %w", network, err)
 		}
-		buf := make([]byte, 128)
-		n, err := conn.Read(buf)
-		_ = conn.Close()
-		if err != nil {
+		buf := make([]byte, len(payload))
+		if _, err := io.ReadFull(conn, buf); err != nil {
+			_ = conn.Close()
 			return fmt.Errorf("read %s: %w", network, err)
 		}
-		if !bytes.Equal(buf[:n], payload) {
-			return fmt.Errorf("echo %s = %q, want %q", network, buf[:n], payload)
+		_ = conn.Close()
+		if !bytes.Equal(buf, payload) {
+			return fmt.Errorf("echo %s = %q, want %q", network, buf, payload)
 		}
 	}
 	return nil
@@ -526,13 +709,240 @@ func mustExecutable(t *testing.T) string {
 }
 
 func TestNativeServerAdapterClientProbe(t *testing.T) {
-	if os.Getenv("OPENVPN_ADAPTER_PROBE") != "1" {
-		t.Skip("run by TestNativeServerOpenVPNAdapter")
+	if os.Getenv("OPENVPN_ADAPTER_TEST") != "1" || os.Getenv("OPENVPN_ADAPTER_PROBE") != "1" {
+		t.Skip("run by TestNativeServerOpenVPNAdapter inside the opted-in isolated lab")
 	}
 	if err := probeAdapterTargets(os.Getenv("OPENVPN_ADAPTER_TARGETS")); err != nil {
 		t.Fatal(err)
 	}
 	fmt.Println("adapter-probe-ok")
+}
+
+func buildExampleServerBinary(t *testing.T) string {
+	t.Helper()
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Skipf("real example qualification requires the go toolchain: %v", err)
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := dir
+	for {
+		if _, err := os.Stat(filepath.Join(root, "go.mod")); err == nil {
+			break
+		}
+		parent := filepath.Dir(root)
+		if parent == root {
+			t.Fatal("module root not found for examples/server build")
+		}
+		root = parent
+	}
+	binary := filepath.Join(t.TempDir(), "ovpn-example-server")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, goBin, "build", "-o", binary, "./examples/server")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(),
+		"GOCACHE="+filepath.Join(t.TempDir(), "gocache"),
+		"GOTMPDIR="+t.TempDir(),
+	)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build examples/server: %v\n%s", err, output)
+	}
+	return binary
+}
+
+func TestNativeServerExampleExecutableAdapter(t *testing.T) {
+	requireAdapterLabPrivileges(t)
+	peer := interopPeer(t)
+	pki := testkit.NewPKI(t)
+	binary := buildExampleServerBinary(t)
+	netw := startAdapterNetwork(t, "ex")
+	remote := "192.0.2.1"
+	probe, err := net.ListenPacket("udp4", remote+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := uint16(probe.LocalAddr().(*net.UDPAddr).Port)
+	_ = probe.Close()
+
+	dir := t.TempDir()
+	certPath := filepath.Join(dir, "server.crt")
+	keyPath := filepath.Join(dir, "server.key")
+	caPath := filepath.Join(dir, "ca.crt")
+	for path, data := range map[string][]byte{
+		certPath: pki.Server.Certificate, keyPath: pki.Server.PrivateKey, caPath: pki.CA,
+	} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log, err := os.CreateTemp(dir, "example-server-log-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPath := log.Name()
+	serverCtx, stopServerContext := context.WithCancel(t.Context())
+	cmd := exec.CommandContext(serverCtx, binary,
+		"-network", "udp", "-listen", net.JoinHostPort(remote, fmt.Sprintf("%d", port)),
+		"-cert", certPath, "-key", keyPath, "-ca", caPath,
+		"-gateway", "10.49.0.1/24", "-gateway6", "fd49::1/64",
+		"-tun", netw.serverTUN, "-mtu", "1500", "-sessions", "1")
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Start(); err != nil {
+		stopServerContext()
+		_ = log.Close()
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait(); close(exited) }()
+	var stopOnce sync.Once
+	var stopErr error
+	stop := func() error {
+		stopOnce.Do(func() {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+			select {
+			case stopErr = <-exited:
+			case <-time.After(5 * time.Second):
+				_ = cmd.Process.Kill()
+				select {
+				case stopErr = <-exited:
+				case <-time.After(5 * time.Second):
+					t.Errorf("example server did not stop")
+				}
+			}
+		})
+		return stopErr
+	}
+	t.Cleanup(func() {
+		stopServerContext()
+		_ = stop()
+		if t.Failed() {
+			if raw, err := os.ReadFile(logPath); err == nil {
+				t.Logf("example server diagnostics:\n%s", raw)
+			}
+		}
+		_ = log.Close()
+	})
+
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		if _, err := net.InterfaceByName(netw.serverTUN); err == nil {
+			break
+		}
+		select {
+		case waitErr := <-exited:
+			raw, _ := os.ReadFile(logPath)
+			t.Fatalf("examples/server exited before opening TUN (%v):\n%s", waitErr, raw)
+		default:
+		}
+		if time.Now().After(deadline) {
+			raw, _ := os.ReadFile(logPath)
+			t.Fatalf("examples/server did not create TUN %q:\n%s", netw.serverTUN, raw)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	adapterIP(t, "link", "set", "dev", netw.serverTUN, "mtu", "1500", "up")
+	adapterIP(t, "addr", "add", "10.49.0.1/24", "dev", netw.serverTUN)
+	adapterIP(t, "-6", "addr", "add", "fd49::1/64", "dev", netw.serverTUN, "nodad")
+	_, targets := startAdapterService(t)
+
+	profile := fmt.Sprintf("client\ndev %s\nproto udp4\nremote %s %d\n", netw.clientTUN, remote, port) +
+		"remote-cert-tls server\nverify-x509-name " + testkit.TestServerName + " name\n" +
+		"tls-version-min 1.2\ntls-version-max 1.3\ndata-ciphers AES-256-GCM\nauth SHA1\nnobind\n" + profilePKI(pki)
+	profileFile := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(profileFile, []byte(profile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	clientLog, err := os.CreateTemp(dir, "example-client-log-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientLogPath := clientLog.Name()
+	clientCtx, stopClientContext := context.WithCancel(t.Context())
+	clientCmd := exec.CommandContext(clientCtx, "ip", "netns", "exec", netw.ns, peer,
+		"--config", profileFile, "--disable-dco", "--ifconfig-noexec", "--route-noexec", "--verb", "4",
+		"--connect-retry-max", "1", "--connect-retry", "1", "1")
+	clientCmd.Stdout, clientCmd.Stderr = clientLog, clientLog
+	if err := clientCmd.Start(); err != nil {
+		stopClientContext()
+		_ = clientLog.Close()
+		t.Fatal(err)
+	}
+	clientExited := make(chan struct{})
+	go func() { _ = clientCmd.Wait(); close(clientExited) }()
+	var clientStopOnce sync.Once
+	stopClient := func() {
+		clientStopOnce.Do(func() {
+			stopClientContext()
+			select {
+			case <-clientExited:
+			case <-time.After(5 * time.Second):
+				t.Error("example adapter reference client did not stop")
+			}
+		})
+	}
+	t.Cleanup(func() {
+		stopClient()
+		if t.Failed() {
+			if raw, err := os.ReadFile(clientLogPath); err == nil {
+				t.Logf("example adapter client diagnostics:\n%s", raw)
+			}
+		}
+		_ = clientLog.Close()
+	})
+	rawLog := waitAdapterClientConnected(t, clientLogPath, clientExited, 8*time.Second)
+	push := parseNativePushReply(t, rawLog)
+	if push.topology != "subnet" || push.gw4 != netip.MustParseAddr("10.49.0.1") ||
+		push.gw6 != netip.MustParseAddr("fd49::1") || !push.hasPeer ||
+		!push.ip4.IsValid() || push.ip4 == push.gw4 ||
+		!push.ip6.IsValid() || !netip.MustParsePrefix("fd49::/64").Contains(push.ip6.Addr()) ||
+		push.cipher != "AES-256-GCM" {
+		t.Fatalf("unexpected example server PUSH_REPLY assignment: %+v\n%s", push, rawLog)
+	}
+	if !bytes.Contains(rawLog, []byte("tun-mtu 1500")) ||
+		!bytes.Contains(rawLog, []byte("Data Channel: cipher 'AES-256-GCM'")) ||
+		!bytes.Contains(rawLog, []byte("Control Channel: TLSv")) {
+		t.Fatalf("example server negotiated settings not observed in client log:\n%s", rawLog)
+	}
+	configureAdapterClientTUN(t, netw.ns, netw.clientTUN, push)
+	probeCmd := exec.CommandContext(t.Context(), "ip", "netns", "exec", netw.ns,
+		mustExecutable(t), "-test.run", "^TestNativeServerAdapterClientProbe$", "-test.v")
+	probeCmd.Env = append(os.Environ(), "OPENVPN_ADAPTER_TEST=1", "OPENVPN_ADAPTER_PROBE=1",
+		"OPENVPN_ADAPTER_TARGETS="+targets)
+	if out, err := probeCmd.CombinedOutput(); err != nil || !bytes.Contains(out, []byte("adapter-probe-ok")) {
+		t.Fatalf("example server namespace application probe failed: %v\n%s", err, out)
+	}
+	if err := stop(); err != nil {
+		raw, _ := os.ReadFile(logPath)
+		t.Fatalf("example server shutdown error %v:\n%s", err, raw)
+	}
+	rawServerLog, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(rawServerLog, []byte("starting OpenVPN server on")) ||
+		!bytes.Contains(rawServerLog, []byte("OpenVPN server stopped")) {
+		t.Fatalf("unexpected example server output:\n%s", rawServerLog)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		if _, err := net.InterfaceByName(netw.serverTUN); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("example server TUN %q persisted after exit", netw.serverTUN)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	rebind, err := net.ListenPacket("udp4", net.JoinHostPort(remote, fmt.Sprintf("%d", port)))
+	if err != nil {
+		t.Fatalf("example server listener was not released: %v", err)
+	}
+	_ = rebind.Close()
+	stopClient()
 }
 
 func TestNativeServerGoClientRealAdapter(t *testing.T) {
@@ -569,7 +979,7 @@ func testNativeServerGoClientAdapterCase(t *testing.T, pki testkit.PKI, suffix, 
 	if err := os.WriteFile(profilePath, []byte(profileText), 0600); err != nil {
 		t.Fatal(err)
 	}
-	worker := launchAdapterWorker(t, lab.ns, dir, profilePath, lab.clientTUN, lab.targets)
+	worker := launchAdapterWorker(t, lab.ns, dir, profilePath, lab.clientTUN, lab.targets, tlsVersion)
 	waitAdapterWorkerProbe(t, worker, 15*time.Second)
 
 	live := waitAdapterSession(t, lab.server, "Go client real adapter session with bidirectional payload", func(sessions []openserver.SessionSnapshot) bool {
@@ -610,7 +1020,7 @@ type adapterWorker struct {
 	once    sync.Once
 }
 
-func launchAdapterWorker(t *testing.T, ns, dir, profilePath, device, targets string) *adapterWorker {
+func launchAdapterWorker(t *testing.T, ns, dir, profilePath, device, targets, tlsVersion string) *adapterWorker {
 	t.Helper()
 	log, err := os.CreateTemp(dir, "go-client-log-")
 	if err != nil {
@@ -624,6 +1034,7 @@ func launchAdapterWorker(t *testing.T, ns, dir, profilePath, device, targets str
 		"OPENVPN_GO_ADAPTER_PROFILE="+profilePath,
 		"OPENVPN_GO_ADAPTER_DEVICE="+device,
 		"OPENVPN_GO_ADAPTER_TARGETS="+targets,
+		"OPENVPN_GO_ADAPTER_TLS="+tlsVersion,
 	)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -696,8 +1107,8 @@ func (w *adapterWorker) stop(t *testing.T, timeout time.Duration) error {
 }
 
 func TestGoClientRealAdapterWorker(t *testing.T) {
-	if os.Getenv("OPENVPN_GO_ADAPTER_WORKER") != "1" {
-		t.Skip("run by TestNativeServerGoClientRealAdapter")
+	if os.Getenv("OPENVPN_ADAPTER_TEST") != "1" || os.Getenv("OPENVPN_GO_ADAPTER_WORKER") != "1" {
+		t.Skip("run by TestNativeServerGoClientRealAdapter inside the opted-in isolated lab")
 	}
 	deviceName := os.Getenv("OPENVPN_GO_ADAPTER_DEVICE")
 	profilePath := os.Getenv("OPENVPN_GO_ADAPTER_PROFILE")
@@ -747,9 +1158,16 @@ func TestGoClientRealAdapterWorker(t *testing.T) {
 		t.Fatalf("Go client Connect through real adapter: %v", err)
 	}
 	info, ok := c.ControlInfo()
+	wantTLS := uint16(tls.VersionTLS12)
+	if os.Getenv("OPENVPN_GO_ADAPTER_TLS") == "1.3" {
+		wantTLS = tls.VersionTLS13
+	}
 	if !ok || info.TunnelIP != netip.MustParseAddr("10.49.0.2") ||
-		info.TunnelIPv6.Addr() != netip.MustParseAddr("fd49::2") {
-		t.Fatalf("unexpected Go client negotiation: %+v (ok=%v)", info, ok)
+		info.TunnelIPv6.Addr() != netip.MustParseAddr("fd49::2") ||
+		info.DataCipher != "AES-256-GCM" || info.DataFormat != client.DataFormatV2 ||
+		info.KeyDerivation != client.KeyDerivationTLSExporter ||
+		info.TLSVersion != wantTLS || info.MaxTunnelPacketSize != 1500 {
+		t.Fatalf("unexpected Go client negotiation: wantTLS=0x%x info=%+v (ok=%v)", wantTLS, info, ok)
 	}
 	runDone := make(chan error, 1)
 	go func() { runDone <- c.Run(ctx, adapter) }()

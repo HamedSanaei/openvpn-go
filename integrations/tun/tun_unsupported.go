@@ -4,15 +4,12 @@ package tun
 
 import (
 	"context"
-	"errors"
 
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
-// ErrUnsupported reports that the optional TUN adapter is Linux-only.
-var ErrUnsupported = errors.New("Linux TUN adapter is unavailable on this platform")
-
 // Device is an unavailable Linux TUN adapter placeholder on other platforms.
+// A zero Device is not a usable adapter; obtain one through Open.
 type Device struct{}
 
 var _ tunnel.PacketConn = (*Device)(nil)

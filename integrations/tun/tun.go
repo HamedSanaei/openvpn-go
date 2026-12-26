@@ -20,6 +20,10 @@ const DefaultMTU = 1500
 // ErrConfig reports an invalid adapter configuration.
 var ErrConfig = errors.New("invalid Linux TUN adapter configuration")
 
+// ErrUnsupported reports that the optional TUN adapter is unavailable on this
+// platform.
+var ErrUnsupported = errors.New("Linux TUN adapter is unavailable on this platform")
+
 // Config names a fresh nonpersistent Linux TUN interface and bounds its
 // complete Layer 3 packets. The caller remains responsible for configuring
 // the interface address, MTU, link state, routes and cleanup of any separately
@@ -37,7 +41,7 @@ func (c Config) normalize() (Config, error) {
 	}
 	for i := 0; i < len(c.Name); i++ {
 		ch := c.Name[i]
-		if ch <= 32 || ch >= 127 || ch == '/' || ch == ':' {
+		if ch <= 32 || ch >= 127 || ch == '/' || ch == ':' || ch == '%' {
 			return Config{}, fmt.Errorf("%w: invalid interface name", ErrConfig)
 		}
 	}
