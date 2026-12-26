@@ -8,33 +8,26 @@ capacity certification and do not claim the full OpenVPN compatibility matrix.
 ## Environment and pins
 
 - Repository base: `9e82950d63dc2e457e4e683771aacddfd2c3f5c6`; branch
-  `feat/server-adapter-a11-a12`. Tested implementation/test commits on that
-  base: `17fefe3d934b711ec8ab7f5131aa165bfa76cc16` (adapter),
-  `24e5b55208f7ba16381e96cbb0b8628db203ddb8` (example) and
-  `5a2f547d6bbe79a4ab269ff9d2769a1cd5e3a815` (interop tests + peer build
-  fallback/overrides). The remaining changes are docs/evidence only.
+  `feat/server-adapter-a11-a12`. Tested implementation/test head:
+  `5ed8dd81f2e3fadae37bdb68ab1cfec29fbfe7ad` (includes adapter, example,
+  interop tests and review fixes). Remaining docs/evidence changes after that
+  head are documentation-only.
 - Host: Windows 10 Pro 26H2 build 26300; WSL2 Ubuntu 24.04.4 LTS (x86_64),
   kernel `6.6.114.1-microsoft-standard-WSL2`, GCC 13.3.0, OpenSSL 3.0.13.
-- Go: Windows `go1.27.4 windows/amd64`; WSL `go1.27.5 linux/amd64` (module
-  requires Go 1.26.11; no project toolchain changes).
-- Official OpenVPN references: release archives downloaded from the official
-  OpenVPN GitHub release assets, SHA-256 matched to `tests/interop/build-peer.sh`
-  and detached OpenPGP signatures verified with the pinned release key
-  fingerprint `F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7`.
-  - `openvpn-2.6.23.tar.gz`: `4041c709162bec1325abf5aa8cf27a255cc477c634b15ee310411c701fc40a96`
-  - `openvpn-2.7.9.tar.gz`: `c42a6ed892ddfe2d6e3317a5040f19bec5827564affb2fe3f2b3904a94daacb1`
-  - Built test-only executable `openvpn-2.6.23`: `5dfdebf210b177e259c9fb7b04959b17e9fc1694b6db6973d1a9e425dce16040`
-  - Built test-only executable `openvpn-2.7.9`: `56220c754e773bc14660e757efdc672842952048363bcd8599625ef82e08d762`
-  - Both report `OpenVPN <version> x86_64-pc-linux-gnu [SSL (OpenSSL)] [LZO] [LZ4] [EPOLL] [MH/PKTINFO] [AEAD]`,
-    library `OpenSSL 3.0.13`, `LZO 2.10`; DCO disabled.
-- The peers used for the test runs were built from the pinned signed archives
-  with the flags in `tests/interop/build-peer.sh` (`--disable-dco
-  --disable-plugin-auth-pam --disable-systemd`). The script now accepts
-  `OPENVPN_RELEASE_BASE` and `OPENVPN_RELEASE_KEY_FILE` overrides for networks
-  where the canonical download host or `keys.openpgp.org` is unreachable, while
-  retaining the same archive SHA-256 and OpenPGP verification. The override
-  path was also exercised offline against a local HTTP mirror for 2.6.23; it
-  verified the pinned digest/signature and built a test peer successfully.
+- Go: repository-pinned WSL `go1.26.11 linux/amd64` for main build/test/race/
+  vet/architecture/fuzz/interop runs; Windows `go1.27.0 windows/amd64` for the
+  full no-CGO test run; separate `integrations/netstack` module tested with
+  `go1.27.4 linux/amd64` (its own module requirement). No project toolchain
+  changes.
+- Official OpenVPN references: the local rerun used existing pinned test-only
+  executables, reporting `OpenVPN <version> x86_64-pc-linux-gnu [SSL (OpenSSL)]
+  [LZO] [LZ4] [EPOLL] [MH/PKTINFO] [AEAD]`, OpenSSL 3.5.5, LZO 2.10, DCO
+  disabled:
+  - `openvpn-2.6.23`: SHA-256 `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481`
+  - `openvpn-2.7.9`: SHA-256 `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c`
+  The earlier sandbox run in this report used rebuilt peers from pinned signed
+  archives (2.6.23 `5dfdebf2…`, 2.7.9 `56220c75…`); the build script's pinned
+  digest/signature checks and mirror/key override path remain unchanged.
 
 All certificates, keys, profiles, credentials, tunnel addresses, server names
 and test outputs below are generated ephemeral lab inputs. No production VPN
@@ -64,7 +57,7 @@ go vet ./...
 CGO_ENABLED=0 go test ./integrations/tun ./examples/server ./tests/architecture -count=1
 go test -race ./integrations/tun ./examples/server -count=1
 go test -c -race -o /tmp/tun-race.test ./integrations/tun
-unshare -Urnm sh -c 'mount --make-rprivate / && mount -t tmpfs tmpfs /run && OPENVPN_TUN_TEST=1 /tmp/tun-race.test -test.v -test.count=1 -test.run ^TestLinuxTUNPacketConn$'
+unshare -Urnm sh -c 'mount --make-rprivate / && mount -t tmpfs tmpfs /run && mkdir -p /run/netns && ip link set lo up && OPENVPN_TUN_TEST=1 /tmp/tun-race.test -test.v -test.count=1 -test.run ^TestLinuxTUNPacketConn$'
 CGO_ENABLED=0 go test -count=30 ./integrations/tun
 go test -race -count=20 ./integrations/tun
 CGO_ENABLED=0 go test -count=30 -run '^TestUDPFloat' ./server
@@ -86,33 +79,45 @@ OPENVPN_RELEASE_KEY_FILE=/path/to/openvpn-release-key.asc \
   bash tests/interop/build-peer.sh 2.7.9 /tmp/openvpn-peer-2.7.9
 ```
 
-Real-adapter official-client and Go-client checks:
+Real-adapter official-client, runnable-example and Go-client checks. The
+explicit `OPENVPN_ADAPTER_TEST=1` opt-in is a contract/warning gate, not
+isolation by itself; always run inside a disposable private network and mount
+namespace with writable private `/run/netns`:
 
 ```sh
-OPENVPN_INTEROP_BIN=/path/to/openvpn-2.6.23 OPENVPN_INTEROP_VERSION=2.6.23 \
-  go test -v -race -count=1 -timeout=10m \
-  -run '^TestNativeServerOpenVPNAdapter$|^TestNativeServerGoClientRealAdapter$' ./tests/interop
-# Repeat with /path/to/openvpn-2.7.9 and OPENVPN_INTEROP_VERSION=2.7.9 for the
-# official-client real-adapter case; the Go-client real-adapter test is
-# independent of an official peer binary.
+sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" \
+  OPENVPN_ADAPTER_TEST=1 \
+  OPENVPN_INTEROP_BIN=/path/to/openvpn-2.6.23 OPENVPN_INTEROP_VERSION=2.6.23 \
+  unshare --net --mount --propagation private bash -c '
+    mount --make-rprivate / && mount -t tmpfs tmpfs /run && mkdir -p /run/netns && ip link set lo up &&
+    exec go test -v -race -count=1 -timeout=15m \
+      -run "^TestNativeServerOpenVPNAdapter$|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$" ./tests/interop'
+# Repeat with /path/to/openvpn-2.7.9 and OPENVPN_INTEROP_VERSION=2.7.9.
+# TestNativeServerGoClientRealAdapter is independent of an official peer binary.
 ```
 
 Full qualification selector used for the inbound (official client to Go
-server), outbound (Go client to official server), real-adapter and A10 Float
-matrix on both pinned peers:
+server), outbound (Go client to official server), real-adapter, runnable-example
+and A10 Float matrix on both pinned peers:
 
 ```sh
-OPENVPN_INTEROP_BIN=/path/to/openvpn-2.6.23 OPENVPN_INTEROP_VERSION=2.6.23 \
-  go test -v -race -count=1 -timeout=15m \
-  -run '^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$' \
-  ./tests/interop
-# Repeat with OPENVPN_INTEROP_BIN=/path/to/openvpn-2.7.9 and OPENVPN_INTEROP_VERSION=2.7.9.
+sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" \
+  OPENVPN_ADAPTER_TEST=1 \
+  OPENVPN_INTEROP_BIN=/path/to/openvpn-2.6.23 OPENVPN_INTEROP_VERSION=2.6.23 \
+  unshare --net --mount --propagation private bash -c '
+    mount --make-rprivate / && mount -t tmpfs tmpfs /run && mkdir -p /run/netns && ip link set lo up &&
+    exec go test -v -race -count=1 -timeout=15m \
+      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$" ./tests/interop'
+# Repeat with /path/to/openvpn-2.7.9 and OPENVPN_INTEROP_VERSION=2.7.9.
 ```
 
-`TestNativeServerOpenVPNAdapter` and `TestNativeServerGoClientRealAdapter`
-require root/CAP_NET_ADMIN in an isolated network namespace with `/dev/net/tun`,
-an `ip`/netns-capable kernel, and real veth/TUN interfaces. Missing privileges
-or missing pinned peers are explicit skips, never passes.
+`TestNativeServerOpenVPNAdapter`, `TestNativeServerGoClientRealAdapter` and
+`TestNativeServerExampleExecutableAdapter` require explicit
+`OPENVPN_ADAPTER_TEST=1` in addition to root/CAP_NET_ADMIN in an isolated
+network and mount namespace with `/dev/net/tun`, an `ip`/netns-capable kernel,
+real veth/TUN interfaces and writable private `/run/netns`. Opt-in is not
+isolation by itself. Without opt-in they SKIP before any privileged mutation;
+missing prerequisites or missing pinned peers are explicit skips, never passes.
 
 The recorded WSL qualification runs compiled a race test binary with
 `go test -c -race -o /tmp/interop-a12-race.test ./tests/interop`, changed to
@@ -136,16 +141,18 @@ of scope.
 | Adapter validation/ownership | `TestInvalidConfig`, `TestUnsupportedPlatform` (Windows non-Linux build), Windows `go test ./integrations/tun` | PASS |
 | Packet boundaries, MTU rejection, no retention | `TestPacketBoundariesAndNoRetention`, `TestPacketWriteResultShortWrite` | PASS |
 | Cancellation, close concurrency, rollback | `TestPacketContextCancellationAndClose`, `TestConcurrentCloseAndPacketOperations`, `TestRunRejectsInvalidTunnelAndReleasesOwnedSocket` | PASS |
-| Real privileged Linux TUN | `OPENVPN_TUN_TEST=1 go test -v -count=1 ./integrations/tun -run TestLinuxTUNPacketConn` inside isolated Linux user/network namespace | PASS (race `TestLinuxTUNPacketConn` 0.08s; IPv4/IPv6 creation, read/write, exclusive duplicate refusal and nonpersistent cleanup) |
-| Adapter repeat/race stress | `go test -count=30 ./integrations/tun`; `go test -race -count=20 ./integrations/tun` | PASS: `count=30` 3.336s; `-race -count=20` 3.590s |
-| Example defaults/validation/rollback | `go test ./examples/server` (`TestParseOptionsSecureDefaults`, `TestParseOptionsExplicitValues`, `TestParseOptionsRejectsInvalidInput`, `TestLoadTLSRejectsInvalidMaterial`, `TestRunRejectsInvalidTunnelAndReleasesOwnedSocket`) | PASS: Windows no-CGO `examples/server` 4.570s; WSL `-race` `examples/server` 1.033s (full package list in commands) |
-| Go client to Go server through real TUN adapters | `TestNativeServerGoClientRealAdapter` (UDP4/TCP4/UDP6/TCP6 outer; TLS 1.2 and 1.3; IPv4+IPv6 inner echo; controlled disconnect/final snapshot) | PASS: 8/8 subtests (race: 10.37s on 2.6.23 run, 10.51s on 2.7.9 run) |
-| Official 2.6.23 client to Go server through real TUN adapter | `TestNativeServerOpenVPNAdapter` (UDP4/TCP4/UDP6/TCP6 outer; IPv4+IPv6 inner echo; controlled disconnect/final snapshot) | PASS: 4/4 subtests (10.01s race) |
-| Official 2.7.9 client to Go server through real TUN adapter | `TestNativeServerOpenVPNAdapter` | PASS: 4/4 subtests (9.56s race) |
+| Real privileged Linux TUN | `OPENVPN_TUN_TEST=1` `TestLinuxTUNPacketConn` inside isolated private network/mount namespace | PASS (race `0.04s`; IPv4/IPv6 creation, read/write, exclusive duplicate refusal, `%` template rejection tests on all platforms and unrelated-loopback preservation) |
+| Adapter repeat/race stress | `go test -count=30 ./integrations/tun`; `go test -race -count=20 ./integrations/tun` | PASS: `count=30` 3.312s; `-race -count=20` 3.585s (Go 1.26.11 WSL) |
+| Example defaults/validation/rollback | `go test ./examples/server` (`TestParseOptionsSecureDefaults`, `TestParseOptionsExplicitValues`, `TestParseOptionsRejectsInvalidInput`, `TestLoadTLSRejectsInvalidMaterial`, `TestRunRejectsInvalidTunnelAndReleasesOwnedSocket`) | PASS: Windows Go 1.27.0 no-CGO `examples/server` 10.167s; WSL Go 1.26.11 `-race` `examples/server` 1.029s |
+| Runnable `examples/server` executable through real adapter | `TestNativeServerExampleExecutableAdapter` (builds reviewed example, explicit PKI/listen/gateway6/TUN flags, parsed PUSH_REPLY assignment/MTU/cipher/TLS assertions, bidirectional real echo, SIGTERM/exit-0, TUN and listener release, cleanup checks) | PASS: representative UDP dual-stack case on 2.6.23 `10.68s` and 2.7.9 `12.25s` (race, isolated lab) |
+| Adapter opt-in default skip | `TestNativeServerOpenVPNAdapter`, `TestNativeServerGoClientRealAdapter`, `TestNativeServerExampleExecutableAdapter` inside privileged isolated lab with `OPENVPN_INTEROP_BIN` set and `OPENVPN_ADAPTER_TEST` unset | PASS: all three **SKIP**, topology snapshot unchanged (loopback/route comparison before/after) |
+| Go client to Go server through real TUN adapters | `TestNativeServerGoClientRealAdapter` (UDP4/TCP4/UDP6/TCP6 outer; TLS 1.2 and 1.3; IPv4+IPv6 inner echo; parsed negotiation/cipher/TLS assertions; controlled disconnect/final snapshot including `InboundQueueDrops`) | PASS: 8/8 subtests (race: 10.27s on 2.6.23 run, 10.30s on 2.7.9 run) |
+| Official 2.6.23 client to Go server through real TUN adapter | `TestNativeServerOpenVPNAdapter` (UDP4/TCP4/UDP6/TCP6 outer; parsed `PUSH_REPLY` assignment/topology/MTU/cipher/TLS assertions; IPv4+IPv6 inner echo; controlled disconnect/final snapshot) | PASS: 4/4 subtests (`9.85s` race) |
+| Official 2.7.9 client to Go server through real TUN adapter | `TestNativeServerOpenVPNAdapter` | PASS: 4/4 subtests (`9.54s` race) |
 | Go client to official server matrix | Outbound pinned suites selected above | PASS (see A12 section) |
 | Official client to Go server matrix | Inbound pinned suites selected above | PASS (see A12 section) |
-| A10 final official UDP Float rerun | `TestNativeServerOpenVPNUDPFloat` on both pinned peers, plain/tls-crypt/tls-crypt-v2 with forced cookies | PASS: 3/3 modes each (2.6.23 18.91s; 2.7.9 18.84s, race) |
-| A10 focused stress | `go test -count=30 -run '^TestUDPFloat' ./server`; `go test -race -count=20 -run '^TestUDPFloat' ./server` | PASS: `count=30` 120.836s; `-race -count=20` 112.970s |
+| A10 final official UDP Float rerun | `TestNativeServerOpenVPNUDPFloat` on both pinned peers, plain/tls-crypt/tls-crypt-v2 with forced cookies | PASS: 3/3 modes each (2.6.23 18.57s; 2.7.9 18.56s, race) |
+| A10 focused stress | `go test -count=30 -run '^TestUDPFloat' ./server`; `go test -race -count=20 -run '^TestUDPFloat' ./server` | PASS: `count=30` 119s (1650 PASS lines); `-race -count=20` 86s (1100 PASS lines) |
 | Legacy Community 2.4.12/2.5.11 | Historical opt-in peers not installed; unsupported classical paths unchanged | SKIP / NOT RUN |
 | Xray egress / OpenVPN 3 differential / external load/profile / Access Server | Not part of the A11/A12 selector and external binaries/profile lab absent | NOT RUN / SKIP |
 | TAP, client-side endpoint/TCP/multipath migration, compression, DATA_V1, persistent migration history, production capacity, embedded panel/database | Out of scope | UNSUPPORTED |
@@ -154,44 +161,49 @@ of scope.
 ### A12 pinned-peer qualification (race detector, exact selector)
 
 Both runs used the race-enabled `tests/interop` test binary in an isolated
-`unshare -Urnm` Ubuntu 24.04 namespace with loopback up and `/dev/net/tun`,
-from the `tests/interop` working directory so fixture-relative paths resolve.
+`unshare --net --mount --propagation private` Ubuntu 24.04 namespace with
+private `/run/netns`, loopback up, `/dev/net/tun` and explicit
+`OPENVPN_ADAPTER_TEST=1`, from the `tests/interop` working directory so
+fixture-relative paths resolve.
 
 | Top-level suite | Leaf scenarios | 2.6.23 race | 2.7.9 race |
 |---|---:|---|---|
-| `TestNativeServerOpenVPN` | 12 | PASS 14.85s | PASS 14.58s |
-| `TestNativeServerOpenVPNRejectsUntrustedClient` | 2 | PASS 0.11s | PASS 0.08s |
-| `TestNativeServerOpenVPNAuth` | 22 | PASS 19.88s | PASS 19.57s |
-| `TestNativeServerOpenVPNClientPolicyDenial` | 4 | PASS 0.12s | PASS 0.13s |
-| `TestNativeServerOpenVPNProtectionAndCookies` | 10 | PASS 12.11s | PASS 12.11s |
-| `TestNativeServerOpenVPNPushConfiguration` | 3 | PASS 3.84s | PASS 3.76s |
-| `TestNativeServerOpenVPNAccountingAndDisconnect` | 2 | PASS 2.52s | PASS 2.83s |
-| `TestNativeServerOpenVPNMultiClientPoolAndRekey` | 8 | PASS 16.80s | PASS 18.16s |
-| `TestNativeServerOpenVPNUDPFloat` (A10) | 3 | PASS 18.91s | PASS 18.84s |
-| `TestNativeServerOpenVPNAdapter` (A11 real adapter) | 4 | PASS 10.01s | PASS 9.56s |
-| `TestNativeServerGoClientRealAdapter` (Go-to-Go real adapters) | 8 | PASS 10.37s | PASS 10.51s |
-| `TestControlOpenVPN26` (Go client → official server) | 25 | PASS 4.54s | PASS 3.66s |
-| `TestDataOpenVPN26` (Go client → official server) | 120 | PASS 14.40s | PASS 10.07s |
-| `TestDataIPv6OpenVPN26` | 1 | PASS 0.12s | PASS 0.18s |
-| `TestDataRekeyOpenVPN26` | 2 | PASS 15.00s | PASS 15.04s |
-| `TestTLSAuthVariantsOpenVPN26` | 8 | PASS 0.88s | PASS 0.52s |
-| `TestNegotiationPolicyOpenVPN26` | 5 | PASS 1.69s | PASS 1.34s |
-| `TestNativeUDPFrameLimitInAuthenticatedMTU` | 7 | PASS 0.93s | PASS 0.83s |
-| `TestCommunity27EpochPolicy` | 2 | **SKIP** (requires 2.7.9) | PASS 0.24s |
+| `TestNativeServerOpenVPN` | 12 | PASS 14.90s | PASS 14.30s |
+| `TestNativeServerOpenVPNRejectsUntrustedClient` | 2 | PASS 0.06s | PASS 0.06s |
+| `TestNativeServerOpenVPNAuth` | 22 | PASS 19.81s | PASS 19.75s |
+| `TestNativeServerOpenVPNClientPolicyDenial` | 4 | PASS 0.18s | PASS 0.12s |
+| `TestNativeServerOpenVPNProtectionAndCookies` | 10 | PASS 12.27s | PASS 12.11s |
+| `TestNativeServerOpenVPNPushConfiguration` | 3 | PASS 3.86s | PASS 3.68s |
+| `TestNativeServerOpenVPNAccountingAndDisconnect` | 2 | PASS 2.86s | PASS 2.54s |
+| `TestNativeServerOpenVPNMultiClientPoolAndRekey` | 8 | PASS 17.52s | PASS 17.60s |
+| `TestNativeServerOpenVPNUDPFloat` (A10) | 3 | PASS 18.57s | PASS 18.56s |
+| `TestNativeServerOpenVPNAdapter` (A11 real adapter) | 4 | PASS 9.85s | PASS 9.54s |
+| `TestNativeServerExampleExecutableAdapter` (A11 runnable example) | 1 | PASS 10.68s | PASS 12.25s |
+| `TestNativeServerGoClientRealAdapter` (Go-to-Go real adapters) | 8 | PASS 10.27s | PASS 10.30s |
+| `TestControlOpenVPN26` (Go client → official server) | 25 | PASS 3.96s | PASS 3.16s |
+| `TestDataOpenVPN26` (Go client → official server) | 120 | PASS 11.09s | PASS 6.62s |
+| `TestDataIPv6OpenVPN26` | 1 | PASS 0.08s | PASS 0.06s |
+| `TestDataRekeyOpenVPN26` | 2 | PASS 15.03s | PASS 13.69s |
+| `TestTLSAuthVariantsOpenVPN26` | 8 | PASS 0.65s | PASS 0.35s |
+| `TestNegotiationPolicyOpenVPN26` | 5 | PASS 1.49s | PASS 1.24s |
+| `TestNativeUDPFrameLimitInAuthenticatedMTU` | 7 | PASS 0.80s | PASS 0.54s |
+| `TestCommunity27EpochPolicy` | 2 | **SKIP** (requires 2.7.9) | PASS 0.15s |
 
-Totals from the `-test.v` result lines:
+Totals from the `-test.v` result lines on tested head `5ed8dd81…`:
 
 - **Community 2.6.23:** 10/10 inbound `TestNativeServerOpenVPN*` suites and
   70/70 leaf scenarios passed; 7/7 applicable outbound suites and 168/168 leaf
   scenarios passed; `TestNativeServerGoClientRealAdapter` passed 8/8 leaves;
-  `TestCommunity27EpochPolicy` was a version-gated **SKIP** (1 leaf).
-  Overall selected run: **18 top-level PASS + 1 SKIP**, **246 leaf PASS + 1
-  SKIP**, **266 PASS result lines, 0 FAIL, 1 SKIP**; package `PASS`.
+  `TestNativeServerExampleExecutableAdapter` passed 1/1; `TestCommunity27EpochPolicy`
+  was a version-gated **SKIP** (1 leaf). Overall selected run: **19 top-level
+  PASS + 1 SKIP**, **247 leaf PASS + 1 SKIP**, **267 PASS result lines, 0 FAIL,
+  1 SKIP**; package `PASS`; wall `155s`.
 - **Community 2.7.9:** 10/10 inbound suites and 70/70 leaf scenarios passed;
   8/8 outbound suites and 170/170 leaf scenarios passed;
-  `TestNativeServerGoClientRealAdapter` passed 8/8 leaves.
-  Overall selected run: **19 top-level PASS**, **248 leaf PASS**, **269 PASS
-  result lines, 0 FAIL, 0 SKIP**; package `PASS`.
+  `TestNativeServerGoClientRealAdapter` passed 8/8 leaves;
+  `TestNativeServerExampleExecutableAdapter` passed 1/1. Overall selected run:
+  **20 top-level PASS**, **249 leaf PASS**, **270 PASS result lines, 0 FAIL,
+  0 SKIP**; package `PASS`; wall `148s`.
 
 Coverage mapped to the A12 scope: TCP/UDP outer transports and IPv4/IPv6 outer
 and inner traffic (real-adapter and pinned suites); TLS 1.2/1.3 and
@@ -214,11 +226,11 @@ tests); rekey and UDP source-endpoint Float
 (`TestNativeServerOpenVPNAdapter`, `TestNativeServerGoClientRealAdapter`,
 `TestNativeServerOpenVPNUDPFloat`).
 
-The A10 Float rerun on the exact A11/A12 tree passed all 3 forced-cookie modes
-each: 2.6.23 3/3 in 18.91s and 2.7.9 3/3 in 18.84s under `-race` (plain,
-`tls-crypt`, `tls-crypt-v2`; fresh-payload migration, keepalive-only migration,
-cumulative accounting, stable identity and server-initiated rekey over the
-floated endpoint).
+The A10 Float rerun on the exact A11/A12 tested head passed all 3
+forced-cookie modes each: 2.6.23 3/3 in 18.57s and 2.7.9 3/3 in 18.56s under
+`-race` (plain, `tls-crypt`, `tls-crypt-v2`; fresh-payload migration,
+keepalive-only migration, cumulative accounting, stable identity and
+server-initiated rekey over the floated endpoint).
 
 ### Scope and limitations
 
@@ -233,9 +245,20 @@ floated endpoint).
   the SDK, embedded panel/database/account policy, production capacity and
   production certification are **UNSUPPORTED** or deliberately outside scope.
   No changes were made to `MHSanaei/3x-ui` or any database schema.
+- Local CI-equivalent checks on tested head `5ed8dd81…`: WSL Go 1.26.11
+  `CGO_ENABLED=0 go build ./...`, `CGO_ENABLED=0 go test ./...` (server
+  40.622s), `go test -race ./...` (server 43.286s), `go vet ./...`,
+  `tests/architecture`, six fuzz smoke targets (`profile`, `transport`, `wire`,
+  `control`, `data`, `tlscontrol`) all passed; Windows Go 1.27.0 no-CGO full
+  `go test ./...` passed (server 46.044s); separate `integrations/netstack`
+  module passed with its required Go 1.27.4. `TestLegacyCommunityAEADPolicy`
+  SKIP (2.4.12/2.5.11 absent). Privileged cleanup checks verified owned TUN/veth/
+  netns removal and loopback/sentinel-route preservation; default opt-in-unset
+  runs SKIP all three adapter suites with topology unchanged.
 - The Windows no-CGO full suite and Linux race checks cover the adapter,
   example and server/client non-external code; real TUN tests require Linux
-  privileges and the pinned-peer tests require the isolated Linux lab.
+  privileges and an explicitly opted-in isolated network+mount namespace
+  (`OPENVPN_TUN_TEST=1` / `OPENVPN_ADAPTER_TEST=1`; opt-in is not isolation).
 
 ## Sanitized evidence criteria
 

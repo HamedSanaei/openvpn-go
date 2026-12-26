@@ -157,13 +157,14 @@ cancellation, and bounded shutdown during an OS-initiated revoke.
 The native `server` package is an embeddable engine, not a panel backend.
 An application such as 3x-ui owns accounts, database persistence, traffic
 aggregation, policy changes and host networking. The SDK owns only one
-validated server instance, its bounded session registry and the borrowed
-`tunnel.PacketConn` for the duration of `Server.Start`.
+validated server instance and its bounded session registry; the packet device
+remains application-owned and is borrowed only for the duration of
+`Server.Start`.
 
 | Component | Owner | Contract boundary |
 |---|---|---|
 | TCP listener or UDP socket; server engine | Embedding application constructs and transfers it to `server.NewTCP`/`NewUDP` | Constructor ownership begins only on success; `Start` borrows the packet device and never closes it. |
-| Linux TUN interface and packet adapter | Embedding application, optionally using `integrations/tun.Open` | Fresh exclusive nonpersistent interface only; bounded whole-packet I/O and race-safe `Close`; no address, route, DNS, NAT or firewall changes. |
+| Linux TUN interface and packet adapter | Embedding application owns and closes it, optionally after `integrations/tun.Open` | Fresh exclusive nonpersistent interface only; bounded whole-packet I/O and race-safe `Close`; no address, route, DNS, NAT or firewall changes. |
 | Addresses, MTU/link state, routes, DNS, forwarding/NAT/firewall, privilege provisioning | Embedding application / platform operator, preferably per-instance isolated network namespace | `PUSH_REPLY` route/DNS data is client metadata, not host configuration; the SDK never runs commands or edits global networking. |
 | Accounts, credentials, quota/expiry/revocation, persistence, traffic database | Embedding application (for example 3x-ui) | Supplied through `Authenticate`, `SessionPolicy`, `DisconnectSession`/`DisconnectUser` and idempotent snapshot aggregation; no schema or panel code is added. |
 
@@ -176,39 +177,57 @@ to the server instance. Non-Linux builds compile the package with
 
 ### Lifecycle and ownership
 
-1. Load and validate one inbound configuration: explicit certificate/key,
-   client CA roots, gateway prefix(es), optional typed route/DNS/redirect
-   metadata, authentication mode and bounded `MaxSessions`/admission limits.
+Configuration is snapshotted by `server.NewTCP`/`NewUDP`: `AuthMode`,
+`Authenticate`, `SessionPolicy`, `OnSessionClosed`, trust material, limits,
+push settings and all other `Config` fields must be assigned before
+construction. Mutating the original `Config` afterward does not update the
+running server; the callbacks themselves may read caller-owned,
+concurrency-safe dynamic account state.
+
+1. Load and validate one complete inbound configuration, including explicit
+   certificate/key, client CA roots, gateway prefix(es), optional typed
+   route/DNS/redirect metadata, authentication mode, `Authenticate`,
+   `SessionPolicy`, `OnSessionClosed`, and bounded
+   `MaxSessions`/admission limits.
 2. Create the application-owned TCP listener or UDP socket.
-3. Construct `server.NewTCP` or `server.NewUDP`. On success the server owns
-   the listener/socket; on failure the caller closes it.
+3. Construct `server.NewTCP` or `server.NewUDP` with the complete
+   configuration. Constructors snapshot configuration and callbacks. On
+   success the server owns the listener/socket; on failure the caller closes
+   it.
 4. Open an application-owned packet device. The optional Linux adapter is
    `integrations/tun.Open`; applications may instead provide any
    `tunnel.PacketConn`. The adapter creates only a fresh nonpersistent TUN
    interface and leaves address, MTU, link, routes, DNS, forwarding, NAT,
-   firewall and privilege provisioning to the application.
-5. Attach `Config.Authenticate` and `Config.SessionPolicy` as described below.
-6. Start `go srv.Start(ctx, device)` with the application lifecycle context.
-   `Start` borrows the device and returns after all session workers exit;
-   it never closes the borrowed device.
-7. Read `srv.Sessions()`/`srv.Stats()` or receive `OnSessionClosed` snapshots
+   firewall and privilege provisioning to the application. Provision and
+   validate the interface address, MTU/link state and routes before starting
+   admission. If any setup step fails, retain the primary error and clean up
+   already-owned socket, server and adapter resources in reverse order.
+5. Call `srv.Start` with the application lifecycle context and retain a
+   result/join path. `Start` borrows the application-owned device, never closes
+   it, exits with an error, and returns only after all session workers exit.
+   Read the returned error; do not treat fire-and-forget startup as success.
+6. Read `srv.Sessions()`/`srv.Stats()` or receive `OnSessionClosed` snapshots
    for accounting and display.
-8. Call `srv.DisconnectSession(id)` or `srv.DisconnectUser(userID)` when an
-   application policy decision requires cutoff.
-9. For replacement or shutdown: stop admission for the old instance, cancel
+7. When policy changes require cutoff, first commit the disabled/revoked
+   application state so new admission and rekey checks fail, then call
+   `srv.DisconnectUser(userID)` or `srv.DisconnectSession(id)` and observe the
+   final callback or session removal before treating cleanup as complete.
+8. For replacement or shutdown: stop admission for the old instance, cancel
    its context (or call `srv.Close` from the lifecycle owner), wait for
    `Start` to return, reconcile final callbacks, close the application-owned
-   packet device and remove only that instance's host resources. Construct
-   and start the replacement afterwards. Transparent listener handoff, live
-   hot reload and session restoration are not provided.
+   packet device and remove only that instance's host resources. Construct and
+   start the replacement afterwards. Transparent listener handoff, live hot
+   reload and session restoration are not provided.
 
 Each server instance has its own listener/socket, session registry, address
 pools, admission limits and packet boundary. `SessionSnapshot.ID` is local to
-one server instance. Persist and aggregate using a unique application
-inbound/instance identity plus the session ID, never SessionID alone, PeerID,
-an assigned tunnel IP or an outer UDP endpoint. Newly supplied host packets
-after an address is reused lack a previous-session identity; the application
-must manage stale routes, NAT and connection tracking where needed.
+one server instance. Persist and aggregate using a unique
+application-owned inbound-instance identity (unique across replacements and
+process restarts) plus the session ID, never a reused inbound record ID alone,
+`SessionSnapshot.ID` alone, PeerID, an assigned tunnel IP or an outer UDP
+endpoint. Newly supplied host packets after an address is reused lack a
+previous-session identity; the application must manage stale routes, NAT and
+connection tracking where needed.
 
 ### Authentication and policy
 
@@ -238,11 +257,15 @@ cfg.SessionPolicy = func(ctx context.Context, userID string) error {
 }
 ```
 
-Policy changes between handshakes are not polled by the SDK. After a policy
-change or administrative revocation, call `srv.DisconnectUser(userID)` (or
-`DisconnectSession(id)` for one connection) from the application. Disconnect
-is asynchronous and is not an instantaneous zero-overrun guarantee; observe
-the final callback or session removal before treating cleanup as complete.
+Policy changes between handshakes are not polled by the SDK. Assign
+`AuthMode`, `Authenticate`, `SessionPolicy` and `OnSessionClosed` to `Config`
+before `NewTCP`/`NewUDP`; callbacks may read caller-owned concurrency-safe
+dynamic account policy. For administrative revocation, commit the disabled or
+revoked application state first so new admission and rekey verification fail,
+then call `srv.DisconnectUser(userID)` (or `DisconnectSession(id)` for one
+connection). Disconnect is asynchronous and is not an instantaneous
+zero-overrun guarantee; observe the final callback or session removal before
+treating cleanup as complete.
 
 ### Callback lifecycle and 3x-ui embedding contract
 
@@ -255,7 +278,9 @@ promptly; a panic is recovered and counted in `ServerStats.SessionCallbackFailur
 Do not call blocking or reentrant `Server.Close`/`Start`/disconnect lifecycle
 methods from the callback. A callback is not a durable write: a process crash
 or lost notification requires application-side reconciliation from persisted
-state, and a retried write must use the same high-water delta operation.
+or otherwise observed state. Reconciliation can recover only counters the
+application persisted or observed; it cannot guarantee recovery of unobserved
+bytes. A retried write must use the same high-water delta operation.
 
 For a 3x-ui integration, the panel owns the inbound record and an immutable
 server-instance identity, account status/quota/expiry, traffic totals and

@@ -499,17 +499,17 @@ evidence is recorded in detail in
 | A11 adapter validation and unsupported platforms | `TestInvalidConfig`, `TestUnsupportedPlatform` (Windows non-Linux build) | **PASS** |
 | A11 packet boundaries, MTU rejection and no retention | `TestPacketBoundariesAndNoRetention`, `TestPacketWriteResultShortWrite` | **PASS** |
 | A11 cancellation, concurrent close and rollback | `TestPacketContextCancellationAndClose`, `TestConcurrentCloseAndPacketOperations`, `TestRunRejectsInvalidTunnelAndReleasesOwnedSocket` | **PASS** |
-| A11 real privileged Linux TUN | `OPENVPN_TUN_TEST=1` `TestLinuxTUNPacketConn` in isolated Linux user/network namespace | **PASS** (IPv4/IPv6 create/read/write, exclusive duplicate refusal, nonpersistent cleanup; no production privilege claim) |
-| A11 adapter repeat/race stress | `go test -count=30 ./integrations/tun`; `go test -race -count=20 ./integrations/tun` | **PASS** (count=30: 3.336s; race count=20: 3.590s (Go 1.27.5 WSL)) |
-| A11 embedding example | `go test ./examples/server` (defaults, explicit flags, invalid inputs/TLS rejection, invalid-TUN rollback releasing socket) | **PASS** |
-| A11 official client → Go server through real TUN adapter | `TestNativeServerOpenVPNAdapter` (UDP4/TCP4/UDP6/TCP6 outer, dual-stack inner echo, TLS 1.2/1.3, AES-256-GCM, controlled disconnect/final snapshot) | **PASS** 4/4 subtests on Community 2.6.23 (10.01s race) and 4/4 on Community 2.7.9 (9.56s race) |
-| A11 Go client → Go server through real TUN adapters | `TestNativeServerGoClientRealAdapter` (UDP4/TCP4/UDP6/TCP6 outer × TLS 1.2/1.3, IPv4/IPv6 inner echo, disconnect/final snapshot) | **PASS** 8/8 subtests (10.37s race on the 2.6.23 run; 10.51s on 2.7.9; peer-independent) |
+| A11 real privileged Linux TUN | `OPENVPN_TUN_TEST=1` `TestLinuxTUNPacketConn` in isolated private network/mount namespace | **PASS** (race 0.04s; IPv4/IPv6 create/read/write, exclusive duplicate refusal, `%` template rejection tables and unrelated-loopback preservation; no production privilege claim) |
+| A11 adapter repeat/race stress | `go test -count=30 ./integrations/tun`; `go test -race -count=20 ./integrations/tun` | **PASS** (count=30: 3.312s; race count=20: 3.585s (pinned Go 1.26.11 WSL)) |
+| A11 embedding example | `go test ./examples/server` defaults/validation/rollback plus `TestNativeServerExampleExecutableAdapter` (actual built executable through real TUN, parsed push/MTU/cipher/TLS, bidirectional echo, SIGTERM/join, TUN/listener release and cleanup) | **PASS** (UDP dual-stack executable case: 2.6.23 10.68s, 2.7.9 12.25s race) |
+| A11 official client → Go server through real TUN adapter | `TestNativeServerOpenVPNAdapter` (UDP4/TCP4/UDP6/TCP6 outer, parsed push/topology/MTU/cipher/TLS assertions, dual-stack inner echo, controlled disconnect/final snapshot) | **PASS** 4/4 subtests on Community 2.6.23 (9.85s race) and 4/4 on Community 2.7.9 (9.54s race) |
+| A11 Go client → Go server through real TUN adapters | `TestNativeServerGoClientRealAdapter` (UDP4/TCP4/UDP6/TCP6 outer × TLS 1.2/1.3, ControlInfo cipher/TLS/format assertions, IPv4/IPv6 inner echo, final `InboundQueueDrops` comparison) | **PASS** 8/8 subtests (10.27s race on the 2.6.23 run; 10.30s on 2.7.9; peer-independent) |
 | A12 official client → Go server pinned matrix | 10 `TestNativeServerOpenVPN*` suites including real adapter and `TestNativeServerOpenVPNUDPFloat` | **PASS** Community 2.6.23: 10/10 suites, 70/70 leaf scenarios; Community 2.7.9: 10/10 suites, 70/70 leaf scenarios |
 | A12 Go client → official server pinned matrix | `TestControlOpenVPN26`, `TestDataOpenVPN26`, `TestDataIPv6OpenVPN26`, `TestDataRekeyOpenVPN26`, `TestTLSAuthVariantsOpenVPN26`, `TestNegotiationPolicyOpenVPN26`, `TestNativeUDPFrameLimitInAuthenticatedMTU`, `TestCommunity27EpochPolicy` | **PASS** Community 2.6.23: 7/7 applicable suites, 168/168 leaves, `TestCommunity27EpochPolicy` version-gated **SKIP**; Community 2.7.9: 8/8 suites, 170/170 leaves |
-| A12 combined selector result | Same race-enabled selector, pinned peers | **PASS** 2.6.23: 18 top-level pass + 1 version-gated skip, 246 leaf pass + 1 skip, 266 PASS / 0 FAIL / 1 SKIP result lines; 2.7.9: 19 top-level pass, 248 leaf pass, 0 fail, 0 skip, 269 PASS result lines |
-| A10 final official UDP Float rerun | `TestNativeServerOpenVPNUDPFloat`, plain/`tls-crypt`/`tls-crypt-v2` with forced cookies on exact A11/A12 head | **PASS** 3/3 modes each: 2.6.23 18.91s race; 2.7.9 18.84s race |
-| A10 focused stress | `CGO_ENABLED=0 go test -count=30 -run '^TestUDPFloat' ./server`; `go test -race -count=20 -run '^TestUDPFloat' ./server` | **PASS** (count=30: 120.836s; race count=20: 112.970s (Go 1.27.5 WSL)) |
-| Go-to-Go core regression | `go test ./...` (Windows no-CGO), `TestBasicTCPAndUDPForwarding`, server real-adapter tests above | **PASS** (Windows Go 1.27.4 no-CGO build + full `go test ./...` + vet + architecture passed in 88.03s total; Linux cross-vet passed) |
+| A12 combined selector result | Race-enabled selector including runnable-example case, pinned peers, opt-in isolated network+mount namespace | **PASS** 2.6.23: 19 top-level pass + 1 version-gated skip, 247 leaf pass + 1 skip, 267 PASS / 0 FAIL / 1 SKIP result lines (155s wall); 2.7.9: 20 top-level pass, 249 leaf pass, 0 fail, 0 skip, 270 PASS result lines (148s wall) |
+| A10 final official UDP Float rerun | `TestNativeServerOpenVPNUDPFloat`, plain/`tls-crypt`/`tls-crypt-v2` with forced cookies on exact A11/A12 head | **PASS** 3/3 modes each: 2.6.23 18.57s race; 2.7.9 18.56s race |
+| A10 focused stress | `CGO_ENABLED=0 go test -count=30 -run '^TestUDPFloat' ./server`; `go test -race -count=20 -run '^TestUDPFloat' ./server` | **PASS** (count=30: 119s / 1650 PASS lines; race count=20: 86s / 1100 PASS lines, pinned Go 1.26.11 WSL) |
+| Go-to-Go core regression | `CGO_ENABLED=0 go build ./...`, full no-CGO/race `go test ./...`, `go vet`, architecture, six fuzz smoke targets; separate netstack module | **PASS** (pinned Go 1.26.11 WSL no-CGO server 40.622s, race server 43.286s, adapter stress 3.312/3.585s, netstack Go 1.27.4 1.010s; Windows Go 1.27.0 no-CGO full tests passed with server 46.044s) |
 | Legacy Community 2.4.12/2.5.11 | Historical distinct key-derivation/epoch peers are not installed in this lab | **SKIP / NOT RUN** (no claim; unsupported classical paths unchanged) |
 | Optional external tooling | Xray egress, OpenVPN 3 differential, external load/profile/Access Server peers require binaries or authorized lab inputs not present in the A11/A12 run | **NOT RUN / SKIP** (outside A11/A12 acceptance; not counted) |
 | TAP, client-side/TCP/multipath endpoint migration, compression, DATA_V1, persistent migration history, production capacity | — | **UNSUPPORTED** (deliberately out of scope) |
@@ -674,39 +674,47 @@ operational evaluation rather than full production capacity certification.
 
 ### 2026-12-26 A11/A12 native server adapter and pinned-peer qualification
 
-Executed on Windows 10 Pro 26H2 (build 26300) with Go 1.27.4 no-CGO and WSL2
-Ubuntu 24.04.4 LTS (kernel `6.6.114.1-microsoft-standard-WSL2`, x86_64) with
-Go 1.27.5 under `-race`, on the A11/A12 branch commits
-`17fefe3d934b711ec8ab7f5131aa165bfa76cc16` (adapter),
-`24e5b55208f7ba16381e96cbb0b8628db203ddb8` (example) and
-`5a2f547d6bbe79a4ab269ff9d2769a1cd5e3a815` (interop tests/peer build) applied
-on base `9e82950d63dc2e457e4e683771aacddfd2c3f5c6`; the final docs/evidence
-changes are docs-only after those tested commits. Official OpenVPN references were
-built from signed release archives whose SHA-256 and detached signatures
-matched the pins in [build-peer.sh](../tests/interop/build-peer.sh): 2.6.23
-archive `4041c709162bec1325abf5aa8cf27a255cc477c634b15ee310411c701fc40a96`
-(executable `5dfdebf210b177e259c9fb7b04959b17e9fc1694b6db6973d1a9e425dce16040`)
-and 2.7.9 archive
-`c42a6ed892ddfe2d6e3317a5040f19bec5827564affb2fe3f2b3904a94daacb1`
-(executable `56220c754e773bc14660e757efdc672842952048363bcd8599625ef82e08d762`);
-both used OpenSSL 3.0.13, LZO 2.10 and DCO disabled. Full sanitized report,
-commands, per-suite timings and status details are in the
+Executed on tested implementation/test head
+`5ed8dd81f2e3fadae37bdb68ab1cfec29fbfe7ad` on base `9e82950d63dc2e457e4e683771aacddfd2c3f5c6`
+in an isolated `unshare --net --mount --propagation private` lab with private
+`/run/netns` and explicit `OPENVPN_ADAPTER_TEST=1` / `OPENVPN_TUN_TEST=1` opt-in.
+Local verification used pinned Go 1.26.11 in WSL Ubuntu 24.04.4 for main
+build/test/race/vet/architecture/fuzz/interop runs, Windows Go 1.27.0 for the
+full no-CGO package suite, and Go 1.27.4 for the separate
+`integrations/netstack` module. Existing pinned OpenVPN binaries reported:
+2.6.23 SHA-256 `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481`
+and 2.7.9 SHA-256 `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c`
+(OpenSSL 3.5.5, LZO 2.10, DCO disabled). Full report, commands, per-suite
+timings and status details are in the
 [A11/A12 evidence report](evidence/a11-a12-server-adapter-2026-12-26.md).
 
-- Adapter/example checks: `integrations/tun` unit/unsupported/cancellation and
-  real privileged Linux TUN tests passed, as did `examples/server` defaults,
-  explicit flags, validation and rollback tests. WSL `-race` checks passed (`integrations/tun` 1.143s, `examples/server` 1.033s); the race real-TUN `TestLinuxTUNPacketConn` passed in 0.08s; adapter repeat/race stress passed (`count=30` 3.336s, `-race -count=20` 3.590s); Windows no-CGO full build/test/vet/architecture passed in 88.03s total.
-- Pinned-peer race-enabled selector (official client → Go server, Go client →
-  official server, Go → Go real adapter, official client → real adapter and A10
-  UDP Float): Community 2.6.23 passed 18/18 applicable top-level suites and
-  246/246 applicable leaf scenarios, with `TestCommunity27EpochPolicy`
-  version-gated SKIP (1 leaf); total 266 PASS result lines, 0 FAIL, 1 SKIP.
-  Community 2.7.9 passed 19/19 top-level suites, 248/248 leaf scenarios and
-  269 PASS result lines, 0 FAIL, 0 SKIP. Real-adapter subtests passed 4/4 per
-  official peer (10.01s on 2.6.23, 9.56s on 2.7.9, race) and 8/8 Go-to-Go
-  (10.37s/10.51s race). The A10 Float rerun passed all 3/3 forced-cookie modes
-  per peer (18.91s and 18.84s, race).
-- Focused stress and Windows full suite: A10 Float `count=30` passed in 120.836s and `-race -count=20` in 112.970s; adapter `count=30` in 3.336s and `-race -count=20` in 3.590s. Windows Go 1.27.4 no-CGO build, full `go test ./...`, vet and architecture checks passed in 88.03s total; Linux cross-vet also passed.
+- Adapter/example checks: `integrations/tun` validation (including `%` template
+  rejection), packet boundaries, cancellation/concurrent-close and rollback
+  tests passed; real privileged `TestLinuxTUNPacketConn` passed (`0.04s` race)
+  and verified exclusive duplicate refusal, verified returned name and
+  unrelated-loopback preservation. `examples/server` validation passed and
+  `TestNativeServerExampleExecutableAdapter` (actual built executable, UDP
+  dual-stack) passed on both peers. Adapter repeat/race stress passed
+  (`count=30` 3.312s, `-race -count=20` 3.585s). Default opt-in-unset runs
+  skipped all three adapter suites with topology unchanged; missing
+  prerequisites never counted as PASS.
+- Pinned-peer race-enabled selector (official client → Go server, official
+  client → Go server real adapter, Go → Go real adapter, runnable example
+  through real adapter, and A10 UDP Float): Community 2.6.23 passed 19/19
+  applicable top-level suites and 247/247 applicable leaf scenarios, plus a
+  version-gated SKIP for `TestCommunity27EpochPolicy` (1 leaf); total 267 PASS
+  result lines, 0 FAIL, 1 SKIP (155s wall). Community 2.7.9 passed 20/20
+  top-level suites, 249/249 leaf scenarios, 270 PASS result lines, 0 FAIL,
+  0 SKIP (148s wall). Real-adapter subtests passed 4/4 per official peer
+  (9.85s on 2.6.23, 9.54s on 2.7.9, race), example executable passed (10.68s /
+  12.25s), and Go-to-Go passed 8/8 (10.27s / 10.30s race). Cleanup checks for
+  owned TUN/veth/netns and loopback/sentinel route passed.
+- Focused stress and full local checks: A10 Float `count=30` passed in 119s
+  (1650 PASS lines) and `-race -count=20` in 86s (1100 PASS lines); prior
+  A04–A10 critical race selectors passed (`ALL_REVIEW_FOCUSED_PASS`). WSL
+  pinned Go 1.26.11 no-CGO build/full tests/race/vet/architecture/fuzz passed;
+  Windows Go 1.27.0 no-CGO full package tests passed; separate
+  `integrations/netstack` passed (Go 1.27.4).
 - Legacy Community 2.4.12/2.5.11 peers were absent (explicit SKIP/NOT RUN);
   Xray, OpenVPN 3, external load/profile and Access Server checks were outside
   this selector and not run. TAP, client-side/TCP/multipath migration,

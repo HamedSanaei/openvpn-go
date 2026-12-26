@@ -398,7 +398,10 @@ go run ./examples/server \
 
 The `server` package remains experimental; A11/A12 adapter and qualification
 evidence are scoped to the recorded tests and do not claim production capacity
-or complete OpenVPN compatibility.
+or complete OpenVPN compatibility. Privileged real-TUN/real-adapter tests
+require explicit `OPENVPN_TUN_TEST=1` or `OPENVPN_ADAPTER_TEST=1` inside a
+disposable private network and mount namespace (opt-in is not isolation by
+itself).
 
 ## Build checks
 
