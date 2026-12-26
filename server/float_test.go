@@ -2252,18 +2252,26 @@ func TestUDPFloatControlledPressureProgressAndBounds(t *testing.T) {
 	binary.BigEndian.PutUint32(unknownFrame[4:], 1_000_000)
 	attacker := listenFloatUDP(t, "udp4", net.IPv4(127, 0, 0, 2))
 	serverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(port)}
-	producerCtx, stopProducer := context.WithTimeout(t.Context(), 5*time.Second)
-	defer stopProducer()
+	producerCtx, stopProducer := context.WithTimeout(t.Context(), 30*time.Second)
 	var sent atomic.Int64
 	started := make(chan struct{})
-	producerDone := make(chan error, 1)
+	producerDone := make(chan struct{})
+	var producerErr error
 	pressureStart := time.Now()
+	t.Cleanup(func() {
+		stopProducer()
+		select {
+		case <-producerDone:
+		case <-time.After(3 * time.Second):
+			t.Error("controlled pressure producer did not join during cleanup")
+		}
+	})
 	go func() {
+		defer close(producerDone)
 		var startOnce sync.Once
 		for n := int64(0); ; n++ {
 			select {
 			case <-producerCtx.Done():
-				producerDone <- nil
 				return
 			default:
 			}
@@ -2272,14 +2280,15 @@ func TestUDPFloatControlledPressureProgressAndBounds(t *testing.T) {
 				frame = unknownFrame
 			}
 			if _, err := attacker.WriteTo(frame, serverAddr); err != nil {
-				producerDone <- err
+				if producerCtx.Err() == nil {
+					producerErr = err
+				}
 				return
 			}
 			sent.Add(1)
 			startOnce.Do(func() { close(started) })
 			select {
 			case <-producerCtx.Done():
-				producerDone <- nil
 				return
 			case <-time.After(time.Millisecond):
 			}
@@ -2294,16 +2303,31 @@ func TestUDPFloatControlledPressureProgressAndBounds(t *testing.T) {
 	// Keep both the targeted and unrelated sessions exchanging real bound
 	// traffic while invalid candidates and unknown IDs are actively arriving.
 	for round := range 5 {
+		sentBefore := sent.Load()
 		checkBidirectional(t, a, serverApp, fmt.Sprintf("pressure-a-%d", round))
 		checkBidirectional(t, b, serverApp, fmt.Sprintf("pressure-b-%d", round))
 		if got := len(sessionA.floatCandidates); got > cap(sessionA.floatCandidates) || got > 1 {
 			t.Fatalf("candidate slot exceeded bound during pressure: %d", got)
 		}
 		time.Sleep(10 * time.Millisecond)
+		if err := producerCtx.Err(); err != nil {
+			t.Fatalf("pressure producer expired before measured round %d: %v", round, err)
+		}
+		select {
+		case <-producerDone:
+			t.Fatalf("pressure producer exited before measured round %d: %v", round, producerErr)
+		default:
+		}
+		if sent.Load() <= sentBefore {
+			t.Fatalf("pressure producer did not advance during measured round %d", round)
+		}
 	}
 	sentDuringRounds := sent.Load()
-	if sentDuringRounds < 2 {
+	if sentDuringRounds < 5 {
 		t.Fatalf("pressure producer sent too few frames during rounds: %d", sentDuringRounds)
+	}
+	if err := producerCtx.Err(); err != nil {
+		t.Fatalf("pressure producer exited before rounds completed: %v", err)
 	}
 	waitSessionSnapshot(t, srv, initialA.ID, "target pressure accounting", func(s SessionSnapshot) bool {
 		return s.RXPackets == 5 && s.TXPackets == 5
@@ -2318,9 +2342,9 @@ func TestUDPFloatControlledPressureProgressAndBounds(t *testing.T) {
 	}
 	stopProducer()
 	select {
-	case err := <-producerDone:
-		if err != nil {
-			t.Fatalf("pressure producer error: %v", err)
+	case <-producerDone:
+		if producerErr != nil {
+			t.Fatalf("pressure producer error: %v", producerErr)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("pressure producer did not join")
@@ -2734,6 +2758,28 @@ func (c *floatBlockingWriteConn) Close() error {
 	return nil
 }
 
+func waitFloatWriteEntered(t *testing.T, c *floatBlockingWriteConn, label string) floatPacketWrite {
+	t.Helper()
+	select {
+	case write := <-c.entered:
+		return write
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+		return floatPacketWrite{}
+	}
+}
+
+func waitFloatWriteDone(t *testing.T, done <-chan error, label string) error {
+	t.Helper()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s", label)
+		return nil
+	}
+}
+
 func (c *floatBlockingWriteConn) LocalAddr() net.Addr {
 	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1194}
 }
@@ -2834,9 +2880,10 @@ func TestUDPFloatUnitDispatcherOwnershipAndWrites(t *testing.T) {
 		peer := newUDPPeer(disp, oldAddr)
 		disp.peers[peer.key] = peer
 		defer peer.Close()
+		defer socket.Close()
 		firstDone := make(chan error, 1)
 		go func() { firstDone <- peer.WritePacket(ctx, []byte("old-frame")) }()
-		first := <-socket.entered
+		first := waitFloatWriteEntered(t, socket, "first blocked write")
 		if first.addr.String() != oldAddr.String() || string(first.packet) != "old-frame" {
 			t.Fatalf("first write request = %q to %v", first.packet, first.addr)
 		}
@@ -2847,17 +2894,17 @@ func TestUDPFloatUnitDispatcherOwnershipAndWrites(t *testing.T) {
 			t.Fatalf("migration during in-flight write = %t,%t", changed, committed)
 		}
 		socket.release <- floatWriteResult{n: len("old-frame")}
-		if err := <-firstDone; err != nil {
+		if err := waitFloatWriteDone(t, firstDone, "first write completion"); err != nil {
 			t.Fatalf("in-flight old-endpoint write = %v", err)
 		}
 		secondDone := make(chan error, 1)
 		go func() { secondDone <- peer.WritePacket(ctx, []byte("new-frame")) }()
-		second := <-socket.entered
+		second := waitFloatWriteEntered(t, socket, "second blocked write")
 		if second.addr.String() != newAddr.String() {
 			t.Fatalf("second write destination = %v, want %v", second.addr, newAddr)
 		}
 		socket.release <- floatWriteResult{n: len("new-frame")}
-		if err := <-secondDone; err != nil {
+		if err := waitFloatWriteDone(t, secondDone, "second write completion"); err != nil {
 			t.Fatalf("new-endpoint write = %v", err)
 		}
 	})
@@ -2867,29 +2914,31 @@ func TestUDPFloatUnitDispatcherOwnershipAndWrites(t *testing.T) {
 		disp := newUDPDispatcher(ctx, socket, transport.DefaultPacketSize)
 		peer := newUDPPeer(disp, oldAddr)
 		defer peer.Close()
+		defer socket.Close()
 
 		writeDone := make(chan error, 1)
 		writeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		go func() { writeDone <- peer.WritePacket(writeCtx, []byte("cancel-frame")) }()
-		<-socket.entered
+		_ = waitFloatWriteEntered(t, socket, "canceled blocked write")
 		cancel()
-		if err := <-writeDone; !errors.Is(err, context.Canceled) {
+		if err := waitFloatWriteDone(t, writeDone, "canceled write completion"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled blocked UDP write = %v, want context.Canceled", err)
 		}
 
 		shortDone := make(chan error, 1)
 		go func() { shortDone <- peer.WritePacket(ctx, []byte("short")) }()
-		<-socket.entered
+		_ = waitFloatWriteEntered(t, socket, "short blocked write")
 		socket.release <- floatWriteResult{n: 2}
-		if err := <-shortDone; !errors.Is(err, io.ErrShortWrite) {
+		if err := waitFloatWriteDone(t, shortDone, "short write completion"); !errors.Is(err, io.ErrShortWrite) {
 			t.Fatalf("short UDP write = %v, want io.ErrShortWrite", err)
 		}
 		terminal := errors.New("terminal udp write failure")
 		errorDone := make(chan error, 1)
 		go func() { errorDone <- peer.WritePacket(ctx, []byte("error")) }()
-		<-socket.entered
+		_ = waitFloatWriteEntered(t, socket, "error blocked write")
 		socket.release <- floatWriteResult{err: terminal}
-		if err := <-errorDone; !errors.Is(err, terminal) {
+		if err := waitFloatWriteDone(t, errorDone, "error write completion"); !errors.Is(err, terminal) {
 			t.Fatalf("UDP write error = %v, want %v", err, terminal)
 		}
 	})
