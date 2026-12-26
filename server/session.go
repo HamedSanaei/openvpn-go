@@ -48,6 +48,7 @@ type serverSession struct {
 	mtu                int
 	outbound           chan []byte
 	rotate             chan struct{}
+	floatCandidates    chan udpFloatCandidate
 	udpErr             <-chan error
 	writeDeadline      time.Duration
 	releaseReservation func()
@@ -515,6 +516,9 @@ shutdown:
 	if earlyDiscarded+promotedDiscarded != 0 {
 		session.earlyRekeyDrops.Add(uint64(earlyDiscarded + promotedDiscarded))
 	}
+	if floatDiscarded := drainUDPFloatCandidates(session.floatCandidates); floatDiscarded != 0 {
+		s.udpFloatDrops.Add(uint64(floatDiscarded))
+	}
 	inboundQueuedDiscarded := drainPacketChan(session.mux.Data())
 	if inboundQueuedDiscarded != 0 {
 		session.shutdownQueueDrops.Add(uint64(inboundQueuedDiscarded))
@@ -723,10 +727,19 @@ func (d *dataPlane) finishInbound(ctx context.Context, session *serverSession, p
 func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, packets tunnel.PacketConn, fail func(error)) {
 	inbound := session.mux.Data()
 	var retained []byte
+	var pendingFloat *udpFloatCandidate
+	// After a migration candidate is processed, give already-ready ordinary
+	// bound traffic one deterministic opportunity before another candidate,
+	// without blocking when only migration traffic is waiting.
+	var preferBound bool
 	defer func() {
 		if retained != nil {
 			clear(retained)
 			session.shutdownQueueDrops.Add(1)
+		}
+		if pendingFloat != nil {
+			clear(pendingFloat.packet)
+			d.server.udpFloatDrops.Add(1)
 		}
 	}()
 	for {
@@ -753,6 +766,56 @@ func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, pac
 			d.finishInbound(ctx, session, packets, packet, result, fail)
 			continue
 		}
+		if pendingFloat != nil {
+			if ctx.Err() != nil {
+				clear(pendingFloat.packet)
+				d.server.udpFloatDrops.Add(1)
+				pendingFloat = nil
+				return
+			}
+			d.mu.Lock()
+			if promoted, ok := d.popPromotedLocked(); ok {
+				result := d.openInboundLocked(promoted, time.Now())
+				d.mu.Unlock()
+				d.finishInbound(ctx, session, packets, promoted, result, fail)
+				continue
+			}
+			// Process the queued migration candidate immediately after any
+			// published promoted batch, before draining more normal frames.
+			candidate := *pendingFloat
+			pendingFloat = nil
+			result, migrated := d.processUDPFloatCandidateLocked(ctx, session, candidate)
+			d.mu.Unlock()
+			if migrated {
+				d.finishInbound(ctx, session, packets, candidate.packet, result, fail)
+			} else {
+				clear(candidate.packet)
+			}
+			preferBound = true
+			continue
+		}
+		if preferBound {
+			preferBound = false
+			select {
+			case packet := <-inbound:
+				if packet != nil {
+					retained = packet
+					continue
+				}
+			default:
+			}
+		}
+		if session.floatCandidates != nil {
+			select {
+			case candidate := <-session.floatCandidates:
+				if candidate.packet == nil {
+					continue
+				}
+				pendingFloat = &candidate
+				continue
+			default:
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -774,6 +837,11 @@ func (d *dataPlane) readNetwork(ctx context.Context, session *serverSession, pac
 				continue
 			}
 			retained = packet
+		case candidate := <-session.floatCandidates:
+			if candidate.packet == nil {
+				continue
+			}
+			pendingFloat = &candidate
 		}
 	}
 }

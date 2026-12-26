@@ -187,6 +187,17 @@ func (c *Channel) OpenOwned(packet []byte, now time.Time) ([]byte, uint64, error
 	return c.open(packet, now, true)
 }
 
+// ParseDataV2Header validates the minimum DATA_V2 frame length and extracts the
+// clear wire header fields. It is an unauthenticated lookup/filtering helper,
+// not a substitute for OpenOwned's AEAD and replay verification.
+func ParseDataV2Header(packet []byte) (peerID uint32, keyID uint8, packetID uint32, ok bool) {
+	if len(packet) <= Overhead || wire.Opcode(packet[0]>>3) != wire.DataV2 {
+		return 0, 0, 0, false
+	}
+	word := binary.BigEndian.Uint32(packet)
+	return word & 0xffffff, packet[0] & 7, binary.BigEndian.Uint32(packet[4:]), true
+}
+
 func (c *Channel) open(packet []byte, now time.Time, owned bool) ([]byte, uint64, error) {
 	prefix, pidOffset, aadOffset := additionalSize, 4, 0
 	opcode := wire.DataV2
@@ -194,12 +205,20 @@ func (c *Channel) open(packet []byte, now time.Time, owned bool) ([]byte, uint64
 		prefix, pidOffset, aadOffset, opcode = 5, 1, 1, wire.DataV1
 	}
 	overhead := prefix + tagSize
-	if len(packet) <= overhead || wire.Opcode(packet[0]>>3) != opcode ||
-		!c.dataV1 && binary.BigEndian.Uint32(packet)&0xffffff != c.peerID {
-		return nil, 0, ErrPacket
+	var id uint8
+	if c.dataV1 {
+		if len(packet) <= overhead || wire.Opcode(packet[0]>>3) != opcode {
+			return nil, 0, ErrPacket
+		}
+		id = packet[0] & 7
+	} else {
+		peerID, keyID, _, ok := ParseDataV2Header(packet)
+		if !ok || peerID != c.peerID {
+			return nil, 0, ErrPacket
+		}
+		id = keyID
 	}
 	c.Retire(now)
-	id := packet[0] & 7
 	g := c.current
 	if id != g.id {
 		g = c.retiring

@@ -40,18 +40,23 @@ func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, canc
 		return nil, err
 	}
 	admit := func(identity tlscontrol.ServerIdentity) (tlscontrol.ServerAssignment, func(), error) {
+		var floatCandidates chan udpFloatCandidate
+		if udp && s.allowUDPFloat {
+			floatCandidates = make(chan udpFloatCandidate, 1)
+		}
 		session = &serverSession{
-			network:       network,
-			remote:        remote,
-			udp:           udp,
-			identity:      identity,
-			mtu:           s.mtu,
-			outbound:      make(chan []byte, s.sessionQueue),
-			rotate:        make(chan struct{}, 1),
-			udpErr:        udpErr,
-			writeDeadline: s.writeDeadline,
-			ctx:           sessionCtx,
-			cancel:        cancelSession,
+			network:         network,
+			remote:          remote,
+			udp:             udp,
+			identity:        identity,
+			mtu:             s.mtu,
+			outbound:        make(chan []byte, s.sessionQueue),
+			rotate:          make(chan struct{}, 1),
+			floatCandidates: floatCandidates,
+			udpErr:          udpErr,
+			writeDeadline:   s.writeDeadline,
+			ctx:             sessionCtx,
+			cancel:          cancelSession,
 		}
 		assignment, admitErr := s.reserveSession(identity, session)
 		if admitErr != nil {

@@ -91,6 +91,20 @@ type ServerStats struct {
 	RouteMissDrops uint64
 	// SessionCallbackFailures counts recovered panics from OnSessionClosed.
 	SessionCallbackFailures uint64
+	// UDPFloatChecks counts actual migration-specific AEAD openings attempted
+	// on queued UDP Float candidates that passed cheap endpoint, session,
+	// collision and current-generation freshness filters.
+	UDPFloatChecks uint64
+	// UDPFloatMigrations counts successful atomic UDP endpoint ownership
+	// changes authorized by an authenticated fresh current-generation packet.
+	UDPFloatMigrations uint64
+	// UDPFloatDrops counts rejected UDP Float candidates once per candidate,
+	// including transport/slot/budget admission rejections, expired candidates,
+	// ineligible or canceled sessions, freshness/collision failures, failed
+	// authentication, malformed or source-spoofed plaintext, and shutdown
+	// discard. It excludes packets rejected by normal transport length limits
+	// and normal endpoint data processing.
+	UDPFloatDrops uint64
 }
 
 // Sessions returns detached snapshots of current pending, active and closing
@@ -168,6 +182,9 @@ func (s *Server) Stats() ServerStats {
 		InvalidTunnelInputDrops: s.invalidTunnelInputDrops.Load(),
 		RouteMissDrops:          s.routeMissDrops.Load(),
 		SessionCallbackFailures: s.sessionCallbackFailures.Load(),
+		UDPFloatChecks:          s.udpFloatChecks.Load(),
+		UDPFloatMigrations:      s.udpFloatMigrations.Load(),
+		UDPFloatDrops:           s.udpFloatDrops.Load(),
 	}
 }
 
