@@ -157,18 +157,22 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) (err erro
 		return fmt.Errorf("open TUN %q: %w", opts.tunName, err)
 	}
 	fmt.Fprintf(stdout, "starting OpenVPN server on %s (%s), TUN %s; configure host address/routes separately\n",
-		opts.listen, opts.network, opts.tunName)
+		opts.listen, opts.network, device.Name())
 	startErr := srv.Start(ctx, device)
 	closeErr := srv.Close()
 	adapterErr := device.Close()
+	var errs []error
 	if startErr != nil && !(ctx.Err() != nil && errors.Is(startErr, ctx.Err())) {
-		return startErr
+		errs = append(errs, startErr)
 	}
 	if closeErr != nil {
-		return closeErr
+		errs = append(errs, closeErr)
 	}
 	if adapterErr != nil {
-		return fmt.Errorf("close TUN: %w", adapterErr)
+		errs = append(errs, fmt.Errorf("close TUN: %w", adapterErr))
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
 	}
 	fmt.Fprintln(stdout, "OpenVPN server stopped")
 	return nil
