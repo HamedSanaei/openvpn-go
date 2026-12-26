@@ -151,3 +151,157 @@ notifications. A native prototype should use isolated credentials and
 measure socket exclusion from the tunnel, authenticated traffic before
 and after a network change, removal of generation settings after
 cancellation, and bounded shutdown during an OS-initiated revoke.
+
+## Embedding the native OpenVPN server in a management panel
+
+The native `server` package is an embeddable engine, not a panel backend.
+An application such as 3x-ui owns accounts, database persistence, traffic
+aggregation, policy changes and host networking. The SDK owns only one
+validated server instance, its bounded session registry and the borrowed
+`tunnel.PacketConn` for the duration of `Server.Start`.
+
+| Component | Owner | Contract boundary |
+|---|---|---|
+| TCP listener or UDP socket; server engine | Embedding application constructs and transfers it to `server.NewTCP`/`NewUDP` | Constructor ownership begins only on success; `Start` borrows the packet device and never closes it. |
+| Linux TUN interface and packet adapter | Embedding application, optionally using `integrations/tun.Open` | Fresh exclusive nonpersistent interface only; bounded whole-packet I/O and race-safe `Close`; no address, route, DNS, NAT or firewall changes. |
+| Addresses, MTU/link state, routes, DNS, forwarding/NAT/firewall, privilege provisioning | Embedding application / platform operator, preferably per-instance isolated network namespace | `PUSH_REPLY` route/DNS data is client metadata, not host configuration; the SDK never runs commands or edits global networking. |
+| Accounts, credentials, quota/expiry/revocation, persistence, traffic database | Embedding application (for example 3x-ui) | Supplied through `Authenticate`, `SessionPolicy`, `DisconnectSession`/`DisconnectUser` and idempotent snapshot aggregation; no schema or panel code is added. |
+
+Creating and configuring a Linux TUN interface requires `CAP_NET_ADMIN` (or
+root in a user/network namespace with the capability). `integrations/tun`
+never escalates privileges, installs helpers or persists the interface; the
+host operator provisions that authority and cleans up only resources belonging
+to the server instance. Non-Linux builds compile the package with
+`ErrUnsupported`; an application may supply any other `tunnel.PacketConn`.
+
+### Lifecycle and ownership
+
+1. Load and validate one inbound configuration: explicit certificate/key,
+   client CA roots, gateway prefix(es), optional typed route/DNS/redirect
+   metadata, authentication mode and bounded `MaxSessions`/admission limits.
+2. Create the application-owned TCP listener or UDP socket.
+3. Construct `server.NewTCP` or `server.NewUDP`. On success the server owns
+   the listener/socket; on failure the caller closes it.
+4. Open an application-owned packet device. The optional Linux adapter is
+   `integrations/tun.Open`; applications may instead provide any
+   `tunnel.PacketConn`. The adapter creates only a fresh nonpersistent TUN
+   interface and leaves address, MTU, link, routes, DNS, forwarding, NAT,
+   firewall and privilege provisioning to the application.
+5. Attach `Config.Authenticate` and `Config.SessionPolicy` as described below.
+6. Start `go srv.Start(ctx, device)` with the application lifecycle context.
+   `Start` borrows the device and returns after all session workers exit;
+   it never closes the borrowed device.
+7. Read `srv.Sessions()`/`srv.Stats()` or receive `OnSessionClosed` snapshots
+   for accounting and display.
+8. Call `srv.DisconnectSession(id)` or `srv.DisconnectUser(userID)` when an
+   application policy decision requires cutoff.
+9. For replacement or shutdown: stop admission for the old instance, cancel
+   its context (or call `srv.Close` from the lifecycle owner), wait for
+   `Start` to return, reconcile final callbacks, close the application-owned
+   packet device and remove only that instance's host resources. Construct
+   and start the replacement afterwards. Transparent listener handoff, live
+   hot reload and session restoration are not provided.
+
+Each server instance has its own listener/socket, session registry, address
+pools, admission limits and packet boundary. `SessionSnapshot.ID` is local to
+one server instance. Persist and aggregate using a unique application
+inbound/instance identity plus the session ID, never SessionID alone, PeerID,
+an assigned tunnel IP or an outer UDP endpoint. Newly supplied host packets
+after an address is reused lack a previous-session identity; the application
+must manage stale routes, NAT and connection tracking where needed.
+
+### Authentication and policy
+
+Certificate-only (`AuthMode: server.CertificateOnly`) is the default and
+requires explicit `ClientCAs`; TLS verification is never disabled. For
+password-enabled modes, provide a concurrency-safe, context-aware verifier:
+
+```go
+cfg.AuthMode = server.CertificateAndPassword
+cfg.Authenticate = func(ctx context.Context, req server.AuthRequest) (string, error) {
+    return accounts.VerifyCredentials(ctx, req.Username, req.Password)
+}
+```
+
+The callback receives a borrowed password slice only for the call, must not
+retain or log it, must return a stable opaque account ID, and must return an
+error on denial. The accounts store and credential policy remain
+application-owned. Optional/required certificate modes and `PasswordOnly`
+follow the existing `AuthMode` validation rules.
+
+Account status, expiry, quota and revocation can be checked at admission and
+rekey boundaries with:
+
+```go
+cfg.SessionPolicy = func(ctx context.Context, userID string) error {
+    return accounts.CheckVPNAccess(ctx, userID)
+}
+```
+
+Policy changes between handshakes are not polled by the SDK. After a policy
+change or administrative revocation, call `srv.DisconnectUser(userID)` (or
+`DisconnectSession(id)` for one connection) from the application. Disconnect
+is asynchronous and is not an instantaneous zero-overrun guarantee; observe
+the final callback or session removal before treating cleanup as complete.
+
+### Callback lifecycle and 3x-ui embedding contract
+
+`OnSessionClosed` has one invocation attempt per activated session. The
+callback runs after that session's workers and queue accounting have finished,
+outside internal locks, with a detached final snapshot (`Online` false,
+`EndedAt`, `TerminalReason`, frozen RX/TX and drop counters). Callbacks for
+different sessions may run concurrently, are synchronous and must return
+promptly; a panic is recovered and counted in `ServerStats.SessionCallbackFailures`.
+Do not call blocking or reentrant `Server.Close`/`Start`/disconnect lifecycle
+methods from the callback. A callback is not a durable write: a process crash
+or lost notification requires application-side reconciliation from persisted
+state, and a retried write must use the same high-water delta operation.
+
+For a 3x-ui integration, the panel owns the inbound record and an immutable
+server-instance identity, account status/quota/expiry, traffic totals and
+persistence; the Go host process owns one validated `server.Server`, its
+optional `integrations/tun.Device` and the isolated per-instance host network
+resources. The panel maps credentials through `Config.Authenticate`, checks
+account eligibility through `Config.SessionPolicy`, applies revocation with
+`DisconnectUser`/`DisconnectSession`, and ingests live and final snapshots
+idempotently by `(instance identity, SessionSnapshot.ID)`. The SDK remains
+in-process Go with no CGO requirement, no external OpenVPN daemon, no database
+and no 3x-ui schema changes.
+
+### Accounting integration
+
+`SessionSnapshot.RXPackets`/`RXBytes` count authenticated client plaintext
+packets successfully written to the borrowed tunnel; `TXPackets`/`TXBytes`
+count plaintext packets successfully written to the client transport. TX does
+not prove remote application receipt. Keepalives, protocol overhead and
+unsuccessful writes are excluded. Live snapshots are cumulative and may be
+concurrent with traffic; final callbacks run after session workers exit with
+immutable counters and reservations still held, outside internal locks.
+Callbacks may run concurrently, must return promptly and must not call
+blocking/reentrant server shutdown functions. They are one invocation attempt
+and are not durable exactly-once persistence.
+
+The application should atomically apply cumulative snapshots using one
+idempotent aggregation operation keyed by inbound instance identity plus
+session ID, advancing each field high-water mark only by its positive delta:
+
+```go
+if current > previousHighWater {
+    delta := current - previousHighWater
+    // apply delta and advance high-water in the same application transaction
+}
+```
+
+Duplicate callbacks, concurrent polling, stale snapshots and retries must not
+double-count traffic. The SDK does not persist traffic or add a database,
+quota scheduler, expiry worker or account registry.
+
+### Host networking responsibility
+
+Authenticated routes/DNS in `PUSH_REPLY` are client metadata produced by the
+server. They do not configure the server operating system. The embedding
+application must provision interface addresses, link/MTU, narrowly scoped
+routes, test services, DNS policy, NAT/forwarding and firewall/connection
+tracking for its own instance, and must remove only those resources. The SDK
+never changes global forwarding, `/etc/resolv.conf`, default routes, global
+firewall/sysctl or executes peer-supplied commands.

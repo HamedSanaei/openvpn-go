@@ -1,5 +1,5 @@
 // Package server implements an embeddable, bounded multi-client TLS-mode
-// OpenVPN server over a caller-supplied TCP listener or UDP socket (A03–A10).
+// OpenVPN server over a caller-supplied TCP listener or UDP socket (A03–A12).
 //
 // The server enforces explicit authentication modes (certificate-only default,
 // certificate+password, optional certificate+password, password-only) via a
@@ -107,6 +107,27 @@
 // caller-owned. Client-side server-endpoint migration, TCP migration, multipath
 // or simultaneous endpoints, NAT/firewall control and persistent migration
 // history remain unsupported and outside this slice.
+//
+// Optional adapter and embedding contract (A11-A12): the server core stays
+// independent of host networking and panel/database code. The optional Linux
+// Layer 3 TUN adapter is integrations/tun, which implements tunnel.PacketConn
+// with fresh nonpersistent exclusive creation, bounded packet buffers,
+// context-cancelable nonblocking I/O and race-safe Close. The adapter owns
+// only the interface it creates; addresses, MTU, link state, routes, DNS,
+// forwarding, NAT, firewall and privileges remain application-owned, and the
+// SDK never configures global host networking. Start borrows the packet device
+// and never closes it; the lifecycle owner stops admission, waits for Start,
+// reconciles final callbacks/snapshots, closes the owned adapter and removes
+// only that instance's host resources. Each server instance has a local
+// session namespace: persist accounting by application instance identity plus
+// SessionSnapshot.ID using an idempotent cumulative high-water delta operation.
+// OnSessionClosed is exactly one invocation attempt per activated session,
+// outside locks with immutable counters and held reservations, not durable
+// external persistence. DisconnectSession/DisconnectUser are asynchronous
+// requests; application policy changes between handshakes require caller-driven
+// disconnect. Transparent live replacement, listener handoff and session
+// restoration are not provided. See docs/INTEGRATIONS.md, examples/server and
+// tests/interop for the qualification matrix and limitations.
 package server
 
 import (
