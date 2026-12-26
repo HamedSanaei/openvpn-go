@@ -168,7 +168,10 @@ func (d *udpDispatcher) floatEndpointAllowed(peer *udpPeer, remote net.Addr) boo
 	if !ok {
 		return false
 	}
-	key := addrKey(target)
+	return d.floatEndpointAllowedKey(peer, addrKey(target))
+}
+
+func (d *udpDispatcher) floatEndpointAllowedKey(peer *udpPeer, key string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.ctx.Err() != nil || peer == nil || peer.dispatcher != d || peer.stopped ||
@@ -209,7 +212,10 @@ func (d *udpDispatcher) migratePeer(peer *udpPeer, remote net.Addr, sessionCtx c
 	if !ok {
 		return false, false
 	}
-	key := addrKey(target)
+	return d.migratePeerKey(peer, target, addrKey(target), sessionCtx)
+}
+
+func (d *udpDispatcher) migratePeerKey(peer *udpPeer, target net.Addr, key string, sessionCtx context.Context) (changed bool, committed bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.ctx.Err() != nil || contextCancellationCause(sessionCtx) != nil ||

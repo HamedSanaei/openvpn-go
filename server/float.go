@@ -20,6 +20,7 @@ const maxUDPFloatCandidateAge = time.Second
 type udpFloatCandidate struct {
 	packet     []byte
 	remote     net.Addr
+	remoteKey  string
 	receivedAt time.Time
 }
 
@@ -73,12 +74,6 @@ func (s *Server) handleUDPFloatCandidate(packet []byte, remote net.Addr) {
 		s.udpFloatDrops.Add(1)
 		return
 	}
-	target, ok := validateUDPFloatRemote(remote)
-	if !ok {
-		s.udpFloatDrops.Add(1)
-		return
-	}
-	targetKey := addrKey(target)
 	s.sessionsMu.RLock()
 	session := s.byPeerID[peerID]
 	if session == nil || s.sessions[session.id] != session || session.state != sessionActive ||
@@ -90,8 +85,25 @@ func (s *Server) handleUDPFloatCandidate(packet []byte, remote net.Addr) {
 		return
 	}
 	peer, ok := session.raw.(*udpPeer)
-	if !ok || peer == nil || peer.dispatcher == nil ||
-		!peer.dispatcher.floatEndpointAvailableKey(peer, targetKey) {
+	if !ok || peer == nil || peer.dispatcher == nil {
+		s.sessionsMu.RUnlock()
+		s.udpFloatDrops.Add(1)
+		return
+	}
+	s.sessionsMu.RUnlock()
+
+	target, ok := validateUDPFloatRemote(remote)
+	if !ok {
+		s.udpFloatDrops.Add(1)
+		return
+	}
+	targetKey := addrKey(target)
+	s.sessionsMu.RLock()
+	if session.ctx == nil || contextCancellationCause(session.ctx) != nil ||
+		s.sessions[session.id] != session || s.byPeerID[peerID] != session ||
+		session.state != sessionActive || !session.udp || session.channel == nil ||
+		session.floatCandidates == nil || len(session.floatCandidates) >= cap(session.floatCandidates) ||
+		session.raw != peer || !peer.dispatcher.floatEndpointAvailableKey(peer, targetKey) {
 		s.sessionsMu.RUnlock()
 		s.udpFloatDrops.Add(1)
 		return
@@ -106,6 +118,7 @@ func (s *Server) handleUDPFloatCandidate(packet []byte, remote net.Addr) {
 	candidate := udpFloatCandidate{
 		packet:     bytes.Clone(packet),
 		remote:     target,
+		remoteKey:  targetKey,
 		receivedAt: now,
 	}
 	// Recheck the selected lifecycle record and endpoint ownership while
@@ -130,7 +143,7 @@ func (s *Server) handleUDPFloatCandidate(packet []byte, remote net.Addr) {
 // udpFloatTarget performs cheap pre-authentication ownership and collision
 // checks. The caller holds dataPlane.mu; lock order is
 // dataPlane.mu -> Server.sessionsMu -> udpDispatcher.mu.
-func (s *Server) udpFloatTarget(session *serverSession, remote net.Addr) (*udpPeer, bool) {
+func (s *Server) udpFloatTarget(session *serverSession, key string) (*udpPeer, bool) {
 	s.sessionsMu.RLock()
 	defer s.sessionsMu.RUnlock()
 	if s.sessions[session.id] != session || s.byPeerID[session.peerID] != session ||
@@ -139,7 +152,7 @@ func (s *Server) udpFloatTarget(session *serverSession, remote net.Addr) (*udpPe
 		return nil, false
 	}
 	peer, ok := session.raw.(*udpPeer)
-	if !ok || peer == nil || peer.dispatcher == nil || !peer.dispatcher.floatEndpointAllowed(peer, remote) {
+	if !ok || peer == nil || peer.dispatcher == nil || !peer.dispatcher.floatEndpointAllowedKey(peer, key) {
 		return nil, false
 	}
 	return peer, true
@@ -150,6 +163,14 @@ func (s *Server) udpFloatTarget(session *serverSession, remote net.Addr) (*udpPe
 // dispatcher mapping. The caller holds dataPlane.mu; sessionsMu is held across
 // the dispatcher commit to preserve the documented lock order.
 func (s *Server) commitUDPFloatTarget(session *serverSession, peer *udpPeer, remote net.Addr) (bool, bool) {
+	target, ok := validateUDPFloatRemote(remote)
+	if !ok {
+		return false, false
+	}
+	return s.commitUDPFloatTargetKey(session, peer, target, addrKey(target))
+}
+
+func (s *Server) commitUDPFloatTargetKey(session *serverSession, peer *udpPeer, remote net.Addr, key string) (bool, bool) {
 	s.sessionsMu.RLock()
 	defer s.sessionsMu.RUnlock()
 	if s.sessions[session.id] != session || s.byPeerID[session.peerID] != session ||
@@ -158,7 +179,7 @@ func (s *Server) commitUDPFloatTarget(session *serverSession, peer *udpPeer, rem
 		peer == nil || peer.dispatcher == nil {
 		return false, false
 	}
-	return peer.dispatcher.migratePeer(peer, remote, session.ctx)
+	return peer.dispatcher.migratePeerKey(peer, remote, key, session.ctx)
 }
 
 // processUDPFloatCandidateLocked authenticates and validates one queued
@@ -179,11 +200,15 @@ func (d *dataPlane) processUDPFloatCandidateLocked(ctx context.Context, session 
 	if now.Sub(candidate.receivedAt) >= maxUDPFloatCandidateAge {
 		return drop()
 	}
-	remote, ok := validateUDPFloatRemote(candidate.remote)
-	if !ok {
-		return drop()
+	remote, key := candidate.remote, candidate.remoteKey
+	if key == "" {
+		target, ok := validateUDPFloatRemote(remote)
+		if !ok {
+			return drop()
+		}
+		remote, key = target, addrKey(target)
 	}
-	peer, ok := d.server.udpFloatTarget(session, remote)
+	peer, ok := d.server.udpFloatTarget(session, key)
 	if !ok {
 		return drop()
 	}
@@ -205,7 +230,7 @@ func (d *dataPlane) processUDPFloatCandidateLocked(ctx context.Context, session 
 	if !keepalive && classifyServerInbound(plain, d.mtu, d.lease) != inboundValid {
 		return drop()
 	}
-	changed, committed := d.server.commitUDPFloatTarget(session, peer, remote)
+	changed, committed := d.server.commitUDPFloatTargetKey(session, peer, remote, key)
 	if !committed {
 		return drop()
 	}
