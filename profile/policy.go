@@ -31,7 +31,7 @@ type importPolicy struct {
 
 func (opts Options) hasGenericPolicy() bool {
 	return opts.ServerTrustMode != ServerTrustAuto || opts.ServerName != "" ||
-		opts.AllowCompatHints || opts.AllowLegacyUDPFragmentation || opts.AllowCNPrefixFallback
+		opts.AllowCompatHints || opts.AllowLegacyUDPFragmentation || opts.AllowCNPrefixFallback || opts.ClassicKM2
 }
 
 func (policy importPolicy) generic() bool {

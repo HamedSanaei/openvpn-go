@@ -89,9 +89,11 @@ their own lines.
 | `tls-crypt-v2` | Relative wrapped client PEM key path or `<tls-crypt-v2>` block. |
 | `key-direction` | `0` or `1` for `tls-auth`. Omission allows bidirectional mode. Explicit directions on `tls-auth` and `key-direction` must agree within the same scope. Either form in a connection block takes precedence over an explicit inherited direction. |
 | `auth` | `SHA1`, `SHA256`, `SHA384` or `SHA512`, case-insensitive. Selects the OpenVPN auth digest, including the HMAC for `tls-auth`. The default is `SHA1`. |
-| `data-ciphers` | Ordered, colon-separated subset of `AES-256-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`, with each cipher listed at most once. Omission offers all three. |
+| `data-ciphers` | Ordered, colon-separated subset of `AES-256-GCM`, `AES-192-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`, with each cipher listed at most once. Omission offers the existing default `AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305`; `AES-192-GCM` is available only when listed explicitly. Under `Options.ClassicKM2`, ChaCha20-Poly1305 is rejected, omission offers `AES-256-GCM:AES-128-GCM`, and a repeated `data-ciphers` or `ncp-ciphers` declaration conflicts. Outside classic mode, repeated modern `data-ciphers` declarations retain last-valid-assignment behavior. |
+| `ncp-ciphers` | Legacy alias for `data-ciphers`, enabled only by `Options.ClassicKM2`. Same ordering, uniqueness and classic AEAD rules; within classic mode it cannot be repeated or combined with another cipher-list directive. |
+| `data-ciphers-fallback` | Single `AES-256-GCM`, `AES-192-GCM` or `AES-128-GCM` cipher, enabled only by `Options.ClassicKM2`. It must be present in the effective classic offer and duplicates conflict. When configured, it is advertised as the classic key-method-2 cipher option hint without changing the ordered `IV_CIPHERS` offer. It is selected only when an authenticated classic peer pushes no cipher and the peer's key-method-2 option hint matches; a valid pushed cipher always wins and unsupported or duplicate pushed ciphers never fall back. |
 | `cipher` | A single supported AEAD produces an `ignored_directive` warning. Configure the negotiated offer with `data-ciphers`. |
-| `compat-fixed-aead` | Explicit fixed `AES-128-GCM` or `AES-256-GCM` for one remote. Selects the concise server key-method-2 reply, classic derivation and DATA_V2 for that endpoint. Requires a client certificate and plain outer control with verified TLS. |
+| `compat-fixed-aead` | Explicit fixed `AES-128-GCM` or `AES-256-GCM` for one remote. Selects the concise server key-method-2 reply, classic derivation and DATA_V2 for that endpoint. Requires a client certificate and plain outer control with verified TLS. Conflicts with `Options.ClassicKM2`. |
 | `remote-cert-tls` | `server`. Requires the Digital Signature bit in leaf Key Usage and TLS server Extended Key Usage. |
 | `peer-fingerprint` | SHA-256 leaf fingerprint with 32 colon-separated hex octets, a relative file path, or an inline block with one fingerprint per line. Up to 32 distinct pins are accepted across all declarations. |
 | `crl-verify` | Relative file path or inline block containing PEM X.509 CRLs in complete issuer list format. |
@@ -119,11 +121,13 @@ sources unused. Applications that previously relied on the callback in such
 profiles can add a bare `auth-user-pass` directive to authorize it.
 
 Directives outside the registry and the opt-in capabilities below are fatal
-errors. This includes server mode, static-key mode, compression, cipher fallback, executable
+errors. This includes server mode, static-key mode, compression, executable
 hooks, includes, external verification mechanisms and options that alter
-the security policy. Known directive names, such as `compress` and
-`data-ciphers-fallback`, appear in the diagnostic. An unknown token is
-represented by its line and the `unsupported_directive` code.
+the security policy. `ncp-ciphers` and `data-ciphers-fallback` are also fatal
+unless the caller explicitly enables `Options.ClassicKM2`. Known directive
+names, such as `compress` and `data-ciphers-fallback`, appear in the
+diagnostic. An unknown token is represented by its line and the
+`unsupported_directive` code.
 
 ## Import capabilities
 
@@ -149,6 +153,30 @@ opts := profile.Options{
 | `AllowCompatHints` | Ignores curated export hints and permits `ns-cert-type server` and uncompressed `comp-lzo no` framing. Accepts `reneg-sec` up to 2592000 seconds and caps values above 604800 seconds (7 days) with an `ignored_directive` warning. |
 | `AllowCNPrefixFallback` | For `verify-x509-name ... name-prefix`, checks the leaf common-name prefix with a custom CA and required server certificate usage. |
 | `AllowLegacyUDPFragmentation` | Permits `fragment 256..65507` with explicit `comp-lzo no`, UDP, `tls-auth`, client certificate and key, a verified CN prefix, and bare `auth-user-pass` with caller credentials. |
+| `ClassicKM2` | Explicitly authorizes classic key-method-2 AES-GCM endpoints for every imported remote, the legacy `ncp-ciphers` alias and `data-ciphers-fallback`. Profile text cannot enable it. It conflicts with provider modes, fixed-AEAD directives and legacy framing, and is rejected in FIPS mode when the client is constructed. |
+
+### Classic key-method-2 imports
+
+`Options.ClassicKM2` is a caller-owned security decision for trusted legacy
+peers. It preserves the strict default: without it, `ncp-ciphers` and
+`data-ciphers-fallback` remain policy-disabled. It cannot be combined with
+Proton, ExpressVPN, Access Server or Pritunl import modes, `compat-fixed-aead`
+or `compat-fixed-aead-v1`, `fragment`, `comp-lzo`, or the ExpressVPN framing
+policy. `InspectWithOptions` uses the same policy as `Parse` and reports
+invalid cipher lists, duplicate declarations, excluded fallbacks and conflicts
+at their directive lines.
+
+The effective classic offer defaults to `AES-256-GCM:AES-128-GCM`, accepts an
+explicit `AES-192-GCM` entry, and rejects ChaCha20-Poly1305, CBC and duplicate
+entries. A `data-ciphers-fallback` value must be present in that offer. When
+configured, the client advertises it as the classic key-method-2 cipher option
+hint alongside the unchanged ordered `IV_CIPHERS` offer. After authentication,
+it selects that fallback only when the peer pushes no cipher and the peer's
+bounded key-method-2 `cipher` option matches; a valid pushed cipher always wins
+and unsupported or duplicate pushed ciphers never fall back. Repeated
+`data-ciphers` or `ncp-ciphers` declarations conflict only under explicit
+classic mode; modern `data-ciphers` profiles remain unchanged, keep the prior
+last-valid-assignment behavior, and may list `AES-192-GCM` explicitly.
 
 Compatibility hints include `fast-io`, `mute`, `push-peer-info`,
 `mssfix`, `sndbuf`, `rcvbuf`, `route-delay`, `route-method exe`,

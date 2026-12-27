@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -56,17 +57,25 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	if digest == "" {
 		digest = "SHA1"
 	}
-	keySize := "256"
-	if ciphers[0] == crypt.AES128GCM {
-		keySize = "128"
+	if len(ciphers) == 0 {
+		return ErrNegotiation
 	}
+	optionCipher := ciphers[0]
+	if cfg.ClassicKM2 && cfg.DataCipherFallback != "" {
+		optionCipher = cfg.DataCipherFallback
+	}
+	keyBits, ok := crypt.CipherKeyBits(optionCipher)
+	if !ok {
+		return ErrNegotiation
+	}
+	keySize := strconv.Itoa(keyBits)
 	mtu := cfg.TunnelMTU
 	if mtu == 0 {
 		mtu = 1500
 	}
 	mtuText := strconv.Itoa(mtu)
 	options := "V4,dev-type tun,link-mtu " + strconv.Itoa(mtu+55) + ",tun-mtu " + mtuText + ",proto " + proto +
-		",cipher " + ciphers[0] + ",auth " + digest + ",keysize " + keySize + ",key-method 2,tls-client"
+		",cipher " + optionCipher + ",auth " + digest + ",keysize " + keySize + ",key-method 2,tls-client"
 
 	if cfg.AllowLZOStub {
 		options += ",comp-lzo"
@@ -80,7 +89,7 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	if cfg.FixedDataV1 {
 		flags = 0
 	}
-	if cfg.FixedAEAD == "" {
+	if cfg.FixedAEAD == "" && !cfg.ClassicKM2 {
 		flags |= protoTLSExporter
 		if cfg.AdvertiseDNS && cfg.PushPolicy.DNS == tunnel.PushAccept {
 			flags |= protoDNS26 | protoDNS27
@@ -93,7 +102,14 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	if cfg.ExitNotify {
 		flags |= protoExitNotify
 	}
-	peer := "IV_PROTO=" + strconv.Itoa(flags) + "\nIV_CIPHERS=" + strings.Join(ciphers, ":") + "\n" + extra
+	peer := "IV_PROTO=" + strconv.Itoa(flags) + "\nIV_CIPHERS=" + strings.Join(ciphers, ":") + "\n"
+	// OpenVPN 2.4 NCP uses IV_NCP=2 to indicate support for both AES-128-GCM
+	// and AES-256-GCM. Advertise it only with explicit classic authorization
+	// when both algorithms are genuinely in the effective offer.
+	if cfg.ClassicKM2 && slices.Contains(ciphers, crypt.AES256GCM) && slices.Contains(ciphers, crypt.AES128GCM) {
+		peer += "IV_NCP=2\n"
+	}
+	peer += extra
 	for _, field := range []string{options, user.Username, user.Password, peer} {
 		if field == "" {
 			message = binary.BigEndian.AppendUint16(message, 0)
@@ -115,30 +131,49 @@ func readKeyMethod(r *bufio.Reader) error {
 }
 
 func readPeerKeyMethod(ctx context.Context, r *bufio.Reader, fixed string, classic *crypt.ClassicMaterial) error {
-	return readPeerKeyMethodForFormat(ctx, r, fixed, classic, false)
+	_, err := readPeerKeyMethodInternal(ctx, r, fixed, classic, false, false)
+	return err
 }
+
 func readPeerKeyMethodForFormat(ctx context.Context, r *bufio.Reader, fixed string, classic *crypt.ClassicMaterial, fixedDataV1 bool) error {
+	_, err := readPeerKeyMethodInternal(ctx, r, fixed, classic, fixedDataV1, false)
+	return err
+}
+
+type peerKeyMetadata struct {
+	optionCipher string
+	// optionCipherState is 0 when absent, 1 when exactly one well-formed
+	// cipher option was parsed, and 2 when malformed or ambiguous.
+	optionCipherState uint8
+}
+
+func readPeerKeyMethodClassic(ctx context.Context, r *bufio.Reader, classic *crypt.ClassicMaterial) (peerKeyMetadata, error) {
+	return readPeerKeyMethodInternal(ctx, r, "", classic, false, true)
+}
+
+func readPeerKeyMethodInternal(ctx context.Context, r *bufio.Reader, fixed string, classic *crypt.ClassicMaterial, fixedDataV1, classicKM2 bool) (peerKeyMetadata, error) {
+	var metadata peerKeyMetadata
 	first, err := r.Peek(1)
 	if err != nil {
-		return err
+		return metadata, err
 	}
 	if first[0] != 0 {
 		var commands commandReader
 		msg, err := commands.read(r)
 		if err != nil {
-			return err
+			return metadata, err
 		}
 		defer clear(msg)
-		return unexpectedCommand(msg)
+		return metadata, unexpectedCommand(msg)
 	}
 
 	var header [5 + 64]byte
 	defer clear(header[:])
 	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return err
+		return metadata, err
 	}
 	if !bytes.Equal(header[:5], []byte{0, 0, 0, 0, keyMethod}) {
-		return ErrNegotiation
+		return metadata, ErrNegotiation
 	}
 	if classic != nil {
 		copy(classic.ServerRandom1[:], header[5:37])
@@ -154,31 +189,58 @@ func readPeerKeyMethodForFormat(ctx context.Context, r *bufio.Reader, fixed stri
 	for i := range fields {
 		var length [2]byte
 		if _, err := io.ReadFull(r, length[:]); err != nil {
-			return err
+			return metadata, err
 		}
 		n := int(binary.BigEndian.Uint16(length[:]))
 		if n > len(field) || (i == 0 && n < 2) {
-			return ErrNegotiation
+			return metadata, ErrNegotiation
 		}
 		if n == 0 {
 			if fixed != "" && !fixedDataV1 {
-				return ErrNegotiation
+				return metadata, ErrNegotiation
 			}
 			observability.Step(ctx)
 			continue
 		}
 		if _, err := io.ReadFull(r, field[:n]); err != nil {
-			return err
+			return metadata, err
 		}
 		if field[n-1] != 0 || bytes.IndexByte(field[:n-1], 0) != -1 {
-			return ErrNegotiation
+			return metadata, ErrNegotiation
 		}
 		observability.Step(ctx)
-		if fixed != "" && i == 0 && !matchFixedOptions(field[:n-1], fixed) {
-			return ErrNegotiation
+		if i == 0 {
+			if classicKM2 {
+				metadata.optionCipher, metadata.optionCipherState = parsePeerOptionCipher(field[:n-1])
+			}
+			if fixed != "" && !matchFixedOptions(field[:n-1], fixed) {
+				return metadata, ErrNegotiation
+			}
 		}
 	}
-	return nil
+	return metadata, nil
+}
+
+// parsePeerOptionCipher extracts only the cipher hint from the bounded
+// standard key-method options field. It distinguishes an absent option (0),
+// one well-formed option (1), and a malformed or duplicate option (2).
+func parsePeerOptionCipher(options []byte) (string, uint8) {
+	var cipher string
+	var found bool
+	for option := range bytes.SplitSeq(options, []byte{','}) {
+		fields := bytes.Fields(option)
+		if len(fields) == 0 || string(fields[0]) != "cipher" {
+			continue
+		}
+		if found || len(fields) != 2 || len(fields[1]) > 64 || string(option) != "cipher "+string(fields[1]) {
+			return "", 2
+		}
+		cipher, found = string(fields[1]), true
+	}
+	if !found {
+		return "", 0
+	}
+	return cipher, 1
 }
 
 func matchFixedOptions(options []byte, fixed string) bool {

@@ -19,9 +19,14 @@
 // the earlier A02 single-session return and 15-second global admission window
 // with per-candidate timeouts and bounded persistent admission). The borrowed
 // tunnel.PacketConn must honor context cancellation; a stalled shared host
-// tunnel device is a shared bottleneck across sessions. Classic key method 2,
-// DATA_V1, compression, server epoch framing and continuous CRL reloading
-// remain outside this slice. Optional AllowUDPFloat migration for established
+// tunnel device is a shared bottleneck across sessions. Config.DataCiphers
+// optionally selects an ordered explicit data-cipher allow-list; an empty list
+// preserves AES-256-GCM, AES-128-GCM and CHACHA20-POLY1305, while AES-192-GCM
+// is available only when explicitly listed. The list is validated and
+// runtime-filtered with the client rules and detached before listener or
+// socket ownership transfers. Server-side classic key method 2, DATA_V1,
+// compression, server epoch framing and continuous CRL reloading remain
+// outside this slice. Optional AllowUDPFloat migration for established
 // authenticated UDP DATA_V2 sessions is disabled by default and bounded as
 // described below. See docs/adr/0011-server-boundaries.md.
 //
@@ -269,6 +274,13 @@ type Config struct {
 	// Must be at least 68 (1280 when IPv6 is enabled) and at most
 	// transport.DefaultPacketSize - data.Overhead (16360).
 	TunnelMTU int
+	// DataCiphers optionally supplies an ordered explicit server cipher
+	// allow-list. An empty list preserves the existing default offer
+	// (AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305). AES-192-GCM is
+	// available only when explicitly listed. Validation and runtime filtering
+	// occur during construction before ownership of the listener or socket
+	// transfers; the list is detached from the caller.
+	DataCiphers []string
 	// PingInterval and PingTimeout configure keepalive and dead-peer timeouts
 	// enforced independently per session. Zero uses 10s and 60s.
 	PingInterval time.Duration

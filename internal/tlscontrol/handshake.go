@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,25 +35,73 @@ type Link struct {
 }
 
 type Options struct {
-	TLS               *tls.Config
-	Network           string
-	Digest            string
-	Ciphers           []string
-	Auth              *Authentication
-	PushPolicy        tunnel.PushPolicy
-	Interaction       Interaction
-	ExitNotify        bool
-	TunnelMTU         int
-	FixedAEAD         string
-	FixedDataV1       bool
-	AllowLZOStub      bool
-	AdvertiseFragment bool
-	AdvertiseDNS      bool
-	ServerPollTimeout time.Duration
+	TLS                *tls.Config
+	Network            string
+	Digest             string
+	Ciphers            []string
+	Auth               *Authentication
+	PushPolicy         tunnel.PushPolicy
+	Interaction        Interaction
+	ExitNotify         bool
+	TunnelMTU          int
+	FixedAEAD          string
+	FixedDataV1        bool
+	ClassicKM2         bool
+	DataCipherFallback string
+	AllowLZOStub       bool
+	AdvertiseFragment  bool
+	AdvertiseDNS       bool
+	ServerPollTimeout  time.Duration
+}
+
+func validateClientOptions(opts Options) error {
+	if opts.ClassicKM2 {
+		if opts.FixedAEAD != "" || opts.FixedDataV1 || len(opts.Ciphers) == 0 ||
+			opts.AllowLZOStub || opts.AdvertiseFragment {
+			return ErrConfig
+		}
+		offer, err := crypt.ClassicDataCiphers(opts.Ciphers)
+		if err != nil || len(offer) != len(opts.Ciphers) {
+			return ErrConfig
+		}
+		if opts.DataCipherFallback != "" {
+			fallback, err := crypt.ClassicDataCiphers([]string{opts.DataCipherFallback})
+			if err != nil || len(fallback) != 1 || !slices.Contains(opts.Ciphers, opts.DataCipherFallback) {
+				return ErrConfig
+			}
+		}
+	} else if opts.DataCipherFallback != "" {
+		return ErrConfig
+	}
+	return nil
+}
+
+func validatePreviousNegotiation(opts Options, previous Negotiation) error {
+	if opts.ClassicKM2 {
+		if previous.Derivation != crypt.ClassicKM2 || previous.DataV1 || previous.Cipher == "" ||
+			!slices.Contains(opts.Ciphers, previous.Cipher) {
+			return ErrNegotiation
+		}
+	} else if opts.FixedAEAD != "" {
+		if previous.Derivation != crypt.ClassicKM2 || previous.Cipher != opts.FixedAEAD || previous.DataV1 != opts.FixedDataV1 {
+			return ErrNegotiation
+		}
+	} else if previous.Derivation != crypt.TLSExporter || previous.Cipher == "" {
+		return ErrNegotiation
+	}
+	return nil
 }
 
 func Establish(ctx context.Context, stream *control.Stream, opts Options, previous *Negotiation) (_ *Link, failure error) {
 	defer func() { failure = streamError(stream, failure) }()
+	if err := validateClientOptions(opts); err != nil {
+		return nil, err
+	}
+	if previous != nil {
+		if err := validatePreviousNegotiation(opts, *previous); err != nil {
+			return nil, err
+		}
+	}
 	observability.Enter(ctx, observability.PhaseResetACK)
 	pollCtx := ctx
 	stopPoll := func() {}
@@ -108,7 +157,7 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 
 	reader := bufio.NewReaderSize(conn, 4096)
 	var classic *crypt.ClassicMaterial
-	if opts.FixedAEAD != "" {
+	if opts.FixedAEAD != "" || opts.ClassicKM2 {
 		classic = new(crypt.ClassicMaterial)
 		defer classic.Clear()
 	}
@@ -122,7 +171,13 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 		return nil, ctxError(ctx, err)
 	}
 	observability.Enter(ctx, observability.PhaseKeyMethodRead)
-	if err := readPeerKeyMethodForFormat(ctx, reader, opts.FixedAEAD, classic, opts.FixedDataV1); err != nil {
+	var peerOptions peerKeyMetadata
+	if opts.ClassicKM2 {
+		peerOptions, err = readPeerKeyMethodClassic(ctx, reader, classic)
+	} else {
+		err = readPeerKeyMethodForFormat(ctx, reader, opts.FixedAEAD, classic, opts.FixedDataV1)
+	}
+	if err != nil {
 		return nil, ctxError(ctx, err)
 	}
 
@@ -136,7 +191,13 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 		info = *previous
 	} else {
 		observability.Enter(ctx, observability.PhasePush)
-		push := pushState{allowed: opts.Ciphers, policy: opts.PushPolicy, allowExit: opts.ExitNotify, fixedAEAD: opts.FixedAEAD, fixedDataV1: opts.FixedDataV1, allowLZOStub: opts.AllowLZOStub}
+		push := pushState{
+			allowed: opts.Ciphers, policy: opts.PushPolicy, allowExit: opts.ExitNotify,
+			fixedAEAD: opts.FixedAEAD, fixedDataV1: opts.FixedDataV1,
+			classicKM2: opts.ClassicKM2, dataCipherFallback: opts.DataCipherFallback,
+			peerOptionCipher: peerOptions.optionCipher, peerOptionCipherState: peerOptions.optionCipherState,
+			allowLZOStub: opts.AllowLZOStub,
+		}
 		pending := pendingAuth{Interaction: opts.Interaction}
 		defer pending.close()
 		if err := readPushWithPending(ctx, conn, reader, &push, &pending, setPhaseDeadline); err != nil {
@@ -183,7 +244,7 @@ func streamError(stream *control.Stream, err error) error {
 			return cause
 		}
 		return control.ErrTransport
-	case errors.Is(err, ErrCertificate), errors.Is(err, ErrAuth), errors.Is(err, ErrNegotiation),
+	case errors.Is(err, ErrConfig), errors.Is(err, ErrCertificate), errors.Is(err, ErrAuth), errors.Is(err, ErrNegotiation),
 		errors.Is(err, ErrPeerRestart), errors.Is(err, ErrPeerRestartSame), errors.Is(err, ErrPeerStopped),
 		errors.Is(err, control.ErrTransport), errors.Is(err, control.ErrReliable),
 		errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):

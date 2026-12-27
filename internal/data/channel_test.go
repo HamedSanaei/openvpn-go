@@ -51,7 +51,7 @@ func TestIndependentExporterAndDataVectors(t *testing.T) {
 		C2S       string
 		S2C       string
 	}
-	if err := json.Unmarshal(raw, &fixtures); err != nil || len(fixtures) != 6 {
+	if err := json.Unmarshal(raw, &fixtures); err != nil || len(fixtures) != 8 {
 		t.Fatalf("read fixture set: %d vectors, %v", len(fixtures), err)
 	}
 	for _, vector := range fixtures {
@@ -98,7 +98,7 @@ func TestIndependentExporterAndDataVectors(t *testing.T) {
 }
 
 func TestTamperTruncationAndReplay(t *testing.T) {
-	for _, cipher := range []string{crypt.AES128GCM, crypt.AES256GCM, crypt.ChaCha20Poly1305} {
+	for _, cipher := range []string{crypt.AES128GCM, crypt.AES192GCM, crypt.AES256GCM, crypt.ChaCha20Poly1305} {
 		t.Run(cipher, func(t *testing.T) {
 			sender, receiver := pair(t, true, cipher, 7)
 			valid := seal(t, sender)
@@ -174,7 +174,7 @@ func TestFixedAEADAuthenticatesDataV2AndRejectsReplay(t *testing.T) {
 	if fips140.Enabled() {
 		t.Skip("fixed AEAD is disabled in FIPS mode")
 	}
-	for _, name := range []string{crypt.AES128GCM, crypt.AES256GCM} {
+	for _, name := range []string{crypt.AES128GCM, crypt.AES192GCM, crypt.AES256GCM} {
 		t.Run(name, func(t *testing.T) {
 			material := crypt.ClassicMaterial{Premaster: [48]byte{1}, ClientRandom2: [32]byte{2}, ServerRandom2: [32]byte{3}}
 			keys, err := crypt.ClassicDataKeys(name, &material, [8]byte{4}, [8]byte{5})
@@ -265,7 +265,7 @@ func TestRekeyOverlapExpiryAndRollover(t *testing.T) {
 }
 
 func TestSendLimitNeverWraps(t *testing.T) {
-	for _, cipher := range []string{crypt.AES256GCM, crypt.ChaCha20Poly1305} {
+	for _, cipher := range []string{crypt.AES192GCM, crypt.AES256GCM, crypt.ChaCha20Poly1305} {
 		sender, _ := pair(t, true, cipher, 4)
 		last := sender.current.keys.PacketLimit
 		sender.current.sent = last - 1

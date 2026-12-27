@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/control"
+	"github.com/hamedsanaei/openvpn-go/internal/crypt"
 	"github.com/hamedsanaei/openvpn-go/internal/data"
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/transport"
@@ -88,6 +89,7 @@ type Server struct {
 	network         string
 	mtu             int
 	sessionQueue    int
+	dataCiphers     []string
 	listener        net.Listener
 	socket          net.PacketConn
 	closeOnce       sync.Once
@@ -156,6 +158,14 @@ func NewUDP(cfg Config, socket net.PacketConn) (*Server, error) {
 
 func newServer(cfg Config, network string) (*Server, error) {
 	if cfg.AllowUDPFloat && network != "udp" {
+		return nil, ErrConfig
+	}
+	dataCiphers, err := crypt.DataCiphers(cfg.DataCiphers)
+	if err != nil {
+		return nil, ErrConfig
+	}
+	dataCiphers, err = crypt.RuntimeDataCiphers(dataCiphers, len(cfg.DataCiphers) != 0)
+	if err != nil {
 		return nil, ErrConfig
 	}
 	hasIPv4 := cfg.Gateway.IsValid()
@@ -273,6 +283,7 @@ func newServer(cfg Config, network string) (*Server, error) {
 		network:          network,
 		mtu:              mtu,
 		sessionQueue:     sessionQueue,
+		dataCiphers:      dataCiphers,
 		sessions:         make(map[uint64]*serverSession, min(maxSessions, 16)),
 		byPeerID:         make(map[uint32]*serverSession, min(maxSessions, 16)),
 		byIP:             make(map[netip.Addr]*serverSession, min(maxSessions*2, 16)),
@@ -731,6 +742,7 @@ func (s *Server) serverOptions(network string, admit func(tlscontrol.ServerIdent
 		TunnelMTU:    s.mtu,
 		PingInterval: s.pingInterval,
 		PingTimeout:  s.pingTimeout,
+		Ciphers:      s.dataCiphers,
 		AuthMode:     s.authMode,
 		Authenticate: s.authenticate,
 		Admit:        admit,
@@ -748,6 +760,7 @@ func (s *Server) serverRekeyOptions(network string) tlscontrol.ServerOptions {
 		TunnelMTU:    s.mtu,
 		PingInterval: s.pingInterval,
 		PingTimeout:  s.pingTimeout,
+		Ciphers:      s.dataCiphers,
 		AuthMode:     s.authMode,
 		Authenticate: s.authenticate,
 		CheckSession: checkSession,
