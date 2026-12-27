@@ -74,6 +74,11 @@ control keys and synthetic tunnel packets. The loss, duplicate and stale
 packet cases reuse only frames generated within that test. Community clients
 remain test-only black boxes. No external fixtures or dependencies were added.
 
+The [C01 delivery experiment](../internal/session/tunnel_delivery_test.go)
+uses synthetic IPv4 payloads, the existing in-memory session benchmark key
+fixture and the project's packet pipe. No external traffic, source code,
+test vectors or dependencies were added.
+
 The [managed lifecycle tests](../integrations/sessions/lifecycle_test.go)
 for [#254](https://github.com/HamedSanaei/openvpn-go/issues/254) use the
 project's synthetic test PKI, packet pipes, native TCP loopback peer and

@@ -120,6 +120,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] [A04](https://github.com/HamedSanaei/openvpn-go/issues/233) Implement bounded in-memory IPv4/IPv6 address pools, subnet/net30/p2p topologies, configurable gateways, dual-stack forwarding and exhaustion/rollback handling. [Pool tests](../server/pool_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A05](https://github.com/HamedSanaei/openvpn-go/issues/234) Bound server pre-authentication work with finite pending/session/rate budgets, outer control protection (`tls-auth`, `tls-crypt`, `tls-crypt-v2`) and stateless UDP HMAC cookies (`CookieAuto`/`CookieForced`). [Protection tests](../internal/control/server_protection_test.go) · [Admission tests](../server/admission_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A06](https://github.com/HamedSanaei/openvpn-go/issues/235) Implement multi-client session lifecycle with stable internal/peer IDs, independent per-session queues, keepalive and soft-reset rekey (including key-ID rollover), stale session cleanup and transient listener error handling. [Multi-client tests](../server/multiclient_test.go) · [Interop harness](../tests/interop/server_test.go)
+- [x] [C01](https://github.com/HamedSanaei/openvpn-go/issues/258) Compare bounded batching with single-packet delivery under equal authenticated workloads. Record the [decision to retain the current API](PERFORMANCE_BENCHMARKS.md#tunnel-delivery-c01).
 - [x] [C09](https://github.com/HamedSanaei/openvpn-go/issues/266) Record [legacy exclusions and future request criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09). Audit rejection coverage and extend [profile](../profile/compat_policy_test.go) and [client](../client/control_test.go) tests.
 - [x] [B07](https://github.com/HamedSanaei/openvpn-go/issues/248) Apply ordered client pull filters and route/DNS suppression across authenticated replies. Check profile inspection, precedence, mandatory options and Community server pushes. [Policy](TUNNEL.md#ordered-pull-filters) · [Peer tests](../tests/interop/pull_filter_test.go)
 - [x] [B12](https://github.com/HamedSanaei/openvpn-go/issues/253) Bound the client and server UDP data replay policy. Verify authenticated per-key decisions, control isolation and resource use across concurrent sessions. [Replay tests](../internal/data/replay_test.go) · [UDP loopback](../server/replay_test.go) · [Benchmarks](PERFORMANCE_BENCHMARKS.md#data-replay-windows)
@@ -133,6 +134,7 @@ recording test evidence for a task.
 | Tasks | Requirement IDs |
 |---|---|
 | A01 | NFR-001, NFR-002, NFR-004, NFR-015, FR-011–FR-013, SEC-004 |
+| C01 | FR-020, NFR-001, NFR-005, SEC-005, SEC-008, SEC-010 |
 | C09 | FR-006, FR-011, FR-023, SEC-001, SEC-006 |
 | B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
 | B12 | FR-010, FR-012, FR-013, SEC-004, NFR-012 |
