@@ -12,11 +12,12 @@ import (
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
-func (p *pushState) tunnelOption(name, value string) error {
+func (p *pushState) tunnelOption(name, value string, filter tunnel.PushAction) error {
 	var action tunnel.PushAction
+	var noPull bool
 	switch name {
 	case "block-ipv6":
-		if p.policy.Addresses != tunnel.PushAccept || value != "" || p.Tunnel.BlockIPv6 {
+		if p.policy.Addresses != tunnel.PushAccept || filter != tunnel.PushAccept || value != "" || p.Tunnel.BlockIPv6 {
 			return ErrNegotiation
 		}
 		p.Tunnel.BlockIPv6 = true
@@ -24,9 +25,9 @@ func (p *pushState) tunnelOption(name, value string) error {
 	case "tun-ipv6", "topology", "ifconfig", "ifconfig-ipv6":
 		action = p.policy.Addresses
 	case "route", "route-ipv6", "route-gateway", "route-ipv6-gateway", "redirect-gateway", "route-delay", "route-metric":
-		action = p.policy.Routes
+		action, noPull = p.policy.Routes, p.policy.RouteNoPull
 	case "dhcp-option", "dns", "block-outside-dns", "dhcp-pre-release", "dhcp-renew", "dhcp-release", "register-dns":
-		action = p.policy.DNS
+		action, noPull = p.policy.DNS, p.policy.RouteNoPull
 	case "tun-mtu":
 		action = p.policy.MTU
 	default:
@@ -37,7 +38,7 @@ func (p *pushState) tunnelOption(name, value string) error {
 		!validKeyString(value) {
 		return ErrNegotiation
 	}
-	if action == tunnel.PushIgnore {
+	if action == tunnel.PushIgnore || noPull || filter == tunnel.PushIgnore {
 		return nil
 	}
 	args := strings.Fields(value)

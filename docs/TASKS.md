@@ -118,6 +118,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] [A04](https://github.com/HamedSanaei/openvpn-go/issues/233) Implement bounded in-memory IPv4/IPv6 address pools, subnet/net30/p2p topologies, configurable gateways, dual-stack forwarding and exhaustion/rollback handling. [Pool tests](../server/pool_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A05](https://github.com/HamedSanaei/openvpn-go/issues/234) Bound server pre-authentication work with finite pending/session/rate budgets, outer control protection (`tls-auth`, `tls-crypt`, `tls-crypt-v2`) and stateless UDP HMAC cookies (`CookieAuto`/`CookieForced`). [Protection tests](../internal/control/server_protection_test.go) · [Admission tests](../server/admission_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A06](https://github.com/HamedSanaei/openvpn-go/issues/235) Implement multi-client session lifecycle with stable internal/peer IDs, independent per-session queues, keepalive and soft-reset rekey (including key-ID rollover), stale session cleanup and transient listener error handling. [Multi-client tests](../server/multiclient_test.go) · [Interop harness](../tests/interop/server_test.go)
+- [x] [B07](https://github.com/HamedSanaei/openvpn-go/issues/248) Apply ordered client pull filters and route/DNS suppression across authenticated replies. Check profile inspection, precedence, mandatory options and Community server pushes. [Policy](TUNNEL.md#ordered-pull-filters) · [Peer tests](../tests/interop/pull_filter_test.go)
 
 ## Requirement mapping
 
@@ -128,6 +129,7 @@ recording test evidence for a task.
 | Tasks | Requirement IDs |
 |---|---|
 | A01 | NFR-001, NFR-002, NFR-004, NFR-015, FR-011–FR-013, SEC-004 |
+| B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
 | M1-001–M1-002, M1-010 | NFR-002, NFR-009 |
 | M1-003–M1-005 | FR-017, FR-019, FR-020, NFR-001, NFR-004 |
 | M1-006–M1-009 | FR-002, FR-003, FR-017, SEC-003, SEC-005, SEC-010 |

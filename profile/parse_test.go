@@ -139,6 +139,8 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"client", "client", "client yes", false},
 		{"tls-client", "tls-client", "tls-client yes", false},
 		{"pull", "pull", "pull yes", false},
+		{"pull-filter", "pull-filter ignore 'route '", "pull-filter allow route", false},
+		{"route-nopull", "route-nopull", "route-nopull yes", false},
 		{"dev", "dev tun7", "dev tap", false},
 		{"dev-type", "dev-type tun", "dev-type tap", false},
 		{"remote", "remote vpn2.example.test 8443 tcp6-client", "remote vpn2.example.test 0", false},
@@ -752,6 +754,7 @@ func FuzzProfile(f *testing.F) {
 		"client\ndev tun\n<connection>\nremote 2001:db8::1 443 tcp6\n</connection>\n" + pki,
 		testProfile + "ca ../../../outside", "<connection>\n<connection>", testProfile + "<key>\n",
 		testProfile + "remote \"unterminated", testProfile + "data-ciphers AES-256-CBC",
+		testProfile + "pull-filter accept 'route 10.'\npull-filter ignore 'route '\nroute-nopull\n" + pki,
 		testProfile + section("tls-crypt-v2", wrappedFixture()) + pki,
 	} {
 		f.Add([]byte(source))

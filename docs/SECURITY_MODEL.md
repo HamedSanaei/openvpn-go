@@ -62,6 +62,11 @@ guarantees.
   validation remain in the core. Pushed route/DNS settings, when supported,
   are validated metadata for the embedding application. The core does not
   execute profile or server commands or mutate host settings.
+- [Ordered pull filters](TUNNEL.md#ordered-pull-filters) apply to server
+  options inside verified TLS. They cannot override a class rejection,
+  `route-nopull`, byte limits or mandatory protocol and security checks.
+  Prefixes are literal text. Applications requiring an address allow-list
+  must check the canonical tunnel snapshot before forwarding packets.
 - Under route `PushAccept`, a `redirect-gateway` advisory may be empty or
   contain one occurrence of each supported flag. The recognized flags are
   `local`, `autolocal`, `def1`, `bypass-dhcp`, `bypass-dns`,

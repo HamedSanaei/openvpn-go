@@ -98,7 +98,7 @@ type Config struct {
 	// PushPolicy selects how authenticated tunnel metadata is handled.
 	PushPolicy tunnel.PushPolicy
 	// AdvertiseDNS opts into the OpenVPN 2.6 and 2.7 DNS metadata capabilities with
-	// PushAccept. The application is responsible for applying the metadata.
+	// PushAccept and RouteNoPull disabled. The application applies the metadata.
 	AdvertiseDNS bool
 
 	// TLS supplies the trust anchors and client identity policy for Connect.
