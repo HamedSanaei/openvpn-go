@@ -23,6 +23,7 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 const testProfile = "client\ndev tun\nremote vpn.example.test\n"
@@ -213,6 +214,7 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"compat-fixed-aead", "compat-fixed-aead AES-256-GCM", "compat-fixed-aead AES-256-CBC", false},
 		{"compat-fixed-aead-v1", "compat-fixed-aead-v1 AES-256-GCM\nremote-cert-tls server\nverify-x509-name vpn.example.test name\nauth-user-pass", "compat-fixed-aead-v1 AES-256-CBC", false},
 		{"tun-mtu", "tun-mtu 1400", "tun-mtu 67", false},
+		{"mssfix", "mssfix 1400 mtu", "mssfix 119 mtu", false},
 		{"auth-nocache", "auth-nocache", "auth-nocache\nauth-user-pass", false},
 		{"peer-fingerprint", "peer-fingerprint " + pki.ServerFingerprint(), "peer-fingerprint ff:ff", false},
 		{"crl-verify", "crl-verify crl.pem", "crl-verify crl.pem dir", false},
@@ -264,6 +266,35 @@ func TestDirectiveRegistry(t *testing.T) {
 	for name, rule := range directives {
 		if rule.enabled(importPolicy{}) && !covered[name] {
 			t.Errorf("directive %s needs valid and invalid fixtures", name)
+		}
+	}
+}
+
+func TestMSSFixProfile(t *testing.T) {
+	pki := inlinePKI(testkit.NewPKI(t))
+	for directive, want := range map[string]tunnel.MSSFix{
+		"": {}, "mssfix 0": {}, "mssfix 0 mtu": {},
+		"mssfix":            {Mode: tunnel.MSSMTU, Max: 1492},
+		"mssfix 1340":       {Mode: tunnel.MSSPayload, Max: 1340},
+		"mssfix 1400 mtu":   {Mode: tunnel.MSSMTU, Max: 1400},
+		"mssfix 1300 fixed": {Mode: tunnel.MSSFixed, Max: 1300},
+	} {
+		cfg, warnings, err := Parse(strings.NewReader(testProfile+directive+"\n"+pki), Options{})
+		if err != nil || len(warnings) != 0 || cfg.Endpoints[0].MSSFix != want {
+			t.Errorf("%q: expected %+v, warnings %v, err %v", directive, want, warnings, err)
+		}
+	}
+	body := "client\ndev tun\nmssfix 1400 mtu\n<connection>\nremote one.test\n</connection>\n" +
+		"<connection>\nremote two.test 443 tcp\nmssfix 0\n</connection>\n"
+	cfg, _, err := Parse(strings.NewReader(body+pki), Options{})
+	if err != nil || cfg.Endpoints[0].MSSFix.Max != 1400 || cfg.Endpoints[1].MSSFix != (tunnel.MSSFix{}) {
+		t.Fatalf("connection inheritance: %v", err)
+	}
+	for _, bad := range []string{"-1", "67 fixed", "91", "65536", "mtu", "1400 other", "1400 fixed mtu", "0\nmssfix", "139 mtu\nproto udp6", "1200\nproto tcp"} {
+		_, _, err := Parse(strings.NewReader(testProfile+"mssfix "+bad+"\n"+pki), Options{})
+		var diag *Diagnostic
+		if !errors.As(err, &diag) || diag.Directive != "mssfix" {
+			t.Errorf("mssfix %q: %v", bad, err)
 		}
 	}
 }

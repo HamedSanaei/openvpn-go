@@ -332,21 +332,44 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		}
 		opts.TLS = tlscontrol.Options{TLS: peer, Digest: wireDigest, Ciphers: offer, PushPolicy: cfg.PushPolicy,
 			Interaction: auth, ExitNotify: (cfg.ExplicitExitNotify || endpoint.ExplicitExitNotify) && strings.HasPrefix(endpoint.Network, "udp"),
-			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD, FixedDataV1: endpoint.FixedAEADDataV1,
+			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD,
 			ClassicKM2: endpoint.ClassicKM2, DataCipherFallback: endpoint.DataCipherFallback,
-			Framing: tlscontrol.Framing(endpoint.StubFraming), AdvertiseDNS: cfg.AdvertiseDNS,
+			AdvertiseDNS:      cfg.AdvertiseDNS,
 			AdvertiseAuthTemp: cfg.Retry.AuthRetry != AuthRetryNone}
-		if endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO {
-			opts.TLS.Framing = tlscontrol.LZOStub
-		}
 		opts.Protection = protection
-		opts.FragmentSize = endpoint.fragmentSize()
+		endpoint.setDataFraming(&opts)
 		if err := session.ValidatePacketBudget(opts, strings.HasPrefix(endpoint.Network, "udp")); err != nil {
 			return nil, configError("data frame size")
 		}
 		handshakes[i] = openHandshake(opts, user)
 	}
 	return handshakes, nil
+}
+
+func (e Endpoint) setDataFraming(opts *session.Options) {
+	opts.TLS.Network = e.Network
+	opts.TLS.FixedDataV1 = e.FixedAEADDataV1
+	opts.TLS.Framing = tlscontrol.Framing(e.StubFraming)
+	if e.ExpressVPNFragmentSize != 0 || e.UncompressedLZO {
+		opts.TLS.Framing = tlscontrol.LZOStub
+	}
+	opts.FragmentSize = e.fragmentSize()
+	opts.MSSFix = e.MSSFix
+}
+
+func (e Endpoint) validMSSFix() bool {
+	var opts session.Options
+	e.setDataFraming(&opts)
+	if e.Network == "udp" && e.MSSFix.Mode == tunnel.MSSMTU {
+		// Before DNS either family can be selected. Cover the larger
+		// header unless an IPv4 literal or local bind pins the family.
+		addr, _ := netip.ParseAddr(e.Host)
+		if !addr.Unmap().Is4() && !e.LocalAddress.Unmap().Is4() {
+			opts.TLS.Network = "udp6"
+		}
+	}
+	_, ok := opts.MSSMTU()
+	return ok
 }
 
 func (p ControlProtection) prepare(authDigest string) (control.Protection, string, error) {

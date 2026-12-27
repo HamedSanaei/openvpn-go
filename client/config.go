@@ -53,6 +53,9 @@ type Endpoint struct {
 	ConnectTimeout     time.Duration
 	TunnelMTU          int
 	ExplicitExitNotify bool
+	// MSSFix optionally lowers TCP MSS in both directions for this endpoint.
+	// UDP supports all modes. TCP supports only disabled or fixed limits.
+	MSSFix tunnel.MSSFix
 	// ServerPollTimeout bounds dialing and waiting for the first control
 	// reset acknowledgement. Zero keeps the ordinary dial and TLS budgets.
 	ServerPollTimeout time.Duration
@@ -279,6 +282,9 @@ func (e *Endpoint) normalize() error {
 	case "udp", "udp4", "udp6", "tcp", "tcp4", "tcp6":
 	default:
 		return configError("endpoint network")
+	}
+	if !e.validMSSFix() {
+		return configError("endpoint MSS limit")
 	}
 	if e.StubFraming != "" && (e.StubFraming != StubFramingV1 && e.StubFraming != StubFramingV2 || e.UncompressedLZO) ||
 		e.ExpressVPNFragmentSize != 0 && (e.FragmentSize != 0 || e.StubFraming != "") ||

@@ -114,6 +114,8 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 
 ## Client and server SDK
 
+- [x] [B09](https://github.com/HamedSanaei/openvpn-go/issues/250) Share TCP MSS clamping across adapters, support explicit profile limits and verify both directions with an isolated OpenVPN peer. [Policy](CONNECTION_POLICIES.md#inner-packet-size-and-mss) · [Interop test](../tests/interop/mss_test.go)
+
 - [x] [A01](https://github.com/HamedSanaei/openvpn-go/issues/230) Define the server contract, inventory role-specific logic and enforce build dependencies. Verify both directions of shared data keys. [Decision and evidence](adr/0011-server-boundaries.md)
 - [x] [A02](https://github.com/HamedSanaei/openvpn-go/issues/231) Implement the single-session TCP and UDP experimental server slice in [ADR 0011](adr/0011-server-boundaries.md). Official Community 2.6.23 and 2.7.9 clients passed all 12 matrix combinations per version; Go-client and negative lifecycle/data tests are included. [Server tests](../server/basic_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A03](https://github.com/HamedSanaei/openvpn-go/issues/232) Add opt-in inbound authentication modes, caller-owned callback, pins/CRL/purpose policy, immutable leaf-derived or caller-mapped identity, duplicate-identity policy and rekey identity continuity without schema changes. [Auth tests](../server/auth_test.go) · [Multi-client tests](../server/multiclient_test.go) · [Interop harness](../tests/interop/server_test.go)
@@ -138,6 +140,7 @@ recording test evidence for a task.
 |---|---|
 | A01 | NFR-001, NFR-002, NFR-004, NFR-015, FR-011–FR-013, SEC-004 |
 | #251–#252 | FR-011–FR-014, FR-016, FR-023, SEC-004–SEC-006, NFR-012 |
+| B09 | FR-014, FR-016, FR-020a, FR-023 |
 | C09 | FR-006, FR-011, FR-023, SEC-001, SEC-006 |
 | B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
 | B08 | FR-020, FR-023, FR-024, SEC-002, SEC-003, SEC-005, NFR-004 |

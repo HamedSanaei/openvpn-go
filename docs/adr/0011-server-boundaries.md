@@ -24,13 +24,13 @@ client  -> {session, failover, hostname, cleanup, control, tlscontrol,
             crypt, data, observability, transport, tunnel}
 server  -> {cleanup, control, tlscontrol, crypt, data, wire,
             observability, transport, tunnel}
-session -> {control, tlscontrol, crypt, data, observability, transport, tunnel}
+session -> {control, tlscontrol, crypt, data, mss, observability, transport, tunnel}
 tlscontrol -> {control, crypt, httpsurl, pemutil, observability, tunnel}
 control -> {wire, transport, pemutil, observability}
 data    -> {crypt, wire}
 crypt   -> golang.org/x/crypto/chacha20poly1305
 wire, transport, tunnel, cleanup, failover, hostname, httpsurl,
-observability, pemutil -> standard library
+mss, observability, pemutil -> standard library
 ```
 
 The [build guard](../../tests/architecture/imports_test.go) runs
@@ -52,6 +52,7 @@ policy stay with consumers.
 | [tlscontrol](../../internal/tlscontrol/handshake.go) | TLS stream boundary, bounded fields and commands, cipher validation, exporter. | Establish uses tls.Client, verifies server identity, sends client key-method fields and consumes pushes. The server uses tls.Server, verifies client purpose, reads client fields, selects the eligible cipher and writes a reply. Keep credential callbacks, peer-info and push directions explicit. |
 | [crypt](../../internal/crypt/data.go) | Existing exporter and AEAD constructors, packet ceiling and directional key material. | The first half is client transmit, the second server transmit. The TLS server applies DataKeys.Peer once per generation. Classic derivation retains client/server seed order and its existing opt-in policy. |
 | [data](../../internal/data/channel.go) | DATA_V2 codec, tag verification, replay commit, key IDs, counters and retirement work with local send/receive keys. | Server allocates a peer ID. Client accepts the negotiated ID. A peer ID alone cannot authorize a source address. Each session serializes its own channel. |
+| [mss](../../internal/mss/mss.go) | Stateless TCP MSS parsing, budget arithmetic and checksum updates. No SDK imports. | The client session or Xray adapter supplies the packet and policy. The helper owns no buffers and performs no I/O. |
 | [session](../../internal/session/session.go) | Packet budgets, bounded early data, liveness and key usage accounting are candidates for sharing when an inbound caller exists. | Open initiates a client handshake. Rekey uses client authentication and accepted push state. Keep this package client-owned until two callers demonstrate a smaller common operation. Reuse the data channel and reliable driver directly in A02. |
 | [transport](../../transport/transport.go) and [tunnel](../../tunnel/tunnel.go) | Complete OpenVPN frames on the network side and IP packets on the application side. | SocketDialer owns outbound setup. A02 adapts accepted TCP streams with the existing length codec and dispatches UDP datagrams from a single reader. |
 

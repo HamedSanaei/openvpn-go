@@ -12,6 +12,7 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/internal/control"
 	"github.com/hamedsanaei/openvpn-go/internal/data"
+	"github.com/hamedsanaei/openvpn-go/internal/mss"
 	"github.com/hamedsanaei/openvpn-go/internal/observability"
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/transport"
@@ -82,6 +83,7 @@ type Options struct {
 	RekeyPackets     uint64
 	HandshakeLimit   time.Duration
 	TunnelMTU        int
+	MSSFix           tunnel.MSSFix
 	FragmentSize     int
 	ReceiveQueueSize int
 	AcquireHandshake func(context.Context) (func(), error)
@@ -113,6 +115,7 @@ type Session struct {
 	rotate                chan struct{}
 	notify                sync.Once
 	packetMTU             int
+	mssMTU                int
 	fragments             *fragmenter
 
 	mu                       sync.Mutex
@@ -139,6 +142,14 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 	frameLimit, mtu, fragments, err := packetBudget(raw, opts, udp)
 	if err != nil {
 		return nil, err
+	}
+	mssMTU, ok := opts.MSSMTU()
+	if !ok {
+		return nil, tlscontrol.ErrNegotiation
+	}
+	if fragments != nil && opts.MSSFix.Mode != tunnel.MSSFixed {
+		// Account for the optional marker inside the aligned chunk.
+		mssMTU = min(mssMTU, fragments.chunkSize-framingOverhead(opts.TLS.Framing))
 	}
 	configuredMTU := opts.TunnelMTU != 0
 	opts.TLS.AdvertiseFragment = fragments != nil
@@ -201,6 +212,7 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 		opts: opts, raw: raw, mux: mux, ctx: lifetime, cancel: cancel, done: make(chan struct{}),
 		inbound: make(chan []byte, cap(mux.Data())), writeGate: make(chan struct{}, 1), rotate: make(chan struct{}, 1),
 		channel: ch, link: link, packetMTU: mtu, fragments: fragments, info: link.Info, lastSent: now, lastRecv: now,
+		mssMTU: min(mssMTU, mtu),
 	}
 	s.rate.observe(now, ch.KeyUsage(), opts.HandshakeLimit)
 	mux.Expect(stream, data.NextKeyID(ch.KeyID()))
@@ -352,6 +364,12 @@ func (s *Session) WritePacket(ctx context.Context, packet []byte) error {
 	}
 	if !data.IsIP(packet) {
 		return tunnel.ErrInvalidPacket
+	}
+	if s.mssMTU != 0 {
+		if clamped, changed := mss.ClampCopy(packet, s.mssMTU); changed {
+			defer clear(clamped)
+			packet = clamped
+		}
 	}
 	return s.write(ctx, packet, false)
 }
@@ -513,6 +531,9 @@ func (s *Session) receive(wrapped []byte) error {
 	if keepalive || !validIP {
 		clear(packet)
 		return nil
+	}
+	if s.mssMTU != 0 {
+		mss.Clamp(packet, s.mssMTU)
 	}
 	select {
 	case s.inbound <- packet:

@@ -29,7 +29,7 @@ var imports = map[string][]string{
 		"client", "internal/control", "internal/crypt", "internal/tlscontrol", "internal/pemutil", "tunnel",
 	},
 	"internal/session": {
-		"internal/control", "internal/crypt", "internal/data", "internal/observability",
+		"internal/control", "internal/crypt", "internal/data", "internal/mss", "internal/observability",
 		"internal/tlscontrol", "transport", "tunnel",
 	},
 	"internal/tlscontrol": {
@@ -40,6 +40,7 @@ var imports = map[string][]string{
 	"internal/data":          {"internal/crypt", "internal/wire"},
 	"internal/crypt":         {"golang.org/x/crypto/chacha20poly1305"},
 	"internal/wire":          {},
+	"internal/mss":           {},
 	"transport":              {},
 	"tunnel":                 {},
 	"internal/cleanup":       {},
@@ -59,7 +60,7 @@ func TestProductionImports(t *testing.T) {
 	// transitive dependencies. Omit -test so only linked SDK code counts.
 	cmd := exec.CommandContext(t.Context(), "go", "list", "-mod=readonly", "-deps", "-json=ImportPath,Imports,Standard,Module",
 		"./client", "./server", "./profile", "./transport", "./tunnel", "./internal/session",
-		"./internal/tlscontrol", "./internal/control", "./internal/data", "./internal/crypt", "./internal/wire")
+		"./internal/tlscontrol", "./internal/control", "./internal/data", "./internal/mss", "./internal/crypt", "./internal/wire")
 	cmd.Dir = "../.."
 	cmd.Env = append(cmd.Environ(), "GOWORK=off")
 	var stderr bytes.Buffer
@@ -107,6 +108,7 @@ func TestForbiddenImports(t *testing.T) {
 	for _, edge := range [][2]string{
 		{"client", "server"}, {"server", "client"}, {"server", "internal/session"},
 		{"internal/control", "server"}, {"internal/tlscontrol", "client"},
+		{"internal/mss", "internal/session"}, {"internal/mss", "transport"},
 		{"internal/crypt", "internal/data"}, {"internal/wire", "transport"},
 		{"internal/data", "internal/testkit"}, {"transport", "integrations/xray"},
 		{"server", "profile"}, {"client", "integrations/netstack"}, {"server", "example.org/panel"},
