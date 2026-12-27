@@ -141,8 +141,14 @@ import (
 	"net/netip"
 	"time"
 
+	"github.com/hamedsanaei/openvpn-go/internal/data"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
+
+// ReplayPolicy limits UDP data reordering. Packets accepts 1..64 and
+// MaxAge accepts 1..15 whole seconds. Zero fields independently default to
+// 64 packets and 15 seconds. One packet requires strictly increasing IDs.
+type ReplayPolicy = data.ReplayPolicy
 
 // Config describes one inbound OpenVPN server instance.
 //
@@ -281,6 +287,9 @@ type Config struct {
 	// occur during construction before ownership of the listener or socket
 	// transfers; the list is detached from the caller.
 	DataCiphers []string
+	// ReplayPolicy applies to UDP data on every session. TCP always
+	// requires increasing IDs. Protected control replay is independent.
+	ReplayPolicy ReplayPolicy
 	// PingInterval and PingTimeout configure keepalive and dead-peer timeouts
 	// enforced independently per session. Zero uses 10s and 60s.
 	PingInterval time.Duration

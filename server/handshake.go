@@ -99,7 +99,7 @@ func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, canc
 	if err != nil {
 		return nil, err
 	}
-	channel, err := data.NewChannel(link.Info.PeerID, udp, keys)
+	channel, err := data.NewChannelWithReplay(link.Info.PeerID, udp, keys, false, s.replayPolicy)
 	if err != nil {
 		return nil, err
 	}

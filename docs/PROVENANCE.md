@@ -6,6 +6,7 @@ references beside the affected requirement or behavior.
 
 | Item | Origin and version | License or use | Evidence |
 |---|---|---|---|
+| UDP data replay policy (B12, FR-012) | OpenVPN [2.6](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) and [2.7](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/) manuals, `--replay-window`, and [wire draft §§6–7](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) | Public protocol facts. Bounds and zero-value defaults are local API choices. Tests generate packet IDs, times and authenticated frames with project helpers. | [Security model](SECURITY_MODEL.md#bounds-and-cryptographic-policy) · [Replay tests](../internal/data/replay_test.go) |
 | Initial scaffold and project documents | Project-authored at commit `5b4dafc1a80198e6dca4f5eee57834ee19a4de7a` | MIT | Initial Git commit and [LICENSE](../LICENSE) |
 | M0 specifications and policy | Independently authored for this project, 2026-11-26 | MIT | [M0 decision](adr/0006-m0-governance-and-scope.md) and [baseline](PROTOCOL_BASELINE.md) |
 | Protocol references | OpenVPN's public wire draft, 2.6 manual and official generated protocol documentation | Technical references for wire facts | [Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) · [Manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Protocol documentation](https://build.openvpn.net/doxygen/network_protocol.html) |
