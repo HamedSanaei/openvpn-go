@@ -386,8 +386,13 @@ func (a *Authentication) forHandshake(ctx context.Context, interaction Interacti
 	base := a.base
 	a.mu.Unlock()
 
-	if retry != nil && retry.NoInteract && retry.started {
-		retry.SuppressInitialPrompts()
+	if retry != nil && retry.NoInteract {
+		if retry.started {
+			retry.SuppressInitialPrompts()
+		}
+		// The first provider or OTP call may itself time out. A subsequent
+		// connection must not prompt again even if no answer was cached.
+		retry.started = true
 	}
 	if retry != nil && retry.challenge != nil {
 		cred, err := a.dynamicChallengeCredentials(ctx, interaction, retry)
@@ -433,13 +438,9 @@ func (a *Authentication) forHandshake(ctx context.Context, interaction Interacti
 		if err != nil {
 			return Credentials{}, err
 		}
-		a.rememberUsername(cred.Username)
 	}
-	if retry != nil {
-		retry.started = true
-		if retry.NoInteract {
-			retry.cached, retry.haveCached = cred, true
-		}
+	if retry != nil && retry.NoInteract {
+		retry.cached, retry.haveCached = cred, true
 	}
 	return cred, nil
 }

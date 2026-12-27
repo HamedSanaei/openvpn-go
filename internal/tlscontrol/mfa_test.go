@@ -548,3 +548,38 @@ func TestInteractiveSequenceBudgets(t *testing.T) {
 		}
 	}
 }
+
+func TestNoInteractInputTimeout(t *testing.T) {
+	for _, provider := range []bool{true, false} {
+		calls := 0
+		interaction := Interaction{}
+		if provider {
+			interaction.Credentials = func(context.Context) (Credentials, error) { calls++; return Credentials{}, context.DeadlineExceeded }
+		} else {
+			interaction.StaticChallenge = &Challenge{Prompt: "OTP"}
+			interaction.Challenge = func(context.Context, Challenge) (string, error) { calls++; return "", context.DeadlineExceeded }
+		}
+		state := NewAuthRetryState(true)
+		for _, want := range []error{context.DeadlineExceeded, ErrAuth} {
+			auth := NewAuthentication(Credentials{Username: "original", Password: "fixture"})
+			if _, err := auth.forHandshake(t.Context(), interaction, state); !errors.Is(err, want) || calls != 1 {
+				t.Fatalf("provider=%v: calls=%d, err=%v, want %v", provider, calls, err, want)
+			}
+		}
+		state.Clear()
+	}
+}
+
+func TestStaticChallengePreservesTokenMetadata(t *testing.T) {
+	auth := NewAuthentication(Credentials{Username: "original", Password: "fixture"})
+	defer auth.Clear()
+	auth.set(nil, "token-name")
+	interaction := Interaction{StaticChallenge: &Challenge{Prompt: "OTP"}, Challenge: func(context.Context, Challenge) (string, error) { return "answer", nil }}
+	if got, err := auth.forHandshake(t.Context(), interaction, nil); err != nil || got.Username != "original" {
+		t.Fatal("static rekey failed")
+	}
+	auth.set([]byte("token"), "")
+	if got, err := auth.forHandshake(t.Context(), interaction, nil); err != nil || got.Username != "token-name" || got.Password != "token" {
+		t.Fatal("lost explicit token metadata")
+	}
+}

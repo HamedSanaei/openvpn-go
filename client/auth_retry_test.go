@@ -534,12 +534,17 @@ func TestPinnedRetryAfterReorderAndRecovery(t *testing.T) {
 
 func TestInteractiveDefaultSharesPromptBudget(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		c := authRetryTestClient(t, fallbackEndpoints[:1], RetryPolicy{MaxAttempts: UnlimitedAttempts}, nil, testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
-			local, peer := testkit.PacketPipe(0, 64)
-			t.Cleanup(func() { peer.Close() })
-			return local, nil
-		}))
-		c.promptBudget = true
+		c, err := New(Config{Endpoints: fallbackEndpoints[:1], Retry: RetryPolicy{MaxAttempts: UnlimitedAttempts},
+			Authentication: Authentication{Challenge: func(context.Context, Challenge) (string, error) { return "", nil }},
+			Dialer: testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+				local, peer := testkit.PacketPipe(0, 64)
+				t.Cleanup(func() { peer.Close() })
+				return local, nil
+			})})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
 		var initial *tlscontrol.AuthRetryState
 		c.handshakes[0] = func(ctx context.Context, _ Endpoint, _ transport.PacketConn) (tunnel.PacketConn, error) {
 			s, _ := ctx.Value(authRetryContextKey{}).(*tlscontrol.AuthRetryState)

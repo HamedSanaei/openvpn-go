@@ -125,7 +125,7 @@ func New(config Config) (*Client, error) {
 	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order,
 		hasChallenge: config.Authentication.Challenge != nil,
 		needsInput:   config.Authentication.Credentials != nil || config.Authentication.StaticChallenge != nil,
-		promptBudget: config.Authentication.StaticChallenge != nil || config.Authentication.WebAuth != nil,
+		promptBudget: config.Authentication.Challenge != nil || config.Authentication.WebAuth != nil,
 	}, nil
 }
 

@@ -85,7 +85,8 @@ handshake deadline still applies. This is a local limit, not a wire timeout.
 using fresh credentials or interactive callbacks; `AuthRetryNoInteract` reuses
 credentials already acquired for that sequence and never starts new
 credential, OTP or web prompts. An authentication sequence has independent
-finite auth-retry and challenge-prompt budgets (up to four), even with
+finite auth-retry and challenge-prompt budgets (up to four each, including
+CR_TEXT and web handoffs across failed transports), even with
 `UnlimitedAttempts` network retries. Documented temporary failures
 `AUTH_FAILED,TEMP[backoff N,advance no|addr|remote]: ...` honor the server
 minimum backoff without shortening it, reject hints exceeding the configured
