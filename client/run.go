@@ -138,7 +138,7 @@ func (c *Client) recoverSession(ctx context.Context, position int, candidate can
 	return c.establish(ctx, next, true, result.err.Code, nil, candidateCursor{})
 }
 
-func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn, active *connection, configure TunnelConfigurer, inbound, outbound []byte) forwardingError {
+func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn, active *connection, configure TunnelConfigurer, inbound, outbound []byte) (result forwardingError) {
 	if configure == nil {
 		return c.forwardSession(ctx, device, active, inbound, outbound)
 	}
@@ -159,6 +159,9 @@ func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn
 	}
 	var rollback func()
 	defer func() {
+		// A caller can request a restart while rollback is still running.
+		// Remember whether the generation already had an independent outcome.
+		result.beforeStop = result.beforeStop || ctx.Err() == nil
 		cancel()
 		watcher.Wait()
 		if rollback != nil {
@@ -191,6 +194,7 @@ func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn
 }
 
 func (c *Client) endSession(ctx context.Context, active *connection, result forwardingError) (forwardingError, error) {
+	beforeStop := result.beforeStop || ctx.Err() == nil
 	c.mu.Lock()
 	ownsSession := c.active == active
 	if ownsSession {
@@ -221,6 +225,15 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	stopped := c.operationError(ctx, "run")
+	// A late cancellation must not turn a terminal rejection into a
+	// retryable stop. Preserve Close and errors caused by cancellation.
+	terminal := (beforeStop || peerTerminal(result.err.Code)) && stopped != nil && errorCode(stopped) != CodeClosed &&
+		!canRecover(result.err.Code) && result.err.Code != CodeCanceled && result.err.Code != CodeCleanup
+	if terminal {
+		// Return directly, without entering a fresh retry sequence on a
+		// canceled context that would mask this error again.
+		stopped = result.err
+	}
 	if result.tunnelCleanupFailed {
 		active.cleanupFailed, c.cleanupFailed = true, true
 	}
@@ -228,7 +241,7 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 		active.cleanupFailed = active.cleanupFailed || cleanupFailed
 		c.cleanupFailed = c.cleanupFailed || cleanupFailed
 		var code ErrorCode
-		if stopped == nil {
+		if stopped == nil || terminal {
 			c.state = StateIdle
 			code = result.err.Code
 		}
@@ -239,6 +252,7 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 
 type forwardingError struct {
 	err                 *Error
+	beforeStop          bool
 	authFailure         *tlscontrol.AuthFailure
 	fromSession         bool
 	sameEndpoint        bool
@@ -256,10 +270,12 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 		results <- forward(ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
 	})
 	result := <-results
+	result.beforeStop = ctx.Err() == nil
 	cancel()
 	workers.Wait()
 	other := <-results
 	if forwardPriority(other) > forwardPriority(result) {
+		other.beforeStop = result.beforeStop
 		return other
 	}
 	return result

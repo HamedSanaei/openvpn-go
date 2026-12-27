@@ -85,6 +85,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M5-008 Implement custom dialer and proxy transport adapter contract. [Proxy adapter tests](../transport/proxy_test.go)
 - [x] M5-009 Join forwarding and retry workers on shutdown. [Shutdown and cancellation tests](../client/retry_test.go)
 - [x] M5-010 Add structured redacted events and stats. [Observability](LIFECYCLE.md#events-and-statistics)
+- [x] [M5-011](https://github.com/HamedSanaei/openvpn-go/issues/254) Wait for tunnel readiness and restart a managed lease safely under cancellation, retry and concurrent shutdown. [Contract](INTEGRATIONS.md#session-leases-and-reports) · [Tests](../integrations/sessions/lifecycle_test.go)
 
 ## M6 — Hardening and release evidence
 
@@ -143,6 +144,7 @@ recording test evidence for a task.
 | M4-005–M4-010 | FR-006, FR-008, FR-009, FR-014, FR-023, SEC-001, SEC-003, SEC-005, SEC-006 |
 | M5-001–M5-004 | FR-015, FR-016, FR-018, SEC-009 |
 | M5-005–M5-010 | FR-017–FR-021, SEC-002, SEC-005, SEC-010, NFR-006 |
+| M5-011 | FR-017, FR-018, FR-020, SEC-002, SEC-010, NFR-001, NFR-006 |
 | M6-001–M6-006 | SEC-003, SEC-005, SEC-010, NFR-002, NFR-003, NFR-005, NFR-006, NFR-009 |
 | M6-007–M6-010 | SEC-007, NFR-008–NFR-010 |
 | M7-001–M7-005 | FR-019, FR-020, FR-022, SEC-009, SEC-010, NFR-001, NFR-004 |
