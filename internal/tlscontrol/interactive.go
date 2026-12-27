@@ -23,6 +23,7 @@ type Interaction struct {
 	Credentials         func(context.Context) (Credentials, error)
 	Challenge           func(context.Context, Challenge) (string, error)
 	WebAuth             func(context.Context, string) error
+	StaticChallenge     *Challenge
 	AllowPassivePending bool
 	PendingTimeout      time.Duration
 }
@@ -33,7 +34,7 @@ func (i Interaction) peerInfo() string {
 		methods = append(methods, "crtext")
 	}
 	if i.WebAuth != nil {
-		methods = append(methods, "webauth")
+		methods = append(methods, "webauth", "openurl")
 	}
 	if len(methods) == 0 {
 		return ""
@@ -43,6 +44,7 @@ func (i Interaction) peerInfo() string {
 
 type pendingAuth struct {
 	Interaction
+	retry      *AuthRetryState
 	cancel     context.CancelFunc
 	ctx        context.Context
 	challenges int
@@ -103,6 +105,14 @@ func (p *pendingAuth) handle(parent context.Context, message []byte) (bool, []by
 				return true, reply, err
 			}
 			return true, nil, p.webAuth(flags, value)
+		case "OPEN_URL":
+			if p.ctx == nil {
+				return true, nil, ErrAuth
+			}
+			if err := p.ctx.Err(); err != nil {
+				return true, nil, err
+			}
+			return true, nil, p.openURL(string(rest))
 		case "NOTIFY":
 			return p.ctx != nil, nil, nil
 		}
@@ -112,7 +122,7 @@ func (p *pendingAuth) handle(parent context.Context, message []byte) (bool, []by
 
 func (p *pendingAuth) textChallenge(flags, prompt string) ([]byte, error) {
 	challenge := Challenge{Prompt: prompt}
-	if p.Challenge == nil || p.challenges >= 4 {
+	if p.Challenge == nil || p.challenges >= maxChallengePrompts || !p.retry.takePrompt() {
 		return nil, ErrAuth
 	}
 	if flags != "" {
@@ -141,7 +151,15 @@ func (p *pendingAuth) textChallenge(flags, prompt string) ([]byte, error) {
 
 func (p *pendingAuth) webAuth(flags, address string) error {
 	if p.WebAuth == nil || p.webUsed || flags != "" && flags != "external" ||
-		httpsurl.Parse(address, 1000) == nil {
+		httpsurl.Parse(address, 1000) == nil || !p.retry.takeWeb() {
+		return ErrAuth
+	}
+	p.webUsed = true
+	return authCallbackError(p.ctx, p.WebAuth(p.ctx, address))
+}
+
+func (p *pendingAuth) openURL(address string) error {
+	if p.WebAuth == nil || p.webUsed || httpsurl.Parse(address, 1000) == nil || !p.retry.takeWeb() {
 		return ErrAuth
 	}
 	p.webUsed = true

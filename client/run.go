@@ -84,7 +84,7 @@ func (c *Client) RunConfigured(ctx context.Context, device tunnel.PacketConn, co
 
 	if active == nil {
 		var err error
-		active, err = c.recoverSession(runCtx, handoff.position, handoff.result)
+		active, err = c.recoverSession(runCtx, handoff.position, handoff.candidate, handoff.result)
 		if err != nil {
 			return err
 		}
@@ -104,7 +104,7 @@ func (c *Client) RunConfigured(ctx context.Context, device tunnel.PacketConn, co
 			return stopped
 		}
 		var err error
-		active, err = c.recoverSession(runCtx, active.position, result)
+		active, err = c.recoverSession(runCtx, active.position, active.candidate, result)
 		if err != nil {
 			return err
 		}
@@ -112,19 +112,30 @@ func (c *Client) RunConfigured(ctx context.Context, device tunnel.PacketConn, co
 }
 
 type runHandoff struct {
-	position int
-	result   forwardingError
+	candidate candidateCursor
+	position  int
+	result    forwardingError
 }
 
-func (c *Client) recoverSession(ctx context.Context, position int, result forwardingError) (*connection, error) {
-	if !result.fromSession || !canRecover(result.err.Code) || c.config.Retry.DisableReconnect {
+func (c *Client) recoverSession(ctx context.Context, position int, candidate candidateCursor, result forwardingError) (*connection, error) {
+	if !result.fromSession || c.config.Retry.DisableReconnect {
+		return nil, result.err
+	}
+	if result.err.Code == CodeAuthentication {
+		failure := result.authFailure
+		if failure == nil || c.config.Retry.AuthRetry == AuthRetryNone {
+			return nil, result.err
+		}
+		return c.establish(ctx, position, true, CodeAuthentication, failure, candidate)
+	}
+	if !canRecover(result.err.Code) {
 		return nil, result.err
 	}
 	next := (position + 1) % len(c.order)
 	if result.sameEndpoint || result.err.Code == CodeCapacity {
 		next = position
 	}
-	return c.establish(ctx, next, true, result.err.Code)
+	return c.establish(ctx, next, true, result.err.Code, nil, candidateCursor{})
 }
 
 func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn, active *connection, configure TunnelConfigurer, inbound, outbound []byte) (result forwardingError) {
@@ -242,6 +253,7 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 type forwardingError struct {
 	err                 *Error
 	beforeStop          bool
+	authFailure         *tlscontrol.AuthFailure
 	fromSession         bool
 	sameEndpoint        bool
 	tunnelCleanupFailed bool
@@ -336,8 +348,9 @@ func forwardError(op string, err error, fromSession bool) forwardingError {
 	if fromSession {
 		code = packetErrorCode(err, CodeNetwork)
 	}
+	authFailure, _ := errors.AsType[*tlscontrol.AuthFailure](err)
 	return forwardingError{
-		err: &Error{Op: op, Code: code}, fromSession: fromSession,
+		err: &Error{Op: op, Code: code}, authFailure: authFailure, fromSession: fromSession,
 		sameEndpoint: fromSession && errors.Is(err, tlscontrol.ErrPeerRestartSame),
 	}
 }

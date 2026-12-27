@@ -19,4 +19,14 @@
 // authorized classic peer pushes no cipher and the authenticated key-method-2
 // cipher option matches. New rejects contradictory combinations before any
 // dial.
+//
+// Authentication callbacks run only after successful TLS peer verification.
+// Authentication.StaticChallenge (or profile static-challenge) requests a
+// static SCRV1 response when fresh credentials have no valid session token.
+// Authenticated AUTH_FAILED,CRV1 challenges are single-use, bounded and scoped
+// to the authenticated peer. RetryPolicy.AuthRetry selects none (default
+// terminal), interact or nointeract, with finite authentication retry and
+// challenge budgets, bounded TEMP backoff/advance hints, and redacted errors.
+// Authentication.WebAuth handles HTTPS WEB_AUTH and OPEN_URL handoffs; callback
+// completion is not VPN authentication until the server confirms the session.
 package client

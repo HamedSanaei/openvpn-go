@@ -91,6 +91,9 @@ The project does **not** claim a production capacity number until the 24h/72h so
 - UDP and TCP transports, including OpenVPN TCP packet framing.
 - TLS control channel and certificate verification.
 - Certificate/key authentication, with username/password where configured.
+- Interactive static (`SCRV1`) and dynamic (`CRV1`) challenge/response,
+  `OPEN_URL`/`WEB_AUTH` HTTPS handoff, and bounded `auth-retry` modes with
+  temporary `AUTH_FAILED,TEMP` backoff/advance hints.
 - tls-auth, tls-crypt and tls-crypt-v2 profiles.
 - AEAD data-channel negotiation and packet protection.
 - Multiple remotes, per-remote transport/TLS identity, failover and reconnect.
@@ -211,8 +214,11 @@ or use `transport.SocketDialer` directly for packet-level I/O.
 
 Supply `client.TLSConfig` with a CA bundle or explicit system trust, a
 client certificate, and its matching private key. Optional `Credentials`
-add username/password authentication. `ControlProtection` selects
-`tls-auth`, `tls-crypt` or `tls-crypt-v2`.
+add username/password authentication. `client.Authentication` supplies
+post-verification credential, static/dynamic challenge and HTTPS web
+callbacks; `RetryPolicy.AuthRetry` selects `none` (default), `interact` or
+`nointeract`. `ControlProtection` selects `tls-auth`, `tls-crypt` or
+`tls-crypt-v2`.
 `Client.Connect` succeeds after verification, control negotiation and data
 key derivation. `Client.ControlInfo` reports the negotiated cipher,
 peer ID, key ID and assigned tunnel addresses when available. Supply a
@@ -243,9 +249,13 @@ Contradictory options
 or FIPS mode) are rejected before dialing.
 
 Use `profile.Parse` to load an OVPN profile into `client.Config`. References
-require an explicitly authorized filesystem root or resolver. Inspect a
-profile locally with `go run ./cmd/ovpn-inspect client.ovpn`.
-[Supported directives and examples](docs/PROFILE.md)
+require an explicitly authorized filesystem root or resolver. Profiles may
+declare `static-challenge` and `auth-retry`; the caller must supply the
+challenge callback and explicit policy. Inspect a profile locally with
+`go run ./cmd/ovpn-inspect client.ovpn`.
+[Supported directives and examples](docs/PROFILE.md) ·
+[Interactive authentication policy](docs/CONNECTION_POLICIES.md#interactive-authentication-and-federation) ·
+[B03 AES-CBC assessment (NO-GO)](docs/B03_AES_CBC_ASSESSMENT.md)
 
 ## Server API (experimental)
 
