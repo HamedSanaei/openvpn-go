@@ -226,6 +226,11 @@ func (d *dataPlane) processUDPFloatCandidateLocked(ctx context.Context, session 
 	if err != nil || epoch != usage.Epoch {
 		return drop()
 	}
+	// An authenticated open consumes key usage even if payload validation
+	// or endpoint commitment subsequently rejects this migration.
+	if d.channel.RekeyDue() {
+		session.requestRekey()
+	}
 	keepalive := data.IsKeepalive(plain)
 	if !keepalive && classifyServerInbound(plain, d.mtu, d.lease) != inboundValid {
 		return drop()
@@ -238,11 +243,10 @@ func (d *dataPlane) processUDPFloatCandidateLocked(ctx context.Context, session 
 		d.server.udpFloatMigrations.Add(1)
 	}
 	d.lastRecv = now
-	due := d.channel.RekeyDue()
 	if keepalive {
-		return inboundOpenResult{keepalive: true, due: due}, true
+		return inboundOpenResult{keepalive: true}, true
 	}
-	return inboundOpenResult{plain: plain, deliver: true, due: due}, true
+	return inboundOpenResult{plain: plain, deliver: true}, true
 }
 
 func drainUDPFloatCandidates(ch <-chan udpFloatCandidate) int {

@@ -21,6 +21,9 @@ func TestRateHeadroomTriggersEarlierWithoutChangingHardLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Optional triggers larger than the cipher limit cannot delay the
+	// existing rate-based reserve or increase the hard limit.
+	channel.SetRekeyThresholds(1<<40, 1<<32)
 	s := &Session{channel: channel, opts: Options{HandshakeLimit: 2 * time.Second}}
 	now := time.Now()
 	if s.sampleKeyRate(now) {

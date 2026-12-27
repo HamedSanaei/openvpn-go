@@ -95,7 +95,7 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	}
 	if cfg.FixedAEAD == "" && !cfg.ClassicKM2 {
 		flags |= protoTLSExporter
-		if cfg.AdvertiseDNS && cfg.PushPolicy.DNS == tunnel.PushAccept {
+		if cfg.AdvertiseDNS && cfg.PushPolicy.DNS == tunnel.PushAccept && !cfg.PushPolicy.RouteNoPull {
 			flags |= protoDNS26 | protoDNS27
 		}
 	}

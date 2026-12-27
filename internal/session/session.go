@@ -73,10 +73,13 @@ type DropStats struct {
 }
 
 type Options struct {
+	ReplayPolicy     data.ReplayPolicy
 	TLS              tlscontrol.Options
 	Protection       control.Protection
 	MaxPacketSize    int
 	RekeyInterval    time.Duration
+	RekeyBytes       uint64
+	RekeyPackets     uint64
 	HandshakeLimit   time.Duration
 	TunnelMTU        int
 	FragmentSize     int
@@ -187,10 +190,11 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 		return nil, err
 	}
 	observability.Enter(ctx, observability.PhaseDataSetup)
-	ch, err := data.NewChannelForFormat(link.Info.PeerID, udp, keys, link.Info.DataV1)
+	ch, err := data.NewChannelWithReplay(link.Info.PeerID, udp, keys, link.Info.DataV1, opts.ReplayPolicy)
 	if err != nil {
 		return nil, err
 	}
+	ch.SetRekeyThresholds(opts.RekeyBytes, opts.RekeyPackets)
 	lifetime, cancel := context.WithCancel(context.Background())
 	now := time.Now()
 	s := &Session{

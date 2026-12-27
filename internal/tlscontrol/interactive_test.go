@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 func TestWebAuthRejectsMalformedURLsBeforeCallback(t *testing.T) {
@@ -163,7 +165,7 @@ func TestCredentialProviderTokenLifecycle(t *testing.T) {
 	if err != nil || calls != 1 || initial.Password != "fresh-password" {
 		t.Fatal("initial credential was not obtained")
 	}
-	if err := auth.update([]byte("auth-token refreshed-token")); err != nil {
+	if err := auth.update([]byte("auth-token refreshed-token"), tunnel.PushPolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	refresh, err := auth.forHandshake(t.Context(), interaction, nil)
@@ -233,10 +235,10 @@ func TestInitialTokenUsernameIsOnlyMetadata(t *testing.T) {
 	if err != nil || before.Username != "original" || before.Password != "password" {
 		t.Fatal("token metadata changed ordinary credentials")
 	}
-	if err := auth.update([]byte("auth-token-user c29tZS1uYW1l")); !errors.Is(err, ErrNegotiation) {
+	if err := auth.update([]byte("auth-token-user c29tZS1uYW1l"), tunnel.PushPolicy{}); !errors.Is(err, ErrNegotiation) {
 		t.Fatal("a username-only refresh was accepted")
 	}
-	if err := auth.update([]byte("auth-token synthetic-token")); err != nil {
+	if err := auth.update([]byte("auth-token synthetic-token"), tunnel.PushPolicy{}); err != nil {
 		t.Fatal(err)
 	}
 	after, err := auth.forHandshake(t.Context(), Interaction{}, nil)

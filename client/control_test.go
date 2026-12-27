@@ -1,11 +1,40 @@
 package client
 
 import (
+	"crypto/tls"
 	"errors"
 	"testing"
 
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 )
+
+func TestClientRejectsLegacyCrypto(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+	}{
+		{"TLS 1.0 minimum", func(c *Config) { c.TLS.MinVersion = tls.VersionTLS10 }},
+		{"TLS 1.1 minimum", func(c *Config) { c.TLS.MinVersion = tls.VersionTLS11 }},
+		{"TLS 1.0 maximum", func(c *Config) { c.TLS.MaxVersion = tls.VersionTLS10 }},
+		{"TLS 1.1 maximum", func(c *Config) { c.TLS.MaxVersion = tls.VersionTLS11 }},
+		{"MD5 digest", func(c *Config) { c.AuthDigest = "MD5" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Config{
+				Endpoints: []Endpoint{testEndpoint},
+				TLS:       &TLSConfig{CA: pki.CA, Certificate: pki.Client.Certificate, PrivateKey: pki.Client.PrivateKey},
+			}
+			tc.edit(&cfg)
+			c, err := New(cfg)
+			if c != nil {
+				c.Close()
+				t.Fatal("invalid security policy returned a client")
+			}
+			assertCode(t, err, CodeConfig)
+		})
+	}
+}
 
 func TestPasswordOnlyClientValidation(t *testing.T) {
 	pki := testkit.NewPKI(t)

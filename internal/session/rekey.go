@@ -373,9 +373,7 @@ func (s *Session) run(active *tlscontrol.Link) {
 			}
 		case now := <-tick.C:
 			s.earlyDrops.Add(early.expire(now))
-			if s.sampleKeyRate(now) {
-				s.requestRekey()
-			}
+			usageDue := s.sampleKeyRate(now)
 			keepaliveDue, err := s.maintain(now)
 			if err != nil {
 				s.terminal = err
@@ -387,9 +385,11 @@ func (s *Session) run(active *tlscontrol.Link) {
 					keepaliveResults <- s.write(s.ctx, []byte(data.Keepalive), true)
 				})
 			}
-			if s.opts.RekeyInterval > 0 && pending == nil && waiting == nil && !now.Before(nextRekey) &&
-				s.timedRekeyReady(now) {
-				if err := start(control.Reset{}, false); err != nil {
+			// A usage trigger takes precedence on the same tick, so a
+			// coincident timer cannot extend the previous TCP transmit key.
+			timedDue := s.opts.RekeyInterval > 0 && !now.Before(nextRekey) && s.timedRekeyReady(now)
+			if pending == nil && waiting == nil && (usageDue || timedDue) {
+				if err := start(control.Reset{}, usageDue); err != nil {
 					s.terminal = err
 					return
 				}

@@ -32,11 +32,17 @@ const (
 
 // PushPolicy controls metadata returned to the embedding application.
 // The default validates and accepts supported options in each class.
+// Add ordered prefix rules with WithPullFilter.
 type PushPolicy struct {
 	Addresses PushAction
 	Routes    PushAction
 	DNS       PushAction
 	MTU       PushAction
+
+	// RouteNoPull suppresses route and DNS metadata, including gateways.
+	// It preserves address assignment, MTU and explicit rejections.
+	RouteNoPull bool
+	filters     *[]pullFilter
 }
 
 type Topology string

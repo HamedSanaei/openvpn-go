@@ -44,7 +44,7 @@ to the native server section and
 [evidence report](evidence/a11-a12-server-adapter-2026-12-26.md); production
 server qualification is not claimed.
 IPv6 transport and IPv6 tunnel traffic are focused tests, independent of the
-IPv4 matrix. [Project scope](REQUIREMENTS.md)
+IPv4 matrix. [Project scope](REQUIREMENTS.md) · [Legacy exclusions and request criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09)
 
 Focused TCP tests cover password-only authentication, server-side optional
 client certificates with and without a client identity, and required

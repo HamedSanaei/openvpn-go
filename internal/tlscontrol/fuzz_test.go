@@ -6,6 +6,8 @@ import (
 	"slices"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 func FuzzControlPush(f *testing.F) {
@@ -17,6 +19,7 @@ func FuzzControlPush(f *testing.F) {
 	const openURL = "INFO_PRE,OPEN_URL:https://login.example.test/start?state=one"
 	for _, seed := range []string{
 		"", valid, valid + ",compress lz4", valid + ",compress stub", valid + ",compress stub-v2", valid + ",ping-exit 1", valid + ",ping-restart 2",
+		valid + ",route 192.0.2.1,route 10.0.1.2,push-continuation 2\x00PUSH_REPLY,dhcp-option DNS 10.0.1.1,push-continuation 1",
 		"PUSH_REPLY,key-derivation tls-ekm,push-continuation 2\x00PUSH_REPLY,peer-id 5,cipher AES-256-GCM,push-continuation 1",
 		classic, classicFallback,
 		"PUSH_REPLY,peer-id 5,key-derivation tls-ekm,cipher AES-256-GCM",
@@ -24,26 +27,33 @@ func FuzzControlPush(f *testing.F) {
 	} {
 		f.Add([]byte(seed))
 	}
+	filtered := addPullRule(f, tunnel.PushPolicy{}, tunnel.PushIgnore, "route")
+	filtered = addPullRule(f, filtered, tunnel.PushReject, "dhcp-option")
 	f.Fuzz(func(t *testing.T, input []byte) {
 		if len(input) > 2*maxCommand {
 			return
 		}
-		modern := pushState{allowed: []string{"AES-256-GCM"}}
-		defer func() { clear(modern.token) }()
-		for message := range bytes.SplitSeq(input, []byte{0}) {
-			complete, err := modern.add(message)
-			if err != nil {
+		for _, policy := range []tunnel.PushPolicy{{}, filtered} {
+			modern := pushState{allowed: []string{"AES-256-GCM"}, policy: policy}
+			defer func() { clear(modern.token) }()
+			for message := range bytes.SplitSeq(input, []byte{0}) {
+				complete, err := modern.add(message)
+				if err != nil {
+					if complete {
+						t.Fatal("failed push was marked complete")
+					}
+					break
+				}
 				if complete {
-					t.Fatal("failed push was marked complete")
+					if modern.Cipher != "AES-256-GCM" || !modern.exporter || !modern.havePeer ||
+						modern.PeerID >= 0xffffff || modern.parts > 16 || modern.total > maxCommand {
+						t.Fatal("completed push bypassed negotiation constraints")
+					}
+					if policy == filtered && (len(modern.Tunnel.Routes()) != 0 || len(modern.legacyDNS) != 0) {
+						t.Fatal("completed push bypassed a pull filter")
+					}
+					break
 				}
-				break
-			}
-			if complete {
-				if modern.Cipher != "AES-256-GCM" || !modern.exporter || !modern.havePeer ||
-					modern.PeerID >= 0xffffff || modern.parts > 16 || modern.total > maxCommand {
-					t.Fatal("completed push bypassed negotiation constraints")
-				}
-				break
 			}
 		}
 

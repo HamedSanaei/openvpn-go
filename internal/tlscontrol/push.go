@@ -81,12 +81,16 @@ func (p *pushState) add(message []byte) (bool, error) {
 			return false, ErrNegotiation
 		}
 		name, args, _ := bytes.Cut(opt, []byte{' '})
+		filter := p.policy.PullFilterAction(opt)
+		if filter == tunnel.PushReject {
+			return false, ErrNegotiation
+		}
 		if string(name) == "push-continuation" {
 			marker = string(args)
-			if marker != "1" && marker != "2" {
+			if filter != tunnel.PushAccept || marker != "1" && marker != "2" {
 				return false, ErrNegotiation
 			}
-		} else if err := p.option(string(name), args); err != nil {
+		} else if err := p.option(string(name), args, filter); err != nil {
 			return false, err
 		}
 	}
@@ -129,7 +133,15 @@ func (p *pushState) add(message []byte) (bool, error) {
 	return true, nil
 }
 
-func (p *pushState) option(name string, arg []byte) error {
+func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) error {
+	// An ignore rule cannot remove a security or negotiation input.
+	// Transport hints still undergo validation and have no local effects.
+	if filter == tunnel.PushIgnore {
+		switch name {
+		case "cipher", "peer-id", "key-derivation", "protocol-flags", "comp-lzo", "auth-token", "auth-token-user":
+			return ErrNegotiation
+		}
+	}
 	switch name {
 	case "cipher":
 		i := slices.Index(p.allowed, string(arg))
@@ -207,6 +219,9 @@ func (p *pushState) option(name string, arg []byte) error {
 		if err != nil {
 			return ErrNegotiation
 		}
+		if filter == tunnel.PushIgnore {
+			return nil
+		}
 		value := time.Duration(seconds) * time.Second
 		if name == "ping" {
 			if p.havePing {
@@ -221,7 +236,7 @@ func (p *pushState) option(name string, arg []byte) error {
 			p.PingTimeout, p.PingExit, p.havePingTimeout = value, exit && value != 0, true
 		}
 	default:
-		return p.tunnelOption(name, string(arg))
+		return p.tunnelOption(name, string(arg), filter)
 	}
 	return nil
 }

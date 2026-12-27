@@ -28,6 +28,7 @@ type Link struct {
 	reader      *bufio.Reader
 	conn        *tls.Conn
 	auth        *Authentication
+	pushPolicy  tunnel.PushPolicy
 	classicKeys crypt.DataKeys
 	authorityMu sync.Mutex
 	retired     bool
@@ -253,7 +254,7 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 		info = push.Negotiation
 	}
 	info.TLSVersion = conn.ConnectionState().Version
-	link := &Link{Info: info, stream: stream, reader: reader, conn: conn, auth: opts.Auth}
+	link := &Link{Info: info, stream: stream, reader: reader, conn: conn, auth: opts.Auth, pushPolicy: opts.PushPolicy}
 	if classic != nil {
 		observability.Enter(ctx, observability.PhaseKeyDerivation)
 		local, peer := stream.KeyContext()
