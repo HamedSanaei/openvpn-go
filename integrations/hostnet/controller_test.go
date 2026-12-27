@@ -62,6 +62,33 @@ func generation() client.TunnelGeneration {
 	return client.TunnelGeneration{Number: 1, Control: client.ControlInfo{Tunnel: cfg}}
 }
 
+func TestUnsupportedNetworkPolicyHasNoSideEffects(t *testing.T) {
+	for _, option := range []string{"exclusion", "redirect-private", "redirect-gateway", "block-outside-dns"} {
+		t.Run(option, func(t *testing.T) {
+			vpn := generation()
+			cfg := &vpn.Control.Tunnel
+			switch option {
+			case "exclusion":
+				*cfg = cfg.WithExcludedRoutes([]tunnel.ExcludedRoute{{Destination: netip.MustParsePrefix("10.9.0.7/32")}})
+			case "block-outside-dns":
+				cfg.BlockOutsideDNS = true
+			default:
+				cfg.Redirect.Mode = tunnel.RedirectMode(option)
+			}
+			store := new(memoryJournal)
+			backend := &simulatedHost{journal: store}
+			c, err := New(samplePolicy(), backend, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rollback, err := c.Configure(t.Context(), vpn)
+			if !errors.Is(err, ErrPolicy) || rollback != nil || store.pending != nil || len(backend.steps) != 0 {
+				t.Fatalf("unsupported policy reached host configuration: err=%v pending=%v steps=%v", err, store.pending, backend.steps)
+			}
+		})
+	}
+}
+
 func TestPartialFailureAndRecovery(t *testing.T) {
 	policy := samplePolicy()
 	vpn := generation()

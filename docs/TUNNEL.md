@@ -225,6 +225,10 @@ Callbacks should honor cancellation and release their changes promptly.
 The application retains ownership of the packet device. A connected
 control session can be observed before configuration is acknowledged.
 
+The opt-in hostnet controller cannot enforce gateway exclusions, redirects
+or outside-DNS blocking. It rejects any of these requests with ErrPolicy
+before journaling or applying the plan, even when an enclosing route is allowed.
+
 ## Xray adapter
 
 The Go embedding entry point `xray.NewConfigured` takes the same
