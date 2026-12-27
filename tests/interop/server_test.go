@@ -91,9 +91,25 @@ func nativeClientProfile(trust, identity testkit.PKI, network string, port uint1
 
 func testNativeServerCase(t *testing.T, peer string, pki testkit.PKI, network, tlsVersion, cipher, device string) {
 	t.Helper()
-	port, serverApp := startNativeTestServer(t, network, nativeServerConfig(t, pki))
+	testNativeServerCaseWithConfig(t, peer, pki, network, tlsVersion, cipher, device, nil, false)
+}
+
+func testNativeServerCaseWithConfig(t *testing.T, peer string, pki testkit.PKI, network, tlsVersion, cipher, device string,
+	edit func(*openserver.Config), rekey bool,
+) {
+	t.Helper()
+	cfg := nativeServerConfig(t, pki)
+	if edit != nil {
+		edit(&cfg)
+	}
+	port, serverApp := startNativeTestServer(t, network, cfg)
 
 	profile := nativeClientProfile(pki, pki, network, port, device, tlsVersion, cipher)
+	if rekey {
+		// The official client keeps its default long timer so the server's
+		// configured interval initiates the in-session soft reset.
+		profile += "reneg-sec 3600\n"
+	}
 	file := filepath.Join(t.TempDir(), "native-client.ovpn")
 	if err := os.WriteFile(file, []byte(profile), 0600); err != nil {
 		t.Fatal(err)
@@ -145,47 +161,82 @@ func testNativeServerCase(t *testing.T, peer string, pki testkit.PKI, network, t
 		time.Sleep(20 * time.Millisecond)
 	}
 	configureLink(t, device, "10.49.0.2/24")
-	clientSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.49.0.2"), Port: 0})
-	if err != nil {
-		t.Fatal(err)
+
+	roundTrip := func(tag string) {
+		t.Helper()
+		clientSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("10.49.0.2"), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer clientSocket.Close()
+		payload := []byte("official client to Go server " + network + " TLS" + tlsVersion + " " + cipher + " " + tag)
+		const destinationPort = 26617
+		if _, err := clientSocket.WriteToUDP(payload, &net.UDPAddr{
+			IP: net.ParseIP("10.49.0.1"), Port: destinationPort,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer readCancel()
+		buffer := make([]byte, 2048)
+		n, err := serverApp.ReadPacket(readCtx, buffer)
+		if err != nil {
+			t.Fatalf("Go server tunnel read: %v", err)
+		}
+		if n < 28 || buffer[0]>>4 != 4 || buffer[9] != 17 ||
+			!bytes.Equal(buffer[12:16], net.IPv4(10, 49, 0, 2).To4()) ||
+			!bytes.Equal(buffer[16:20], net.IPv4(10, 49, 0, 1).To4()) ||
+			binary.BigEndian.Uint16(buffer[22:24]) != destinationPort ||
+			!bytes.Equal(buffer[28:n], payload) {
+			t.Fatalf("unexpected client tunnel packet: %x", buffer[:n])
+		}
+		clientPort := binary.BigEndian.Uint16(buffer[20:22])
+		response := append([]byte("Go server response: "), payload...)
+		reply := ipv4UDP([]byte{10, 49, 0, 1}, []byte{10, 49, 0, 2}, destinationPort, clientPort, response)
+		if err := serverApp.WritePacket(readCtx, reply); err != nil {
+			t.Fatal(err)
+		}
+		if err := clientSocket.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err = clientSocket.ReadFromUDP(buffer)
+		if err != nil {
+			t.Fatalf("reference client UDP response: %v", err)
+		}
+		if !bytes.Equal(buffer[:n], response) {
+			t.Fatalf("reference client payload = %q", buffer[:n])
+		}
 	}
-	defer clientSocket.Close()
-	payload := []byte("official client to Go server " + network + " TLS" + tlsVersion + " " + cipher)
-	const destinationPort = 26617
-	if _, err := clientSocket.WriteToUDP(payload, &net.UDPAddr{
-		IP: net.ParseIP("10.49.0.1"), Port: destinationPort,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	readCtx, readCancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer readCancel()
-	buffer := make([]byte, 2048)
-	n, err := serverApp.ReadPacket(readCtx, buffer)
-	if err != nil {
-		t.Fatalf("Go server tunnel read: %v", err)
-	}
-	if n < 28 || buffer[0]>>4 != 4 || buffer[9] != 17 ||
-		!bytes.Equal(buffer[12:16], net.IPv4(10, 49, 0, 2).To4()) ||
-		!bytes.Equal(buffer[16:20], net.IPv4(10, 49, 0, 1).To4()) ||
-		binary.BigEndian.Uint16(buffer[22:24]) != destinationPort ||
-		!bytes.Equal(buffer[28:n], payload) {
-		t.Fatalf("unexpected client tunnel packet: %x", buffer[:n])
-	}
-	clientPort := binary.BigEndian.Uint16(buffer[20:22])
-	response := append([]byte("Go server response: "), payload...)
-	reply := ipv4UDP([]byte{10, 49, 0, 1}, []byte{10, 49, 0, 2}, destinationPort, clientPort, response)
-	if err := serverApp.WritePacket(readCtx, reply); err != nil {
-		t.Fatal(err)
-	}
-	if err := clientSocket.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	n, _, err = clientSocket.ReadFromUDP(buffer)
-	if err != nil {
-		t.Fatalf("reference client UDP response: %v", err)
-	}
-	if !bytes.Equal(buffer[:n], response) {
-		t.Fatalf("reference client payload = %q", buffer[:n])
+	roundTrip("initial")
+	if rekey {
+		rekeyDeadline := time.Now().Add(10 * time.Second)
+		rekeyed := false
+		for time.Now().Before(rekeyDeadline) {
+			raw, err := os.ReadFile(log.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dataKeyPromotions := max(
+				bytes.Count(raw, []byte("Data Channel: cipher")),
+				min(bytes.Count(raw, []byte("Outgoing Data Channel:")), bytes.Count(raw, []byte("Incoming Data Channel:"))),
+			)
+			if dataKeyPromotions >= 2 {
+				if initCount := bytes.Count(raw, []byte("Initialization Sequence Completed")); initCount != 1 {
+					t.Fatalf("rekey reconnected instead of soft-resetting (Initialization Sequence Completed=%d):\n%s", initCount, raw)
+				}
+				if bytes.Contains(raw, []byte("SIGUSR1")) || bytes.Contains(raw, []byte("Restart pause")) {
+					t.Fatalf("rekey triggered client restart instead of in-session key promotion:\n%s", raw)
+				}
+				rekeyed = true
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		if !rekeyed {
+			raw, _ := os.ReadFile(log.Name())
+			t.Fatalf("reference client did not complete in-session AES-192 rekey:\n%s", raw)
+		}
+		roundTrip("after rekey")
 	}
 	stop()
 }
