@@ -3,6 +3,7 @@ package tlscontrol
 import (
 	"bufio"
 	"crypto/tls"
+	"errors"
 	"net"
 	"strings"
 	"testing"
@@ -98,16 +99,23 @@ func TestAuthenticatedControlAuthorityAtRetirement(t *testing.T) {
 				if retired {
 					want = nil
 				}
-				if got := link.ReadUntilClosed(); got != want {
+				if got := link.ReadUntilClosed(); !sameControlError(got, want) {
 					t.Fatalf("authenticated control read = %v, want %v", got, want)
 				}
 				if err := <-peerResult; err != nil {
 					t.Fatal(err)
 				}
-				if got := link.RetireControl(); got != want {
+				if got := link.RetireControl(); !sameControlError(got, want) {
 					t.Fatalf("decision at promotion = %v, want %v", got, want)
 				}
 			})
 		}
 	}
+}
+
+func sameControlError(got, want error) bool {
+	if want == nil {
+		return got == nil
+	}
+	return errors.Is(got, want)
 }

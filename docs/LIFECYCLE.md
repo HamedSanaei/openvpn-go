@@ -22,6 +22,7 @@ Configure recovery through `client.Config.Retry` before calling `client.New`.
 | `MaxAttempts` | Zero gives one pass through the endpoints per sequence. Use 1–1,024 for an explicit attempt count or `client.UnlimitedAttempts` for a cancellable unlimited sequence. |
 | `InitialBackoff` | First retry delay ceiling, 250 ms by default. |
 | `MaxBackoff` | Maximum delay ceiling, 10 seconds by default or the initial ceiling if it is larger. Configurable ceilings range from 1 ms to 5 minutes. |
+| `AuthRetry` | `AuthRetryNone` (zero default) keeps peer `AUTH_FAILED` terminal. `AuthRetryInteract` permits bounded fresh credential/challenge retries; `AuthRetryNoInteract` reuses credentials already acquired for the sequence without new interactive prompts. Both have finite authentication-attempt and challenge budgets independent of unlimited network retries. |
 | `DisableReconnect` | Return from `Run` when the active session ends. Initial `Connect` still uses the configured failover policy. |
 
 Each failure doubles the delay ceiling up to the cap. Jitter samples
@@ -32,11 +33,20 @@ to five minutes. The enclosing operation context can end either stage sooner.
 
 Transport I/O failure, retransmission exhaustion, timeout and authenticated
 peer restart can trigger recovery. Certificate, authentication, protocol,
-protection configuration and tunnel errors terminate the operation.
-An authenticated `HALT` or `EXIT` terminates the sequence. A restart that
-requests credential purging returns an authentication error so the caller
-can supply fresh credentials. Control messages and their text stay inside
-the TLS session.
+protection configuration and tunnel errors terminate the operation unless an
+explicit `RetryPolicy.AuthRetry` permits a bounded peer-authentication retry.
+That policy also handles validated `AUTH_FAILED,CRV1` challenges and temporary
+`AUTH_FAILED,TEMP[backoff N,advance no|addr|remote]` hints: server minimum
+backoff is never shortened, hints above `MaxBackoff` terminate instead of
+retrying prematurely, and local `MaxAttempts` plus the finite auth/challenge
+budgets still apply. TLS identity, certificate, cryptographic policy,
+malformed negotiation, cancellation and transport failures are never
+classified as retryable authentication failures. An authenticated `HALT` or
+`EXIT` terminates the sequence. A restart that requests credential purging
+returns an authentication error so the caller can supply fresh credentials.
+Control messages and their text stay inside the TLS session; peer reasons,
+prompts, credentials, tokens and callback errors are omitted from diagnostics,
+events and reports.
 
 ## Forwarding and shutdown
 

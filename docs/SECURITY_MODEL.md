@@ -47,8 +47,12 @@ guarantees.
   server-purpose checks. An explicit `name-prefix` match is an additional
   check alongside the exact DNS/IP identity. Reject empty, ambiguous or
   unrepresentable identity policy. Treat certificate, required control
-  protection, authentication and negotiated security failures as terminal.
-  Never retry them with weaker options or with different credentials.
+  protection and negotiated security failures as terminal. Peer
+  authentication failure is terminal by default; only explicit
+  `RetryPolicy.AuthRetry` (`interact`/`nointeract`) permits bounded retries
+  under the configured limits. Never retry TLS/certificate/crypto-policy or
+  malformed negotiation failures, and never retry with weaker options or
+  unrelated endpoint secrets.
 - Untrusted profiles can supply inline material only when the embedding
   application accepts the profile as a credential and trust configuration.
   Disable referenced file access unless the caller supplies an authorized
@@ -75,10 +79,13 @@ guarantees.
   The advisory does not create a route. [Community 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Community 2.7.9 manual](https://github.com/OpenVPN/openvpn/blob/v2.7.9/doc/man-sections/vpn-network-options.rst)
 - Retry transport timeouts and I/O loss with bounded per-attempt resources.
   Treat a UDP packet rejected before authentication as an input drop.
-  Authentication failure from a verified peer is terminal. The same
-  cancellation path stops retry timers, in-flight transport operations,
-  control loops and owned resources. Token or password-provider operations
-  must honor the attempt context.
+  Authentication failure from a verified peer is terminal by default and
+  becomes retryable only under explicit `AuthRetry` policy with finite auth
+  and challenge budgets; challenges are single-use, peer-scoped and bounded
+  (4 prompts, 1000-byte text, 256-byte state). The same cancellation path
+  stops retry timers, in-flight transport operations, control loops and owned
+  resources. Token or password-provider operations must honor the attempt
+  context.
 
 ## Bounds and cryptographic policy
 
@@ -101,7 +108,7 @@ allocation cap are both enforced independently.
 | Transport frame | 16 KiB default receive cap, maximum configurable cap 65,535 bytes, subject to transport limits |
 | Profile and references | 1 MiB each for the profile and aggregate referenced material, 64 KiB per line, 64 effective remotes, one connection-block level plus one inline material block |
 | Reliable control | 12 retained transmit and 12 receive messages per generation, eight ACK IDs per packet, six UDP retransmissions per message, 16-second retransmit interval cap, and an overall deadline |
-| TLS and pushed options | 10-second dial and 60-second control negotiation defaults with explicit finite ceilings on configurable values, 4 KiB per key-method string, 16 KiB aggregate push options and at most 16 push parts |
+| TLS and pushed options | 10-second dial and 60-second control negotiation defaults with explicit finite ceilings on configurable values, 4 KiB per key-method string, 16 KiB aggregate push options and at most 16 push parts; authentication challenges bounded to 1000-byte text/state 256 bytes, single-use/peer-scoped, at most 4 prompts and 4 auth retries per sequence |
 | Replay | Per-direction and per-generation data state. UDP data window of 64 packet IDs and 15 seconds for reordered IDs. TCP accepts increasing data IDs. Protected outer control uses separate bounded counter/timestamp tracking scoped to the session. |
 | Session generations | One active, at most one retiring and at most one pending. A replacement overlap never exceeds either generation's applicable hard key lifetime. |
 | Early rekey ciphertext | At most 16 frames and 64 KiB per pending lane. The one-second residence deadline is checked before authentication. Valid frames still pass the new generation's replay and AEAD checks. |
