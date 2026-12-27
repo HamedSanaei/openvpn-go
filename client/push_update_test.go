@@ -1,8 +1,11 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +24,105 @@ type updateTestLink struct {
 }
 
 func (l updateTestLink) TunnelUpdates() <-chan tunnel.Configuration { return l.pending }
+
+func TestPushUpdateDrainsPartialTCPFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		local, peer := net.Pipe()
+		defer peer.Close()
+		link, err := transport.NewStreamPacketConn(local, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer link.Close()
+		device, app := testkit.PacketPipe(1, 64)
+		defer app.Close()
+		pending := make(chan tunnel.Configuration, 1)
+		active := &connection{link: link, updates: pending}
+		result := make(chan forwardingError, 1)
+		var c Client
+		go func() {
+			result <- c.forwardSession(ctx, device, active, make([]byte, 64), make([]byte, 64))
+		}()
+		packet := []byte{1, 2, 3, 4}
+		if err := app.WritePacket(ctx, packet); err != nil {
+			t.Fatal(err)
+		}
+		// Read just the length. Canceling this write would truncate a TCP
+		// frame and force the packet adapter to close the connection.
+		var header [2]byte
+		if _, err := io.ReadFull(peer, header[:]); err != nil || header != [2]byte{0, 4} {
+			t.Fatalf("frame header %v, %v", header, err)
+		}
+		pending <- tunnel.Configuration{}
+		synctest.Wait()
+		select {
+		case <-result:
+			t.Fatal("update retired the generation before its frame drained")
+		default:
+		}
+		body := make([]byte, len(packet))
+		if _, err := io.ReadFull(peer, body); err != nil || !bytes.Equal(body, packet) {
+			t.Fatalf("frame truncated during live update: %v", err)
+		}
+		if got := <-result; got.update == nil || got.err != nil {
+			t.Fatalf("drain ended the session: %v", got.err)
+		}
+		go func() { _, _ = peer.Write([]byte{0, 1, 5}) }()
+		if n, err := link.ReadPacket(ctx, body); err != nil || n != 1 || body[0] != 5 {
+			t.Fatalf("TCP stream unusable after update: %v", err)
+		}
+	})
+}
+
+type updateAuthFailure struct{ updateTestLink }
+
+func (l updateAuthFailure) Err() error {
+	select {
+	case <-l.done:
+		return tlscontrol.ParseAuthFailure([]byte("AUTH_FAILED,private reason"))
+	default:
+		return nil
+	}
+}
+
+func TestPushUpdateRejectionBeatsAuthRetryDuringRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		raw, peer := testkit.PacketPipe(1, 64)
+		defer peer.Close()
+		device, app := testkit.PacketPipe(1, 64)
+		defer app.Close()
+		var dials int
+		c := retryClient(t, fallbackEndpoints[:1], RetryPolicy{MaxAttempts: 2, AuthRetry: AuthRetryNoInteract},
+			testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+				dials++
+				if dials > 1 {
+					return nil, net.ErrClosed
+				}
+				return raw, nil
+			}))
+		c.config.PushUpdate = true
+		link := updateAuthFailure{updateTestLink{
+			metadataLink: metadataLink{PacketConn: raw, done: make(chan struct{})},
+			pending:      make(chan tunnel.Configuration, 1),
+		}}
+		c.handshakes[0] = func(context.Context, Endpoint, transport.PacketConn) (tunnel.PacketConn, error) { return link, nil }
+		if err := c.Connect(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		link.pending <- tunnel.Configuration{}
+		err := c.RunConfigured(t.Context(), device, func(_ context.Context, g TunnelGeneration) (func(), error) {
+			if g.Reason == TunnelPushUpdate {
+				return func() { close(link.done) }, errors.New("private rejection")
+			}
+			return nil, nil
+		})
+		if errorCode(err) != CodeTunnel || dials != 1 {
+			t.Fatalf("configuration rejection lost: %v, dials=%d", err, dials)
+		}
+	})
+}
 
 func TestPushUpdateSetupAndClose(t *testing.T) {
 	for _, mode := range []string{"reject", "failed-cleanup", "close", "disconnect", "accept"} {

@@ -231,14 +231,14 @@ func (c *Client) forwardConfigured(ctx context.Context, device tunnel.PacketConn
 	if generationCtx.Err() == nil {
 		rollback, err = configure(generationCtx, generation)
 	}
-	if outcome, ok := errors.AsType[interface {
+	outcome, ok := errors.AsType[interface {
 		error
 		TunnelCleanupFailed() bool
-	}](err); ok && outcome.TunnelCleanupFailed() {
-		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeTunnel}, tunnelCleanupFailed: true}
-	}
-	if err != nil && !errors.Is(err, generationCtx.Err()) {
-		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeTunnel}}
+	}](err)
+	cleanupFailed := ok && outcome.TunnelCleanupFailed()
+	if cleanupFailed || err != nil && !errors.Is(err, generationCtx.Err()) {
+		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeTunnel},
+			tunnelRejected: true, tunnelCleanupFailed: cleanupFailed}
 	}
 	if generationCtx.Err() != nil {
 		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeNetwork}, fromSession: true}
@@ -272,13 +272,13 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 		cleanupFailed = failedCleanup(active.link.Close())
 		// A session can cancel I/O to release a blocked writer before the
 		// writer sees the typed shutdown cause. Close joins session cleanup.
-		if link, ok := active.link.(sessionStatus); ok {
+		// A peer decision during rollback must never restart a rejected setup.
+		if link, ok := active.link.(sessionStatus); ok && !result.tunnelRejected {
 			if cause := link.Err(); cause != nil {
 				code := packetErrorCode(cause, CodeNetwork)
 				peer := forwardError("session", cause, true)
 				if code != CodeCanceled && (result.fromSession && forwardPriority(peer) >= forwardPriority(result) ||
 					peerTerminal(code)) {
-					peer.tunnelCleanupFailed = result.tunnelCleanupFailed
 					result = peer
 				}
 			}
@@ -323,6 +323,7 @@ type forwardingError struct {
 	authFailure         *tlscontrol.AuthFailure
 	fromSession         bool
 	sameEndpoint        bool
+	tunnelRejected      bool
 	tunnelCleanupFailed bool
 }
 
@@ -335,13 +336,22 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 	default:
 	}
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Stop packet intake and device I/O on a live update. A session write
+	// already in progress must finish its TCP frame under the session's
+	// write deadline. Parent cancellation still interrupts the whole run.
+	readCtx, stopReads := ctx, cancel
+	if active.updates != nil {
+		readCtx, stopReads = context.WithCancel(ctx)
+		defer stopReads()
+	}
 	results := make(chan forwardingError, 2)
 	var workers sync.WaitGroup
 	workers.Go(func() {
-		results <- forward(ctx, device, active.link, inbound, true, &c.recv, &active.recv, &c.packetDrops)
+		results <- forward(readCtx, readCtx, device, active.link, inbound, true, &c.recv, &active.recv, &c.packetDrops)
 	})
 	workers.Go(func() {
-		results <- forward(ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
+		results <- forward(readCtx, ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
 	})
 	var result forwardingError
 	var update *tunnel.Configuration
@@ -349,18 +359,20 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 	case result = <-results:
 	case next := <-active.updates:
 		update = &next
-		cancel()
+		stopReads()
 		result = <-results
 	}
 	result.beforeStop = ctx.Err() == nil
-	cancel()
+	if update == nil || result.err.Code != CodeCanceled {
+		cancel()
+	}
 	workers.Wait()
 	other := <-results
 	if forwardPriority(other) > forwardPriority(result) {
 		other.beforeStop = result.beforeStop
 		return other
 	}
-	if update != nil && result.err.Code == CodeCanceled {
+	if update != nil && result.err.Code == CodeCanceled && ctx.Err() == nil {
 		return forwardingError{update: update}
 	}
 	return result
@@ -385,7 +397,7 @@ func forwardPriority(failure forwardingError) int {
 	}
 }
 
-func forward(ctx context.Context, dst, src tunnel.PacketConn, packet []byte, readsSession bool, total, generation *observability.Traffic, localDrops *atomic.Uint64) forwardingError {
+func forward(ctx, writeCtx context.Context, dst, src tunnel.PacketConn, packet []byte, readsSession bool, total, generation *observability.Traffic, localDrops *atomic.Uint64) forwardingError {
 	defer clear(packet)
 	for ctx.Err() == nil {
 		n, err := src.ReadPacket(ctx, packet)
@@ -402,12 +414,12 @@ func forward(ctx context.Context, dst, src tunnel.PacketConn, packet []byte, rea
 		if err := ctx.Err(); err != nil {
 			return forwardError("forward", err, readsSession)
 		}
-		if err := dst.WritePacket(ctx, packet[:n]); err != nil {
+		if err := dst.WritePacket(writeCtx, packet[:n]); err != nil {
 			if tunnel.IsMTUExceeded(err) || !readsSession && errors.Is(err, tunnel.ErrInvalidPacket) {
 				localDrops.Add(1)
 				continue
 			}
-			return forwardIOError(ctx, "write packet", err, !readsSession)
+			return forwardIOError(writeCtx, "write packet", err, !readsSession)
 		}
 		total.Add(n)
 		generation.Add(n)
