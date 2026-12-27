@@ -46,7 +46,7 @@ func TestPullFilterTokenRefresh(t *testing.T) {
 			if err := link.ReadUntilClosed(); err != wantErr || link.RetireControl() != wantErr {
 				t.Fatalf("refresh decision = %v, want %v", err, wantErr)
 			}
-			if got, err := auth.forHandshake(t.Context(), nil); err != nil || got != want {
+			if got, err := auth.forHandshake(t.Context(), Interaction{}, nil); err != nil || got != want {
 				t.Fatal("unexpected credentials after token refresh")
 			}
 		})
