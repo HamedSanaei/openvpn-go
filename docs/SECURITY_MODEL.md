@@ -97,11 +97,37 @@ allocation cap are both enforced independently.
 | Profile and references | 1 MiB each for the profile and aggregate referenced material, 64 KiB per line, 64 effective remotes, one connection-block level plus one inline material block |
 | Reliable control | 12 retained transmit and 12 receive messages per generation, eight ACK IDs per packet, six UDP retransmissions per message, 16-second retransmit interval cap, and an overall deadline |
 | TLS and pushed options | 10-second dial and 60-second control negotiation defaults with explicit finite ceilings on configurable values, 4 KiB per key-method string, 16 KiB aggregate push options and at most 16 push parts |
-| Replay | Per-direction and per-generation data state. UDP data window of 64 packet IDs and 15 seconds for reordered IDs. TCP accepts increasing data IDs. Protected outer control uses separate bounded counter/timestamp tracking scoped to the session. |
+| Replay | Per-direction and per-generation data state. UDP defaults to 64 packet IDs and 15 seconds. Both limits may be tightened. TCP accepts strictly increasing data IDs. Protected outer control uses separate bounded counter/timestamp tracking scoped to the session. |
 | Session generations | One active, at most one retiring and at most one pending. A replacement overlap never exceeds either generation's applicable hard key lifetime. |
 | Early rekey ciphertext | At most 16 frames and 64 KiB per pending lane. The one-second residence deadline is checked before authentication. Valid frames still pass the new generation's replay and AEAD checks. |
 | AEAD use | Schedule a rekey with headroom before the earlier of the cipher's usage limit and the packet counter limit. For AES-GCM, use an initial per-direction hard ceiling of 2^24 sent packets per key, or a lower documented cipher-specific limit. |
 | Data queues and endpoints | Bounded queues, per-attempt timeouts and capped exponential backoff with jitter. Direct API callers can opt into unlimited retry. Imported profiles default to unlimited retry. Cancellation and terminal failures end either sequence. |
+
+`client.Config.ReplayPolicy` and `server.Config.ReplayPolicy` set local UDP
+receive limits. For example, `client.ReplayPolicy{Packets: 8, MaxAge: 2 * time.Second}`
+allows an unseen ID at most seven positions behind the highest authenticated
+ID, up to and including two seconds after the first higher ID arrived. Later
+packets never extend a gap's deadline. Use `server.ReplayPolicy` the same way.
+Both constructors validate the policy even on TCP. TCP always requires
+strictly increasing IDs and permits gaps.
+
+`Packets` accepts 1 through 64 and `MaxAge` accepts 1 through 15 whole seconds.
+The [2.6](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/)
+and [2.7](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/)
+manuals specify the `--replay-window` defaults and acceptance boundaries
+without giving zero a special meaning. In this Go API each zero field selects
+its default independently. A one-packet window rejects all reordering.
+No policy accepts duplicates, data ID zero or counter wrap. Smaller windows
+may drop valid late traffic. Larger windows would require measured reordering
+and a new [memory assessment](PERFORMANCE_BENCHMARKS.md#data-replay-windows).
+No setting is negotiated, imported from a profile or taken from a push.
+
+Each active or retiring key owns its own receive history. Only authenticated
+data commits a decision. The protected control counter and timestamp belong
+to the link across soft resets and are separate from reliable message IDs.
+Changing that window could discard legitimate retransmissions independently
+of data reordering. It retains its fixed 64 counters and 15 seconds.
+[Control replay rules](PROTOCOL_BASELINE.md) · [Wire draft §6](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-6)
 
 The usage-triggered rekey samples the two directions every 250 ms.
 The send reserve covers the handshake and admission deadline plus

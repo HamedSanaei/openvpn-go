@@ -37,7 +37,7 @@ type generation struct {
 type Channel struct {
 	peerID                uint32
 	dataV1                bool
-	udp                   bool
+	replayPolicy          ReplayPolicy
 	current               *generation
 	retiring              *generation
 	nonce                 [12]byte
@@ -49,10 +49,18 @@ func NewChannel(peerID uint32, udp bool, keys crypt.DataKeys) (*Channel, error) 
 }
 
 func NewChannelForFormat(peerID uint32, udp bool, keys crypt.DataKeys, dataV1 bool) (*Channel, error) {
-	if peerID >= 0xffffff || dataV1 && peerID != 0 {
+	return NewChannelWithReplay(peerID, udp, keys, dataV1, ReplayPolicy{})
+}
+
+// NewChannelWithReplay fixes the receive policy for all generations.
+func NewChannelWithReplay(peerID uint32, udp bool, keys crypt.DataKeys, dataV1 bool, policy ReplayPolicy) (*Channel, error) {
+	if peerID >= 0xffffff || dataV1 && peerID != 0 || !ValidReplayPolicy(policy) {
 		return nil, ErrPacket
 	}
-	return &Channel{peerID: peerID, udp: udp, dataV1: dataV1, current: &generation{keys: keys, epoch: 1}}, nil
+	return &Channel{
+		peerID: peerID, dataV1: dataV1, replayPolicy: policy.resolved(udp),
+		current: &generation{keys: keys, epoch: 1},
+	}, nil
 }
 
 func NextKeyID(id uint8) uint8 { return id%7 + 1 }
@@ -227,7 +235,7 @@ func (c *Channel) open(packet []byte, now time.Time, owned bool) ([]byte, uint64
 		}
 	}
 	pid := binary.BigEndian.Uint32(packet[pidOffset:])
-	if pid > g.keys.PacketLimit || !g.replay.admissible(pid, c.udp, now) {
+	if pid > g.keys.PacketLimit || !g.replay.admissible(pid, c.replayPolicy, now) {
 		return nil, 0, ErrPacket
 	}
 	var tag [tagSize]byte
@@ -244,7 +252,7 @@ func (c *Channel) open(packet []byte, now time.Time, owned bool) ([]byte, uint64
 		clear(sealed)
 		return nil, 0, ErrPacket
 	}
-	g.replay.commit(pid, c.udp, now)
+	g.replay.commit(pid, c.replayPolicy, now)
 	if g == c.current && !c.previousTransmitUntil.IsZero() {
 		c.previousTransmitUntil = time.Time{}
 	}

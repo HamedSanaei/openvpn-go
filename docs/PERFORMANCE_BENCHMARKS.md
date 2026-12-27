@@ -55,6 +55,26 @@ Normal CI does not run `make bench`, `make bench-transport` or
 `make bench-evidence`; they are explicit local/hardening commands. Shared
 runners do not run absolute throughput, PPS or tail-latency thresholds.
 
+### Data replay windows
+
+Run the [replay benchmarks](../internal/data/replay_benchmark_test.go) with
+the pinned Go toolchain from the repository root.
+
+```sh
+GOMAXPROCS=4 CGO_ENABLED=0 go test ./internal/data -run '^$' \
+  -bench '^BenchmarkDataReplay' -benchmem -benchtime=200ms
+```
+
+On Windows amd64 with Go 1.26.11 the fixed replay state occupies 1,552
+bytes per receive generation. A synthetic allocation of 4,096 pairs of
+active and retiring windows measured 12,713,984 bytes (12.125 MiB).
+This excludes keys, channel configuration, session queues and other
+process memory. The benchmark also covers 64 and 1,024 pairs.
+The parallel benchmark distributes 4,096 independent windows across
+four workers. Advancing, filling a gap and rejecting a duplicate measured
+zero allocations per iteration at both 4 and 64 packets. Smaller windows
+tighten acceptance without changing storage. No larger window is enabled.
+
 ## Baseline observations
 
 These local observations were made on 2026-12-14 with Go 1.26.11,

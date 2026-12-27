@@ -242,6 +242,7 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 	}
 	handshakes := make([]handshakeFunc, len(cfg.Endpoints))
 	limits := session.Options{
+		ReplayPolicy:  cfg.ReplayPolicy,
 		MaxPacketSize: cfg.MaxPacketSize, RekeyInterval: cfg.RekeyInterval, HandshakeLimit: cfg.HandshakeTimeout,
 		TunnelMTU: cfg.TunnelMTU, ReceiveQueueSize: cfg.ReceiveQueueSize,
 	}
