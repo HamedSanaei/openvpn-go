@@ -508,7 +508,8 @@ func TestSessionFinalAccountingFreezesStaleRouteEnqueue(t *testing.T) {
 			}
 			checkBidirectional(t, old, serverApp, "stale-final-before")
 			live := waitSessionSnapshot(t, srv, oldSnapshot.ID, "old live accounting before disconnect", func(s SessionSnapshot) bool {
-				return s.RXPackets == 1 && s.TXPackets == 1
+				return s.RXPackets == 1 && s.TXPackets == 1 &&
+					s.RXBytes == uint64(20+len("up:stale-final-before")) && s.TXBytes == uint64(20+len("down:stale-final-before"))
 			})
 			if !srv.DisconnectSession(live.ID) {
 				t.Fatal("DisconnectSession rejected old session")

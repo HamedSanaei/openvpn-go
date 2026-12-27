@@ -102,7 +102,8 @@ func TestUDPCookieContinuationAfterLoss(t *testing.T) {
 			}
 			before := sessionSnapshotByPeer(t, srv, peer.info.PeerID)
 			before = waitSessionSnapshot(t, srv, before.ID, "initial cookie traffic", func(s SessionSnapshot) bool {
-				return s.Online && s.RXPackets == 1 && s.TXPackets == 1
+				return s.Online && s.RXPackets == 1 && s.TXPackets == 1 &&
+					s.RXBytes == uint64(20+len("up:cookie-recovered")) && s.TXBytes == uint64(20+len("down:cookie-recovered"))
 			})
 			_, owner := floatSessionPeer(t, srv, before.PeerID)
 			bound := floatPeerRemote(t, owner)
@@ -129,7 +130,11 @@ func TestUDPCookieContinuationAfterLoss(t *testing.T) {
 			check("duplicate from bound endpoint", frame, bound, 2, 1)
 			check("wrong endpoint", frame, other, 3, 1)
 			if tc.drop == wire.WrappedKey {
-				check("invalid wrapped key", tamperProtectedInitial(frame), other, 4, 1)
+				tampered := tamperProtectedInitial(frame)
+				if _, _, _, _, err := srv.controlProt.OpenInitial(tampered); err == nil {
+					t.Fatal("tampered wrapped key accepted before address binding")
+				}
+				check("invalid wrapped key", tampered, other, 4, 1)
 			} else {
 				check("zero session", plainClientResetFrame(t, wire.SessionID{}), other, 4, 1)
 				reset := plainClientResetFrame(t, p.Sender)
