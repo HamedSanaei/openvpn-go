@@ -11,10 +11,11 @@ import (
 	"time"
 )
 
-// ServerTrust adds leaf pins and chain revocation checks after verification.
+// ServerTrust adds leaf and chain restrictions after verification.
 type ServerTrust struct {
-	pins [][sha256.Size]byte
-	crls []*x509.RevocationList
+	pins   [][sha256.Size]byte
+	crls   []*x509.RevocationList
+	policy ClientPolicy
 }
 
 func ParseServerTrust(pins []string, crlPEM []byte) (ServerTrust, error) {
@@ -84,11 +85,15 @@ func (p ServerTrust) verify(leaf *x509.Certificate, chains [][]*x509.Certificate
 	if len(p.pins) != 0 && !slices.Contains(p.pins, sha256.Sum256(leaf.Raw)) {
 		return false
 	}
-	if len(p.crls) == 0 {
+	if !p.policy.acceptsUsage(leaf) {
+		return false
+	}
+	if len(p.crls) == 0 && !p.policy.checksChain() {
 		return true
 	}
 	for _, chain := range chains {
-		if len(chain) >= 2 && p.currentChain(chain, now) {
+		// All constraints must hold on the same verified path.
+		if p.policy.acceptsChain(chain) && (len(p.crls) == 0 || len(chain) >= 2 && p.currentChain(chain, now)) {
 			return true
 		}
 	}

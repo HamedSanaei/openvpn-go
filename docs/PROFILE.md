@@ -99,6 +99,11 @@ their own lines.
 | `cipher` | A single supported AEAD produces an `ignored_directive` warning. Configure the negotiated offer with `data-ciphers`. |
 | `compat-fixed-aead` | Explicit fixed `AES-128-GCM` or `AES-256-GCM` for one remote. Selects the concise server key-method-2 reply, classic derivation and DATA_V2 for that endpoint. Requires a client certificate and plain outer control with verified TLS. Conflicts with `Options.ClassicKM2`. |
 | `remote-cert-tls` | `server`. Requires the Digital Signature bit in leaf Key Usage and TLS server Extended Key Usage. |
+| `remote-cert-ku` | Requires an explicit Digital Signature key usage. Optionally provide one to three distinct nonzero two-digit hex masks. All bits in at least one mask must be present. |
+| `remote-cert-eku` | Requires explicit TLS server authentication and the specified leaf purpose. Accepts a canonical dotted OID up to 128 bytes except the wildcard `2.5.29.37.0`, or the server and client names below. |
+| `tls-groups` | One of `secp256r1` (also `prime256v1` or `P-256`), `secp384r1` (`P-384`), `secp521r1` (`P-521`) or `X25519`. See [TLS restrictions](#tls-restrictions). |
+| `tls-cipher` | Colon-separated allow-list for TLS 1.2 control suites. Conflicts with `tls-version-min 1.3`. |
+| `tls-cert-profile` | Only `preferred`. Restricts signature hashes and public keys throughout the certificate chain. |
 | `peer-fingerprint` | SHA-256 leaf fingerprint with 32 colon-separated hex octets, a relative file path, or an inline block with one fingerprint per line. Up to 32 distinct pins are accepted across all declarations. |
 | `crl-verify` | Relative file path or inline block containing PEM X.509 CRLs in complete issuer list format. |
 | `verify-x509-name` | `value [subject\|name\|name-prefix]`, with `subject` as the default. See identity policy below. |
@@ -141,6 +146,60 @@ unless the caller explicitly enables `Options.ClassicKM2`. Known directive
 names, such as `compress` and `data-ciphers-fallback`, appear in the
 diagnostic. An unknown token is represented by its line and the
 `unsupported_directive` code.
+
+## TLS restrictions
+
+These options follow the [Community 2.7 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/)
+within the limits of [Go TLS](https://pkg.go.dev/crypto/tls@go1.26.11#Config).
+The five additional directives above are global and each may appear once.
+They add checks to the configured identity, trust roots, pins, revocation
+policy and `remote-cert-tls server`. None can authorize a client-only
+certificate as a server. For example, the following policy requires a
+signing certificate with an explicit TLS server purpose.
+
+~~~text
+remote-cert-ku 80
+remote-cert-eku "TLS Web Server Authentication"
+tls-cert-profile preferred
+~~~
+
+The OpenVPN usage octet uses `80` for Digital Signature, `20` for Key
+Encipherment and `08` for Key Agreement. For example, `a0 88` requires
+signing and at least one of those two extra usages. Extended purposes
+accept `serverAuth` and `clientAuth` as well as the quoted names
+`TLS Web Server Authentication` and `TLS Web Client Authentication`.
+A client purpose or private OID is an extra requirement alongside server
+authentication. Provider modes that require `remote-cert-tls server`
+still require that directive.
+
+The `preferred` certificate rules accept SHA-256, SHA-384 and SHA-512
+signatures with ECDSA or RSA, including RSA-PSS. RSA keys must be at
+least 2048 bits. The checks cover the supplied client chain and one
+complete verified server path including the trust anchor. The same
+path must pass every applicable CRL check. Other certificate profiles,
+including `suiteb`, `legacy` and `insecure`, are unsupported. This
+policy uses the manual's certificate criteria without emulating OpenSSL
+security levels.
+
+An explicit group restricts the key exchange and ECDSA keys in both
+chains. An X25519-only policy requires RSA certificates. Go chooses its
+own group order, so ordered lists are unsupported. Selecting a single
+group also excludes Go's default hybrid exchanges. Omit this setting
+unless the deployment needs a specific group.
+
+The supported TLS 1.2 suites use ECDHE with ECDSA or RSA and one of
+AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305. Use OpenSSL names such
+as `ECDHE-ECDSA-AES128-GCM-SHA256` or standard IANA names such as
+`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (hyphens also accepted). Go
+chooses the order within the allowed set. Duplicate suites, expressions,
+static RSA exchange, CBC and TLS 1.3 `tls-ciphersuites` overrides fail
+import. Go controls TLS 1.3 suites. Explicit X25519 and ChaCha20-Poly1305
+controls are rejected when Go FIPS mode is enabled.
+
+Direct callers can use `client.TLSConfig.Policy` with `client.TLSPolicy`.
+Use `x509.KeyUsage` constants for masks, a numeric OID for the purpose
+and `crypto/tls` constants for the group and cipher suites. The zero
+policy retains existing trust checks and Go defaults.
 
 ## Import capabilities
 
