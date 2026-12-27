@@ -120,6 +120,22 @@ func assertFailure(t *testing.T, source string, opts Options, code Code, directi
 	}
 }
 
+func TestSessionTimeoutProfile(t *testing.T) {
+	material := inlinePKI(testkit.NewPKI(t))
+	body := testProfile + "inactive 10 4294967296\nsession-timeout 180\nping-timer-rem\n" + material
+	cfg, warnings, err := Parse(strings.NewReader(body), Options{})
+	if err != nil || len(warnings) != 0 || cfg.InactiveTimeout != 10*time.Second ||
+		cfg.InactiveBytes != 1<<32 || cfg.SessionTimeout != 180*time.Second {
+		t.Fatalf("timers %v %v %d, warnings=%v err=%v", cfg.SessionTimeout, cfg.InactiveTimeout, cfg.InactiveBytes, warnings, err)
+	}
+	for _, line := range []string{"inactive 0 1", "inactive -1", "inactive 2 18446744073709551616",
+		"session-timeout 0\nsession-timeout 10", "ping-timer-rem\nping-timer-rem", "inactive 2\ninactive 0"} {
+		if _, _, err := Parse(strings.NewReader(testProfile+line+"\n"+material), Options{}); err == nil {
+			t.Errorf("accepted %q", line)
+		}
+	}
+}
+
 func TestRekeyThresholdProfile(t *testing.T) {
 	material := inlinePKI(testkit.NewPKI(t))
 	for _, name := range []string{"reneg-pkts", "reneg-packets"} {
@@ -211,6 +227,9 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"connect-retry", "connect-retry 1 30", "connect-retry 30 1", false},
 		{"connect-retry-max", "connect-retry-max 3", "connect-retry-max 1025", false},
 		{"hand-window", "hand-window 90", "hand-window 301", false},
+		{"session-timeout", "session-timeout 3600", "session-timeout 4294967296", false},
+		{"inactive", "inactive 15 120", "inactive 0 12", false},
+		{"ping-timer-rem", "ping-timer-rem", "ping-timer-rem 1", false},
 		{"reneg-sec", "reneg-sec 0", "reneg-sec 86401", false},
 		{"reneg-bytes", "reneg-bytes 4294967296", "reneg-bytes 18446744073709551616", false},
 		{"reneg-pkts", "reneg-pkts 1200", "reneg-pkts -1", false},

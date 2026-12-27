@@ -262,3 +262,22 @@ both directions. The adapter uses the lower of that ceiling and the
 generation's known MTU and updates the TCP checksum. If both policies
 apply, the lower ceiling wins. Fragments and TCP
 authentication options are left intact. [RFC 1191](https://www.rfc-editor.org/rfc/rfc1191) · [RFC 8201](https://www.rfc-editor.org/rfc/rfc8201) · [RFC 6691](https://www.rfc-editor.org/rfc/rfc6691)
+
+## Session expiry
+
+Set `client.Config.SessionTimeout` for an absolute limit and
+`InactiveTimeout` with optional `InactiveBytes` for an activity threshold.
+Use whole seconds through 4294967295. Zero disables the corresponding
+local timer. A positive byte threshold needs a positive interval.
+The authenticated initial push can request the same limits via
+`session-timeout` and `inactive`, subject to pull filters. Local and
+peer inactivity windows are independent. The first expiry ends the session.
+
+Timers begin when the data channel opens. Each window restarts when
+combined successful outbound and accepted inbound tunnel bytes reach its
+threshold. Excess bytes do not carry over. Control messages, keepalives,
+rejected packets and key rotations do not count. The existing maintenance
+tick checks expiry, so delivery of the terminal error can lag the deadline.
+A late packet cannot restart an expired window. Soft resets preserve
+the timers. A new connection gets new windows. `Run` returns
+`client.CodeSessionExpired` without failover or an automatic retry.

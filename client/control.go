@@ -268,6 +268,7 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		ReplayPolicy:  cfg.ReplayPolicy,
 		MaxPacketSize: cfg.MaxPacketSize, RekeyInterval: cfg.RekeyInterval, HandshakeLimit: cfg.HandshakeTimeout,
 		RekeyBytes: cfg.RekeyBytes, RekeyPackets: cfg.RekeyPackets,
+		SessionTimeout: cfg.SessionTimeout, InactiveTimeout: cfg.InactiveTimeout, InactiveBytes: cfg.InactiveBytes,
 		TunnelMTU: cfg.TunnelMTU, ReceiveQueueSize: cfg.ReceiveQueueSize,
 	}
 	if cfg.HandshakeLimiter != nil {

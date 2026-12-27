@@ -74,6 +74,9 @@ type DropStats struct {
 }
 
 type Options struct {
+	SessionTimeout   time.Duration
+	InactiveTimeout  time.Duration
+	InactiveBytes    uint64
 	ReplayPolicy     data.ReplayPolicy
 	TLS              tlscontrol.Options
 	Protection       control.Protection
@@ -123,6 +126,7 @@ type Session struct {
 	link                     *tlscontrol.Link
 	info                     tlscontrol.Negotiation
 	keyID                    uint8
+	expiry                   *sessionExpiry
 	lastSent                 time.Time
 	lastRecv                 time.Time
 	rekeys                   *rekeyHistory
@@ -214,6 +218,7 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 		channel: ch, link: link, packetMTU: mtu, fragments: fragments, info: link.Info, lastSent: now, lastRecv: now,
 		mssMTU: min(mssMTU, mtu),
 	}
+	s.expiry = newSessionExpiry(now, &opts, &link.Info)
 	s.rate.observe(now, ch.KeyUsage(), opts.HandshakeLimit)
 	mux.Expect(stream, data.NextKeyID(ch.KeyID()))
 	opened = true
@@ -456,6 +461,9 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 	}
 	s.mu.Lock()
 	s.lastSent = time.Now()
+	if !onlyIdle && s.expiry != nil {
+		s.expiry.activity(s.lastSent, len(plain))
+	}
 	s.mu.Unlock()
 	return nil
 }
