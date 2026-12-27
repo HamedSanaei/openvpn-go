@@ -9,6 +9,10 @@
 // ncp-ciphers alias and data-ciphers-fallback for classic key-method-2
 // AES-GCM endpoints. Profile text cannot enable classic mode, ChaCha20-Poly1305
 // fallback, CBC ciphers or legacy framing, and classic mode conflicts with
-// provider imports and fixed-AEAD directives. InspectWithOptions applies the
-// same directive policy as Parse.
+// provider imports and fixed-AEAD directives.
+//
+// Static-challenge requires auth-user-pass and a caller-owned Challenge
+// callback; auth-retry accepts none, interact or nointeract and defaults to
+// none. CBC remains unsupported (see docs/B03_AES_CBC_ASSESSMENT.md).
+// InspectWithOptions applies the same directive policy as Parse.
 package profile

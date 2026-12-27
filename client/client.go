@@ -55,6 +55,7 @@ type operation struct {
 }
 
 type connection struct {
+	candidate       candidateCursor
 	link            tunnel.PacketConn
 	index, position int
 	generation      uint64
@@ -71,11 +72,14 @@ type handshakeFunc func(context.Context, Endpoint, transport.PacketConn) (tunnel
 // Client owns the authenticated session and coordinates its lifecycle.
 // Construct a Client with New and use it through a pointer.
 type Client struct {
-	config         Config
-	defaultDialer  bool
-	nativeResolver Resolver // Private test seam; production uses net.DefaultResolver.
-	handshakes     []handshakeFunc
-	order          []int
+	// Keep only capabilities here. The configured callbacks and credentials
+	// remain private to the verified handshake closures.
+	hasChallenge, needsInput, promptBudget bool
+	config                                 Config
+	defaultDialer                          bool
+	nativeResolver                         Resolver // Private test seam; production uses net.DefaultResolver.
+	handshakes                             []handshakeFunc
+	order                                  []int
 
 	mu            sync.Mutex
 	state         ClientState
@@ -118,7 +122,11 @@ func New(config Config) (*Client, error) {
 	cfg.TLS, cfg.Credentials, cfg.Control.Key, cfg.DataCiphers = nil, nil, nil, nil
 	cfg.Authentication = Authentication{}
 	cfg.EndpointControls = nil
-	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order}, nil
+	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order,
+		hasChallenge: config.Authentication.Challenge != nil,
+		needsInput:   config.Authentication.Credentials != nil || config.Authentication.StaticChallenge != nil,
+		promptBudget: config.Authentication.Challenge != nil || config.Authentication.WebAuth != nil,
+	}, nil
 }
 
 // State returns a concurrent-safe lifecycle snapshot.
@@ -168,7 +176,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Unlock()
 	defer c.finish(attempt, &c.attempt)
 
-	_, err := c.establish(ctx, 0, false, "")
+	_, err := c.establish(ctx, 0, false, "", nil, candidateCursor{})
 	return err
 }
 
@@ -194,7 +202,7 @@ func (c *Client) operationError(ctx context.Context, op string) error {
 	return nil
 }
 
-func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (tunnel.PacketConn, AttemptStage, error, bool) {
+func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (tunnel.PacketConn, AttemptStage, error, bool, *tlscontrol.AuthFailure) {
 	endpoint := c.config.Endpoints[index]
 	timeout := endpoint.ConnectTimeout
 	if timeout == 0 {
@@ -208,7 +216,7 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 		release, err := limiter.acquire(waitCtx)
 		cancel()
 		if err != nil {
-			return nil, StageDial, &Error{Op: "admit handshake", Code: errorCode(err)}, false
+			return nil, StageDial, &Error{Op: "admit handshake", Code: errorCode(err)}, false, nil
 		}
 		defer release()
 		observability.Enter(ctx, observability.PhaseTransport)
@@ -222,7 +230,14 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 		dialDeadline = pollDeadline
 	}
 	dialCtx, cancelDial := context.WithDeadline(ctx, dialDeadline)
+	previous := cursor.peer
 	conn, network, err := c.connectSocket(dialCtx, endpoint, cursor)
+	if err == nil && (!previous.IsValid() || cursor.peer != previous) {
+		// Only this peer may reuse credentials acquired on its verified link.
+		if retry, ok := ctx.Value(authRetryContextKey{}).(*tlscontrol.AuthRetryState); ok {
+			retry.ClearCredentials()
+		}
+	}
 	_, cleanupFailed := errors.AsType[attemptCleanupFailure](err)
 	stage := StageDial
 	if errors.Is(err, errResolution) {
@@ -240,7 +255,7 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 			cleanupFailed = failedCleanup(conn.Close()) || cleanupFailed
 		}
 		if errors.Is(err, transport.ErrProxyTarget) {
-			return nil, stage, rejectedEndpointError{&Error{Op: "dial", Code: CodeConfig}}, cleanupFailed
+			return nil, stage, rejectedEndpointError{&Error{Op: "dial", Code: CodeConfig}}, cleanupFailed, nil
 		}
 		code := contextCode(err, CodeNetwork)
 		if errors.Is(err, transport.ErrInvalidPacketLimit) || errors.Is(err, transport.ErrUnsupportedNetwork) ||
@@ -251,13 +266,13 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 		} else if errors.Is(err, transport.ErrProxyAuthentication) {
 			code = CodeAuthentication
 		}
-		return nil, stage, &Error{Op: "dial", Code: code}, cleanupFailed
+		return nil, stage, &Error{Op: "dial", Code: code}, cleanupFailed, nil
 	}
 
 	c.mu.Lock()
 	if err := c.operationError(ctx, "handshake"); err != nil {
 		c.mu.Unlock()
-		return nil, StageControl, err, failedCleanup(conn.Close())
+		return nil, StageControl, err, failedCleanup(conn.Close()), nil
 	}
 	c.state = StateHandshaking
 	c.record(EventHandshaking, index, "", 0)
@@ -266,7 +281,7 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 	if !pollDeadline.IsZero() {
 		endpoint.ServerPollTimeout = time.Until(pollDeadline)
 		if endpoint.ServerPollTimeout <= 0 {
-			return nil, StageControl, &Error{Op: "handshake", Code: CodeTimeout}, failedCleanup(conn.Close())
+			return nil, StageControl, &Error{Op: "handshake", Code: CodeTimeout}, failedCleanup(conn.Close()), nil
 		}
 	}
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, c.config.HandshakeTimeout)
@@ -289,6 +304,10 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 		if errors.As(err, &handshakeError) {
 			code = handshakeError.Code
 		}
+		var authFailure *tlscontrol.AuthFailure
+		if errors.As(err, &authFailure) {
+			code = CodeAuthentication
+		}
 		stage = StageControl
 		switch code {
 		case CodeAuthentication:
@@ -298,11 +317,11 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 		}
 		failure := &Error{Op: "handshake", Code: code}
 		if _, same := errors.AsType[restartSameError](err); same {
-			return nil, stage, restartSameError{failure}, cleanupFailed
+			return nil, stage, restartSameError{failure}, cleanupFailed, nil
 		}
-		return nil, stage, failure, cleanupFailed
+		return nil, stage, failure, cleanupFailed, authFailure
 	}
-	return session, StageControl, nil, false
+	return session, StageControl, nil, false, nil
 }
 
 // Close permanently closes the client. It cancels in-flight operations, closes

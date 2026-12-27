@@ -158,23 +158,26 @@ func TestCredentialProviderTokenLifecycle(t *testing.T) {
 		return Credentials{Username: "test-user", Password: "fresh-password"}, nil
 	}
 	auth := NewAuthentication(Credentials{})
-	initial, err := auth.forHandshake(t.Context(), provider)
+	interaction := Interaction{Credentials: provider}
+	initial, err := auth.forHandshake(t.Context(), interaction, nil)
 	if err != nil || calls != 1 || initial.Password != "fresh-password" {
 		t.Fatal("initial credential was not obtained")
 	}
 	if err := auth.update([]byte("auth-token refreshed-token")); err != nil {
 		t.Fatal(err)
 	}
-	refresh, err := auth.forHandshake(t.Context(), provider)
+	refresh, err := auth.forHandshake(t.Context(), interaction, nil)
 	if err != nil || calls != 1 || refresh.Password != "refreshed-token" || refresh.Username != initial.Username {
 		t.Fatal("session did not use the pushed token")
 	}
-	if err := unexpectedCommand([]byte("AUTH_FAILED,SESSION:synthetic-private-token")); err != ErrAuth {
+	if err := unexpectedCommand([]byte("AUTH_FAILED,SESSION:synthetic-private-token")); !errors.Is(err, ErrAuth) {
 		t.Fatal("session expiry was not a redacted terminal failure")
+	} else if failure, ok := errors.AsType[*AuthFailure](err); !ok || !failure.TokenExpired {
+		t.Fatal("session expiry was not classified as an expired token")
 	}
 	auth.Clear()
 	next := NewAuthentication(Credentials{})
-	fresh, err := next.forHandshake(t.Context(), provider)
+	fresh, err := next.forHandshake(t.Context(), interaction, nil)
 	if err != nil || calls != 2 || fresh.Password != initial.Password {
 		t.Fatal("fresh connection did not reacquire credentials")
 	}
@@ -226,7 +229,7 @@ func TestInitialTokenUsernameIsOnlyMetadata(t *testing.T) {
 	auth := NewAuthentication(Credentials{Username: "original", Password: "password"})
 	defer auth.Clear()
 	auth.set(nil, "token-name")
-	before, err := auth.forHandshake(t.Context(), nil)
+	before, err := auth.forHandshake(t.Context(), Interaction{}, nil)
 	if err != nil || before.Username != "original" || before.Password != "password" {
 		t.Fatal("token metadata changed ordinary credentials")
 	}
@@ -236,7 +239,7 @@ func TestInitialTokenUsernameIsOnlyMetadata(t *testing.T) {
 	if err := auth.update([]byte("auth-token synthetic-token")); err != nil {
 		t.Fatal(err)
 	}
-	after, err := auth.forHandshake(t.Context(), nil)
+	after, err := auth.forHandshake(t.Context(), Interaction{}, nil)
 	if err != nil || after.Username != "token-name" || after.Password != "synthetic-token" {
 		t.Fatal("the authenticated token did not inherit the initial metadata")
 	}
