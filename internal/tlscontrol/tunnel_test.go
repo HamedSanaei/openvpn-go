@@ -27,7 +27,7 @@ func TestPushedIPv4RouteDefaultPlaceholders(t *testing.T) {
 	}
 	for _, bad := range []string{
 		"route 10.20.1.2 255.0.255.0", "route 10.20.1.2 default fd49::1",
-		"route 10.20.1.2 default net_gateway", "route 10.20.1.2 default gateway.example.test",
+		"route 10.20.1.2 default net_gateway -1", "route 10.20.1.2 default gateway.example.test",
 		"route 10.20.1.2 default default 4294967296", "route-ipv6 fd42::/64 vpn_gateway default",
 		"route 10.21.1.2 255.255.0.0,route 10.21.4.5 255.255.0.0 default default",
 	} {

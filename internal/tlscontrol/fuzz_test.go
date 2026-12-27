@@ -19,6 +19,8 @@ func FuzzControlPush(f *testing.F) {
 	const openURL = "INFO_PRE,OPEN_URL:https://login.example.test/start?state=one"
 	for _, seed := range []string{
 		"", valid, valid + ",compress lz4", valid + ",ping-exit 1", valid + ",ping-restart 2",
+		valid + ",ifconfig-ipv6 fd42::7/64,route 192.0.2.1 default net_gateway,redirect-private local,block-outside-dns",
+		valid + ",route 192.0.2.1,route 192.0.2.1 default net_gateway",
 		valid + ",route 192.0.2.1,route 10.0.1.2,push-continuation 2\x00PUSH_REPLY,dhcp-option DNS 10.0.1.1,push-continuation 1",
 		"PUSH_REPLY,key-derivation tls-ekm,push-continuation 2\x00PUSH_REPLY,peer-id 5,cipher AES-256-GCM,push-continuation 1",
 		classic, classicFallback,
@@ -49,7 +51,11 @@ func FuzzControlPush(f *testing.F) {
 						modern.PeerID >= 0xffffff || modern.parts > 16 || modern.total > maxCommand {
 						t.Fatal("completed push bypassed negotiation constraints")
 					}
-					if policy == filtered && (len(modern.Tunnel.Routes()) != 0 || len(modern.legacyDNS) != 0) {
+					if len(modern.routes)+len(modern.excluded) > 128 ||
+						modern.Tunnel.BlockOutsideDNS && modern.Tunnel.Redirect.BypassDNS {
+						t.Fatal("completed push bypassed tunnel metadata constraints")
+					}
+					if policy == filtered && (len(modern.Tunnel.Routes()) != 0 || len(modern.Tunnel.ExcludedRoutes()) != 0 || len(modern.legacyDNS) != 0) {
 						t.Fatal("completed push bypassed a pull filter")
 					}
 					break

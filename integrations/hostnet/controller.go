@@ -227,6 +227,10 @@ func (c *Controller) deleteIntent() error {
 }
 
 func (p Policy) plan(cfg tunnel.Configuration) (Plan, error) {
+	// Applying only the enclosing route could capture an excluded destination.
+	if len(cfg.ExcludedRoutes()) != 0 || cfg.BlockOutsideDNS || cfg.Redirect != (tunnel.Redirect{}) {
+		return Plan{}, ErrPolicy
+	}
 	plan := Plan{Link: p.Link, Table: p.Table}
 	for _, addr := range []netip.Prefix{cfg.IPv4, cfg.IPv6} {
 		if addr.IsValid() {

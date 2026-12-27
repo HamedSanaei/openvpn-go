@@ -107,6 +107,7 @@ func TestRouteNoPull(t *testing.T) {
 	cfg, dns := p.Tunnel, p.Tunnel.DNS()
 	if !cfg.IPv4.IsValid() || !cfg.IPv6.IsValid() || !cfg.BlockIPv6 || cfg.MTU != 1380 ||
 		cfg.GatewayIPv4.IsValid() || cfg.GatewayIPv6.IsValid() || len(cfg.Routes()) != 0 || p.haveRouteMetric ||
+		cfg.Redirect.Mode != "" || cfg.BlockOutsideDNS || len(cfg.ExcludedRoutes()) != 0 ||
 		len(dns.Servers) != 0 || len(dns.SearchDomains) != 0 || dns.Domain != "" {
 		t.Fatal("route-nopull changed address policy or published route/DNS data")
 	}

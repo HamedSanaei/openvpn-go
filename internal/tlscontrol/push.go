@@ -55,6 +55,7 @@ type pushState struct {
 	policy                tunnel.PushPolicy
 	ipv4, ipv4Param       netip.Addr
 	routes                []tunnel.Route
+	excluded              []tunnel.ExcludedRoute
 	dns                   tunnel.DNSConfig
 	legacyDNS             []netip.AddrPort
 	modernSearch          []string
