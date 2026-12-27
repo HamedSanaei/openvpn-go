@@ -62,6 +62,12 @@ host is unavailable, but still requires the pinned archive SHA-256 and verified
 release signature (or an explicitly supplied key file for the pinned key
 fingerprint).
 
+The [managed lifecycle tests](../integrations/sessions/lifecycle_test.go)
+for [#254](https://github.com/HamedSanaei/openvpn-go/issues/254) use the
+project's synthetic test PKI, packet pipes, native TCP loopback peer and
+scripted dialers. The implementation and tests are project-authored under
+MIT. Run `go test -race ./integrations/sessions ./integrations/platform`.
+
 Protocol citations identify interoperable behavior. Keep upstream code,
 expressive text, and tests out of project code and fixtures unless a
 separate compatibility and rights review explicitly authorizes reuse.

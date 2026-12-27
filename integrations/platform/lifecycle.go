@@ -51,23 +51,11 @@ func Run(ctx context.Context, manager *sessions.Manager, id string, config clien
 				}
 				lease.Stop()
 				previous, _ = lease.Wait(context.Background())
-				if err := ctx.Err(); err != nil || !canReadmit(previous) {
+				if err := ctx.Err(); err != nil || !previous.CanReadmit() {
 					return previous, err
 				}
 				restart = true
 			}
 		}
-	}
-}
-
-func canReadmit(status sessions.Status) bool {
-	if status.Cleanup.DeviceFailed || status.Cleanup.ClientFailed {
-		return false
-	}
-	switch status.Code {
-	case client.CodeCanceled, client.CodeNetwork, client.CodeTimeout, client.CodePeerRestart:
-		return true
-	default:
-		return false
 	}
 }
