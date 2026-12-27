@@ -90,6 +90,7 @@ type Server struct {
 	mtu             int
 	sessionQueue    int
 	dataCiphers     []string
+	replayPolicy    ReplayPolicy
 	listener        net.Listener
 	socket          net.PacketConn
 	closeOnce       sync.Once
@@ -122,6 +123,8 @@ type Server struct {
 	writeDeadline    time.Duration
 	candidateTimeout time.Duration
 	rekeyInterval    time.Duration
+	rekeyBytes       uint64
+	rekeyPackets     uint64
 
 	// Optional package-private test synchronization hooks.
 	candidateDone func(error)
@@ -157,6 +160,9 @@ func NewUDP(cfg Config, socket net.PacketConn) (*Server, error) {
 }
 
 func newServer(cfg Config, network string) (*Server, error) {
+	if !data.ValidReplayPolicy(cfg.ReplayPolicy) {
+		return nil, ErrConfig
+	}
 	if cfg.AllowUDPFloat && network != "udp" {
 		return nil, ErrConfig
 	}
@@ -284,6 +290,7 @@ func newServer(cfg Config, network string) (*Server, error) {
 		mtu:              mtu,
 		sessionQueue:     sessionQueue,
 		dataCiphers:      dataCiphers,
+		replayPolicy:     cfg.ReplayPolicy,
 		sessions:         make(map[uint64]*serverSession, min(maxSessions, 16)),
 		byPeerID:         make(map[uint32]*serverSession, min(maxSessions, 16)),
 		byIP:             make(map[netip.Addr]*serverSession, min(maxSessions*2, 16)),
@@ -294,6 +301,8 @@ func newServer(cfg Config, network string) (*Server, error) {
 		writeDeadline:    defaultWriteDeadline,
 		candidateTimeout: handshakeTimeout,
 		rekeyInterval:    rekeyInterval,
+		rekeyBytes:       cfg.RekeyBytes,
+		rekeyPackets:     cfg.RekeyPackets,
 	}, nil
 }
 

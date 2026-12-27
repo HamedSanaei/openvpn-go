@@ -104,6 +104,20 @@ func TestCapabilityProfileImports(t *testing.T) {
 	}
 }
 
+func TestExcludedLegacyCiphers(t *testing.T) {
+	for _, name := range []string{
+		"BF-CBC", "DES-CBC", "DES-EDE3-CBC", "AES-256-CFB", "AES-256-OFB", "CAMELLIA-256-CBC",
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, opts := range []Options{{}, {AllowCompatHints: true}} {
+				assertFailure(t, testProfile+"cipher "+name+"\n", opts, CodeUnsupported, "cipher", 4)
+				assertFailure(t, testProfile+"data-ciphers AES-256-GCM:"+name+"\n", opts, CodeUnsupported, "data-ciphers", 4)
+			}
+			assertFailure(t, testProfile+"data-ciphers-fallback "+name+"\n", Options{ClassicKM2: true}, CodeUnsupported, "data-ciphers-fallback", 4)
+		})
+	}
+}
+
 func TestCapabilityPolicyRejectsUnsafeProfiles(t *testing.T) {
 	const base = "client\ndev tun\n"
 	const fragments = "fragment 1300\ncomp-lzo no\nremote-cert-tls server\nverify-x509-name example name-prefix\nauth-user-pass\n"
@@ -116,6 +130,20 @@ func TestCapabilityPolicyRejectsUnsafeProfiles(t *testing.T) {
 		opts                  Options
 		code                  Code
 	}{
+		{"strict LZO", "compress lzo\n", "compress", Options{}, CodeUnsupported},
+		{"strict LZ4", "compress lz4\n", "compress", Options{}, CodeUnsupported},
+		{"strict LZ4 v2", "compress lz4-v2\n", "compress", Options{}, CodeUnsupported},
+		{"strict adaptive", "comp-lzo adaptive\n", "comp-lzo", Options{}, CodeUnsupported},
+		{"strict active LZO", "comp-lzo yes\n", "comp-lzo", Options{}, CodeUnsupported},
+		{"allow compression", "allow-compression yes\n", "allow-compression", Options{}, CodeUnsupported},
+		{"TLS 1.0 minimum", "tls-version-min 1.0\n", "tls-version-min", Options{}, CodeUnsupported},
+		{"TLS 1.1 minimum", "tls-version-min 1.1 or-highest\n", "tls-version-min", Options{}, CodeUnsupported},
+		{"TLS 1.0 maximum", "tls-version-max 1.0\n", "tls-version-max", Options{}, CodeUnsupported},
+		{"TLS 1.1 maximum", "tls-version-max 1.1\n", "tls-version-max", Options{}, CodeUnsupported},
+		{"insecure certificate profile", "tls-cert-profile insecure\n", "tls-cert-profile", Options{}, CodeUnsupported},
+		{"disable certificate verification", "verify-client-cert none\n", "verify-client-cert", Options{}, CodeUnsupported},
+		{"legacy certificate hash", "verify-hash secret-value\n", "verify-hash", Options{}, CodeUnsupported},
+		{"MD5 with hints", "auth md5\n", "auth", compat, CodeUnsupported},
 		{"active LZO", "comp-lzo yes\n", "comp-lzo", compat, CodeValue},
 		{"adaptive LZO", "comp-lzo adaptive\n", "comp-lzo", compat, CodeValue},
 		{"bare LZO", "comp-lzo\n", "comp-lzo", compat, CodeSyntax},

@@ -43,6 +43,71 @@ type testTunnelCleanupError struct{ error }
 
 func (testTunnelCleanupError) TunnelCleanupFailed() bool { return true }
 
+func TestRunConfiguredRetainsPeerRejectionAcrossRollback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, peer := testkit.PacketPipe(1, 64)
+		defer peer.Close()
+		c := retryClient(t, fallbackEndpoints[:1], RetryPolicy{},
+			testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) { return local, nil }))
+		c.handshakes[0] = func(_ context.Context, _ Endpoint, raw transport.PacketConn) (tunnel.PacketConn, error) {
+			link := &failedReader{PacketConn: raw, cause: tlscontrol.ErrAuth}
+			return metadataLink{PacketConn: link, done: make(chan struct{})}, nil
+		}
+		if err := c.Connect(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		device, app := testkit.PacketPipe(1, 64)
+		defer app.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		err := c.RunConfigured(ctx, device, func(context.Context, TunnelGeneration) (func(), error) {
+			return cancel, nil
+		})
+		assertCode(t, err, CodeAuthentication)
+		if c.Stats().LastError != CodeAuthentication {
+			t.Fatalf("lost peer rejection in stats: %+v", c.Stats())
+		}
+	})
+}
+
+func TestRunConfiguredRetainsRejectionDuringWorkerShutdown(t *testing.T) {
+	for _, tc := range []struct {
+		peer, device error
+		want         ErrorCode
+	}{
+		{tlscontrol.ErrAuth, context.Canceled, CodeAuthentication},
+		{tlscontrol.ErrNegotiation, errors.New("device failure"), CodeTunnel},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			local, peer := testkit.PacketPipe(1, 64)
+			defer peer.Close()
+			c := retryClient(t, fallbackEndpoints[:1], RetryPolicy{},
+				testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) { return local, nil }))
+			reading := make(chan struct{})
+			c.handshakes[0] = func(_ context.Context, _ Endpoint, raw transport.PacketConn) (tunnel.PacketConn, error) {
+				link := failingForwardConn{PacketConn: raw, read: func(context.Context) (int, error) {
+					<-reading
+					return 0, tc.peer
+				}}
+				return metadataLink{PacketConn: link, done: make(chan struct{})}, nil
+			}
+			if err := c.Connect(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			device := failingForwardConn{read: func(child context.Context) (int, error) {
+				close(reading)
+				<-child.Done()
+				cancel()
+				return 0, tc.device
+			}}
+			err := c.RunConfigured(ctx, device, func(context.Context, TunnelGeneration) (func(), error) { return nil, nil })
+			assertCode(t, err, tc.want)
+		})
+	}
+}
+
 func TestRunConfiguredRetainsCleanupAfterCancellation(t *testing.T) {
 	local, remote := testkit.PacketPipe(1, 64)
 	defer remote.Close()

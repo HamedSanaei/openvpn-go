@@ -44,6 +44,38 @@ and teardown have finished. `Stop` requests cancellation and `Wait`
 joins cleanup. Session identifiers are operator labels and must be
 chosen without credentials or host names.
 
+Use `lease.WaitReady(ctx)` after admission to wait for an authenticated
+generation whose tunnel setup succeeded. A lease without a configurator
+becomes ready when the client enters forwarding. A disconnect invalidates
+readiness. During automatic recovery a new wait follows the next generation.
+This is a snapshot and the connection can drop immediately afterward.
+Canceling a wait affects only that caller. If startup fails or the lease
+ends, waiters receive a redacted `*client.Error` after cleanup. Use
+`lease.Wait(ctx)` for the complete status.
+
+For a network change, call `manager.Restart(ctx, lease, config, open)`
+on the current lease. Supply configuration and a factory again so the
+manager need not retain credentials for a future restart. Exactly one
+restart can claim the handle. A stale or stopping lease returns
+`sessions.ErrInactive`. A pre-canceled context leaves the lease alone.
+Once accepted, restart stops the old lease permanently. If the context
+expires during cleanup the manager finishes teardown without starting a
+replacement. The old handle remains usable for `Wait` and `Status`.
+
+After clean cancellation or a recoverable transport outcome, restart
+requests fresh admission with the same ID and adapter reservation.
+Terminal outcomes and cleanup failures block readmission. Admission
+can fail if another caller claimed the ID or quota, validation fails or
+the manager closed. On success, the restart context owns the new lease.
+Call `WaitReady` on the returned handle. Keep blocking waits and restart
+outside device, configuration and rollback callbacks.
+
+The native bridge already joins the old lease on network change. It
+shares the same readmission policy and stops on revocation. The current
+adapters have no use for retaining a suspended session or resuming its
+keys, so the API omits `Suspend` and `Resume`. For a longer pause, use
+`Stop`, join cleanup with `Wait` and request a fresh lease when appropriate.
+
 `sessions.New` retains the 64-lease limit. Use `sessions.NewWithResources`
 to configure a higher limit with an explicit aggregate packet-buffer
 estimate and optional file-descriptor budget. Each reservation includes
