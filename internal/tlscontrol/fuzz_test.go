@@ -5,6 +5,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"unicode/utf8"
 )
 
 func FuzzControlPush(f *testing.F) {
@@ -76,6 +77,11 @@ func FuzzControlPush(f *testing.F) {
 					t.Fatal("authentication failure exposed peer text")
 				}
 				if failure, ok := err.(*AuthFailure); ok {
+					if len(message) > maxKeyString || !utf8.Valid(message) ||
+						bytes.HasPrefix(message, []byte("AUTH_FAILED,TEMP[")) && failure.Temp == nil ||
+						bytes.HasPrefix(message, []byte("AUTH_FAILED,CRV1:")) && failure.Challenge == nil {
+						t.Fatal("malformed response became retryable")
+					}
 					if failure.Challenge != nil {
 						c := failure.Challenge
 						if len(c.Prompt) == 0 || len(c.Prompt) > maxChallengeText ||

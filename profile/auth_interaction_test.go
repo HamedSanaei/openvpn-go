@@ -89,11 +89,16 @@ func TestStaticChallengeAndAuthRetryProfilePolicy(t *testing.T) {
 		{"empty-prompt", "auth-user-pass\nstatic-challenge \"\" 0\n", "static-challenge", CodeValue, 5},
 		{"oversized-prompt", "auth-user-pass\nstatic-challenge \"" + strings.Repeat("p", 1001) + "\" 0\n", "static-challenge", CodeValue, 5},
 		{"duplicate-static", "auth-user-pass\nstatic-challenge \"One\" 0\nstatic-challenge \"Two\" 0\n", "static-challenge", CodeConflict, 6},
+		{"no-cache-retry", "auth-user-pass\nauth-nocache\nauth-retry nointeract\n", "auth-nocache", CodeConflict, 5},
 		{"duplicate-retry", "auth-user-pass\nauth-retry interact\nauth-retry nointeract\n", "auth-retry", CodeConflict, 6},
 		{"bad-retry", "auth-user-pass\nauth-retry sometimes\n", "auth-retry", CodeValue, 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := options
+			if tc.name == "no-cache-retry" {
+				opts.Credentials = nil
+				opts.Authentication.Credentials = func(context.Context) (client.Credentials, error) { return *creds, nil }
+			}
 			if tc.name == "missing-callback" {
 				opts.Authentication.Challenge = nil
 			}

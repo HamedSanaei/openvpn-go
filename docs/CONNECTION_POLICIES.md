@@ -75,7 +75,10 @@ parsed with bounded UTF-8/base64/field checks and challenge text may contain
 colons. A subsequent verified connection sends
 `CRV1::<state>::<response>` with the decoded username, while retaining the
 challenge state only for that authentication sequence and authenticated peer.
-Challenges are single-use and repeated/stale state identifiers are rejected.
+Challenges are single-use. A local five-minute maximum from receipt applies
+across handoff, backoff, dial and callback completion. The client checks it
+before accepting the challenge and returning an answer. A shorter caller or
+handshake deadline still applies. This is a local limit, not a wire timeout.
 
 `RetryPolicy.AuthRetry` controls peer `AUTH_FAILED` handling. The zero-value
 `AuthRetryNone` remains terminal. `AuthRetryInteract` permits bounded retries
@@ -87,7 +90,14 @@ finite auth-retry and challenge-prompt budgets (up to four), even with
 `AUTH_FAILED,TEMP[backoff N,advance no|addr|remote]: ...` honor the server
 minimum backoff without shortening it, reject hints exceeding the configured
 `MaxBackoff`, and use the existing candidate/endpoint order for address or
-remote advancement. TLS identity, certificate, cryptographic policy,
+remote advancement. A same-address retry uses only the last numeric peer.
+When a custom dialer hides the destination and no explicit resolver supplied a
+numeric candidate, the client declines that retry. A different address also
+discards cached callback credentials and static OTP responses. This client
+uses the current address by default for TEMP, advances within the current
+remote for addr and advances to the next configured remote for remote.
+SESSION clears cached credentials. Unattended mode stops if fresh interaction
+would be required. See the [AUTH_FAILED wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#name-auth_failed). TLS identity, certificate, cryptographic policy,
 malformed negotiation, cancellation and transport failures are never classified
 as retryable authentication failures. Attempt reports and events retain only
 redacted codes and delays; peer reasons, prompts, credentials, tokens and

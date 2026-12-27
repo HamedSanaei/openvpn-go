@@ -55,6 +55,7 @@ type operation struct {
 }
 
 type connection struct {
+	candidate       candidateCursor
 	link            tunnel.PacketConn
 	index, position int
 	generation      uint64
@@ -168,7 +169,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Unlock()
 	defer c.finish(attempt, &c.attempt)
 
-	_, err := c.establish(ctx, 0, false, "", nil)
+	_, err := c.establish(ctx, 0, false, "", nil, candidateCursor{})
 	return err
 }
 
@@ -222,7 +223,14 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 		dialDeadline = pollDeadline
 	}
 	dialCtx, cancelDial := context.WithDeadline(ctx, dialDeadline)
+	previous := cursor.peer
 	conn, network, err := c.connectSocket(dialCtx, endpoint, cursor)
+	if err == nil && (!previous.IsValid() || cursor.peer != previous) {
+		// Only this peer may reuse credentials acquired on its verified link.
+		if retry, ok := ctx.Value(authRetryContextKey{}).(*tlscontrol.AuthRetryState); ok {
+			retry.ClearCredentials()
+		}
+	}
 	_, cleanupFailed := errors.AsType[attemptCleanupFailure](err)
 	stage := StageDial
 	if errors.Is(err, errResolution) {

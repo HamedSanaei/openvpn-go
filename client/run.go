@@ -84,7 +84,7 @@ func (c *Client) RunConfigured(ctx context.Context, device tunnel.PacketConn, co
 
 	if active == nil {
 		var err error
-		active, err = c.recoverSession(runCtx, handoff.position, handoff.result)
+		active, err = c.recoverSession(runCtx, handoff.position, handoff.candidate, handoff.result)
 		if err != nil {
 			return err
 		}
@@ -104,7 +104,7 @@ func (c *Client) RunConfigured(ctx context.Context, device tunnel.PacketConn, co
 			return stopped
 		}
 		var err error
-		active, err = c.recoverSession(runCtx, active.position, result)
+		active, err = c.recoverSession(runCtx, active.position, active.candidate, result)
 		if err != nil {
 			return err
 		}
@@ -112,11 +112,12 @@ func (c *Client) RunConfigured(ctx context.Context, device tunnel.PacketConn, co
 }
 
 type runHandoff struct {
-	position int
-	result   forwardingError
+	candidate candidateCursor
+	position  int
+	result    forwardingError
 }
 
-func (c *Client) recoverSession(ctx context.Context, position int, result forwardingError) (*connection, error) {
+func (c *Client) recoverSession(ctx context.Context, position int, candidate candidateCursor, result forwardingError) (*connection, error) {
 	if !result.fromSession || c.config.Retry.DisableReconnect {
 		return nil, result.err
 	}
@@ -125,7 +126,7 @@ func (c *Client) recoverSession(ctx context.Context, position int, result forwar
 		if failure == nil || c.config.Retry.AuthRetry == AuthRetryNone {
 			return nil, result.err
 		}
-		return c.establish(ctx, position, true, CodeAuthentication, failure)
+		return c.establish(ctx, position, true, CodeAuthentication, failure, candidate)
 	}
 	if !canRecover(result.err.Code) {
 		return nil, result.err
@@ -134,7 +135,7 @@ func (c *Client) recoverSession(ctx context.Context, position int, result forwar
 	if result.sameEndpoint || result.err.Code == CodeCapacity {
 		next = position
 	}
-	return c.establish(ctx, next, true, result.err.Code, nil)
+	return c.establish(ctx, next, true, result.err.Code, nil, candidateCursor{})
 }
 
 func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn, active *connection, configure TunnelConfigurer, inbound, outbound []byte) forwardingError {

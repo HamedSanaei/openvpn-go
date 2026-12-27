@@ -281,6 +281,9 @@ func (p *parser) read(remaining []byte, report *Report) error {
 			return err
 		}
 	}
+	if p.noCache.line != 0 && p.auth != nil && p.cfg.Retry.AuthRetry == client.AuthRetryNoInteract {
+		return report.reject(p.noCache.diagnostic(CodeConflict))
+	}
 	if p.staticChallengeLoc.line != 0 && p.auth == nil {
 		return report.reject(p.staticChallengeLoc.diagnostic(CodeConflict))
 	}
