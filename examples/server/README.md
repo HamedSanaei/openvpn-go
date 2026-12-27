@@ -48,7 +48,11 @@ sudo unshare --net --mount --propagation private bash -c '
     -cert ./test-server.crt -key ./test-server.key -ca ./test-ca.crt \
     -gateway 10.49.0.1/24 -gateway6 fd49::1/64 -tun ovpn-test0 -mtu 1500 &
   pid=$!
-  trap '''kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true''' EXIT
+  cleanup() {
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  }
+  trap cleanup EXIT
   ready=0
   for _ in $(seq 1 50); do
     kill -0 "$pid" 2>/dev/null || { echo "example server exited" >&2; exit 1; }
