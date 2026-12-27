@@ -69,7 +69,7 @@ external test tools. [Interop test guide](tests/interop/README.md)
 
 ## Production deployment target
 
-OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. An experimental bounded server package implements slices A02–A10 for evaluation only; production server qualification and the remaining optional network/panel adapter milestones (#240–#241 and release gates) remain separate. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
+OpenVPN-Go is intended to run **on servers as a long-lived VPN client engine**, embedded in server-side services such as 3x-ui and Xray gateways. An experimental bounded server package implements slices A02–A12 for evaluation only; the optional Linux TUN adapter (`integrations/tun`) and embedding contract are documented separately, while production server capacity and release qualification remain open. A production host may keep many outbound VPN sessions active at once and carry sustained, high-rate traffic through them.
 
 That makes performance and operational stability product requirements, not optional polish. The design and release gates prioritize bounded memory and queues, low allocation rates, predictable CPU cost, packet throughput and latency, session fairness, and safe cancellation, reconnect, and rekey behavior under sustained load. High-concurrency and long-duration readiness must be demonstrated on independent client/peer hosts; loopback or same-host benchmarks are development evidence only.
 
@@ -99,7 +99,7 @@ The project does **not** claim a production capacity number until the 24h/72h so
 
 ## Explicit non-goals for the first release
 
-- Production server release qualification. The `server` package currently implements the experimental bounded A02–A10 server slices: TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook, opt-in authenticated UDP outer source-endpoint migration (`AllowUDPFloat`, default disabled) for established DATA_V2 sessions, and a panic-safe exactly-once final accounting callback. Classic key method 2, DATA_V1, compression, epoch, client-side server-endpoint migration, TCP/multipath migration, continuous CRL reloading, an embedded database/panel policy, host route/DNS application and production capacity qualification remain separate roadmap work (remaining server adapters #240–#241).
+- Production server release qualification. The `server` package currently implements the experimental bounded A02–A12 server slices (including the optional Linux TUN adapter and isolated qualification harness): TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook, opt-in authenticated UDP outer source-endpoint migration (`AllowUDPFloat`, default disabled) for established DATA_V2 sessions, and a panic-safe exactly-once final accounting callback. Classic key method 2, DATA_V1, compression, epoch, client-side server-endpoint migration, TCP/multipath migration, continuous CRL reloading, an embedded database/panel policy, host route/DNS/NAT provisioning and production capacity qualification remain separate roadmap work. The optional Linux TUN adapter and isolated native-server qualification harness are integration/evidence layers only; they do not add panel or database responsibilities to the SDK.
 - TAP / layer-2 bridging.
 - Legacy compression.
 - Weak or obsolete non-AEAD data ciphers.
@@ -175,8 +175,10 @@ interface connects to the local packet source and sink.
 - tunnel/: packet-oriented tunnel interfaces.
 - internal/: protocol, control/data channels, cryptography, sessions and failover.
 - integrations/xray/: Linux egress adapter and 3x-ui configuration example.
+- integrations/tun/: optional Linux Layer 3 TUN `tunnel.PacketConn` adapter; no host network configuration.
 - integrations/netstack/: [optional unprivileged TCP, UDP and DNS adapter](integrations/netstack/README.md) in a separate Go module.
 - integrations/: [TCP proxies, session leases, host network policy and platform bridge](docs/INTEGRATIONS.md).
+- examples/server/: runnable certificate-only native server embedding using the optional TUN adapter.
 - tests/interop/: real OpenVPN interoperability scenarios.
 - docs/: requirements, architecture, security, clean-room process and roadmap.
 
@@ -377,6 +379,29 @@ blocking or reentrant `Server.Close`/lifecycle calls, retain internal server
 references, or treat callback invocation as a durable commit. Persistence,
 idempotency, retries and quota/expiry decisions belong to the caller.
 [Server configuration and API contract](server/doc.go)
+
+The optional Linux Layer 3 TUN adapter lives in `integrations/tun` and
+implements `tunnel.PacketConn` with fresh nonpersistent exclusive creation,
+bounded packet buffers, context-cancelable nonblocking I/O and race-safe
+close/rollback. It never configures host addresses, routes, DNS, forwarding,
+NAT or firewall; those remain application-owned. A runnable certificate-only
+embedding example is in [`examples/server`](examples/server/README.md), and
+the application embedding/accounting/lifecycle contract is documented in
+[`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md#embedding-the-native-openvpn-server-in-a-management-panel).
+
+```sh
+go run ./examples/server \
+  -network udp -listen 127.0.0.1:1194 \
+  -cert ./server.crt -key ./server.key -ca ./ca.crt \
+  -gateway 10.49.0.1/24 -tun ovpn-test0 -mtu 1500
+```
+
+The `server` package remains experimental; A11/A12 adapter and qualification
+evidence are scoped to the recorded tests and do not claim production capacity
+or complete OpenVPN compatibility. Privileged real-TUN/real-adapter tests
+require explicit `OPENVPN_TUN_TEST=1` or `OPENVPN_ADAPTER_TEST=1` inside a
+disposable private network and mount namespace (opt-in is not isolation by
+itself).
 
 ## Build checks
 

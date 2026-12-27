@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Optional environment overrides for restricted networks:
+#   OPENVPN_RELEASE_BASE     base URL containing openvpn-$version.tar.gz(.asc)
+#   OPENVPN_RELEASE_KEY_FILE local OpenPGP public key file for the pinned
+#                            OpenVPN release-key fingerprint
 if [ "$#" -ne 2 ]; then
     echo "Usage: build-peer.sh version work-directory" >&2
     exit 2
@@ -17,13 +21,25 @@ esac
 mkdir -p -- "$2"
 cd -- "$2"
 archive="openvpn-$version.tar.gz"
-curl -fsSL --retry 3 --max-time 60 "https://build.openvpn.net/downloads/releases/$archive" -o "$archive"
+release_base="${OPENVPN_RELEASE_BASE:-https://build.openvpn.net/downloads/releases}"
+fetch_release() {
+    local name=$1 target=$2
+    if ! curl -fsSL --connect-timeout 10 --retry 2 --max-time 60 "$release_base/$name" -o "$target"; then
+        rm -f -- "$target"
+        curl -fsSL --retry 3 --max-time 120 "https://github.com/OpenVPN/openvpn/releases/download/v$version/$name" -o "$target"
+    fi
+}
+fetch_release "$archive" "$archive"
 printf '%s  %s\n' "$checksum" "$archive" | sha256sum -c >&2
 fingerprint=F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7
 keydir="$(mktemp -d)"
 trap 'rm -rf -- "$keydir"' EXIT
-curl -fsSL --retry 3 --max-time 60 "https://keys.openpgp.org/vks/v1/by-fingerprint/$fingerprint" -o "$keydir/key.asc"
-curl -fsSL --retry 3 --max-time 60 "https://build.openvpn.net/downloads/releases/$archive.asc" -o "$keydir/archive.asc"
+if [ -n "${OPENVPN_RELEASE_KEY_FILE:-}" ]; then
+    cp -- "$OPENVPN_RELEASE_KEY_FILE" "$keydir/key.asc"
+else
+    curl -fsSL --retry 3 --max-time 60 "https://keys.openpgp.org/vks/v1/by-fingerprint/$fingerprint" -o "$keydir/key.asc"
+fi
+fetch_release "$archive.asc" "$keydir/archive.asc"
 gpg --batch --homedir "$keydir" --import "$keydir/key.asc" >&2
 gpg --batch --homedir "$keydir" --export "$fingerprint" > "$keydir/trusted.gpg"
 test -s "$keydir/trusted.gpg"

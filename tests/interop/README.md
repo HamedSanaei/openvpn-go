@@ -38,12 +38,89 @@ sudo OPENVPN_INTEROP_BIN="$OPENVPN_INTEROP_BIN" OPENVPN_INTEROP_VERSION="$OPENVP
 
 Build a peer with `bash tests/interop/build-peer.sh VERSION BUILD_DIRECTORY`.
 The script verifies the release archive's SHA-256 and detached signature.
-Use `OPENVPN_INTEROP_VERSION=2.7.9` and its matching executable to include
-the epoch negotiation policy cases.
+If the canonical OpenVPN download host is unreachable, it falls back to the
+official OpenVPN GitHub release asset for the same tag and still requires the
+same pinned SHA-256 and OpenPGP signature. `OPENVPN_RELEASE_BASE` and
+`OPENVPN_RELEASE_KEY_FILE` can point to an alternate mirror/key copy under
+those same checks. Use `OPENVPN_INTEROP_VERSION=2.7.9` and its matching
+executable to include the epoch negotiation policy cases.
 
 The build and observed results are in the
 [compatibility matrix](../../docs/COMPATIBILITY_MATRIX.md#evidence-records).
 The ordinary unit suite runs without a server.
+
+## A11/A12 native server and real adapter qualification
+
+The optional Linux TUN adapter is tested without privileges using packet
+boundaries, cancellation, close and concurrency fixtures. The privileged
+real-TUN test is opt-in:
+
+```sh
+unshare -Urnm sh -c '
+  mount --make-rprivate / &&
+  mount -t tmpfs tmpfs /run && mkdir -p /run/netns &&
+  ip link set lo up &&
+  OPENVPN_TUN_TEST=1 go test -v -count=1 ./integrations/tun'
+```
+
+The real official-client-to-Go-server adapter test is
+`TestNativeServerOpenVPNAdapter`; `TestNativeServerGoClientRealAdapter`
+exercises real `integrations/tun.Device` adapters on both server and client;
+`TestNativeServerExampleExecutableAdapter` builds and runs the actual
+`examples/server` executable through the real adapter. All three require an
+explicit lab opt-in `OPENVPN_ADAPTER_TEST=1` in addition to root/CAP_NET_ADMIN,
+`/dev/net/tun`, `iproute2`, and an isolated disposable network **and mount**
+namespace. Opt-in is a warning/contract gate, not isolation by itself: never
+run them in a production or shared host network/mount namespace. They use only
+test-created resources, short unique names, a sentinel route/loopback check,
+and observed cleanup checks.
+
+Build and run them from an isolated namespace with private mount propagation
+and a writable private `/run/netns` (using an existing documented `unshare`
+pattern):
+
+```sh
+export OPENVPN_INTEROP_BIN=/absolute/path/to/openvpn-2.6.23
+export OPENVPN_INTEROP_VERSION=2.6.23
+sha256sum "$OPENVPN_INTEROP_BIN"
+"$OPENVPN_INTEROP_BIN" --version
+go mod download
+sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" \
+  OPENVPN_ADAPTER_TEST=1 \
+  OPENVPN_INTEROP_BIN="$OPENVPN_INTEROP_BIN" OPENVPN_INTEROP_VERSION="$OPENVPN_INTEROP_VERSION" \
+  unshare --net --mount --propagation private bash -c '
+    mount --make-rprivate / &&
+    mount -t tmpfs tmpfs /run && mkdir -p /run/netns &&
+    ip link set lo up &&
+    exec go test -v -race -count=1 -timeout=15m \
+      -run "^TestNativeServerOpenVPNAdapter$|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestNativeServerOpenVPNUDPFloat$" ./tests/interop'
+```
+
+The full qualification selector is:
+
+```sh
+go test -list 'Test' ./tests/interop
+sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" \
+  OPENVPN_ADAPTER_TEST=1 \
+  OPENVPN_INTEROP_BIN="$OPENVPN_INTEROP_BIN" OPENVPN_INTEROP_VERSION="$OPENVPN_INTEROP_VERSION" \
+  unshare --net --mount --propagation private bash -c '
+    mount --make-rprivate / &&
+    mount -t tmpfs tmpfs /run && mkdir -p /run/netns &&
+    ip link set lo up &&
+    exec go test -v -race -count=1 -timeout=15m \
+      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$" ./tests/interop'
+```
+
+Repeat with the pinned 2.7.9 executable and `OPENVPN_INTEROP_VERSION=2.7.9`.
+As an unprivileged user with user namespaces, the same private `netns` mount
+setup can be entered with `unshare -Urnm` before running the test binary, for
+example after `mount --make-rprivate / && mount -t tmpfs tmpfs /run && mkdir -p
+/run/netns && ip link set lo up`. Legacy 2.4.12/2.5.11 executables remain
+explicitly unavailable/SKIP where not installed; do not substitute an
+unpinned peer. Capture the exact commit, timestamps, Go/kernel versions,
+peer digests, test names/subtests, PASS/FAIL/SKIP status and cleanup result in
+the compatibility matrix. A zero-match `-run` is not a passing qualification;
+a skipped privileged suite is never counted as a PASS.
 
 ## Compare OpenVPN 3 Core with OpenVPN Go
 

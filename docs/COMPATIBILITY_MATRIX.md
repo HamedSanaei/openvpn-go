@@ -36,7 +36,11 @@ ciphers, TAP, DCO, dynamic control wrapping, epoch data
 formats, client-side server-endpoint floating, and Access Server or other
 OpenVPN releases without recorded results. Opt-in server-side UDP source
 floating (A10) is covered by its own focused section and official-peer tests
-below rather than this IPv4 matrix.
+below rather than this IPv4 matrix. The optional Linux TUN server adapter,
+embedding contract and isolated qualification evidence (A11–A12) are scoped
+to the native server section and
+[evidence report](evidence/a11-a12-server-adapter-2026-12-26.md); production
+server qualification is not claimed.
 IPv6 transport and IPv6 tunnel traffic are focused tests, independent of the
 IPv4 matrix. [Project scope](REQUIREMENTS.md)
 
@@ -166,12 +170,12 @@ support; inner IPv6 was not qualified on this lab.
 This is scoped qualification, not full Access Server certification.
 [Detailed evidence, reproduction and remaining modes](ACCESS_SERVER.md).
 
-## Experimental native server slices (A02–A10)
+## Experimental native server slices (A02–A12)
 
 The `server` package provides a bounded, multi-client TLS-mode OpenVPN server
 over a caller-owned TCP listener or UDP socket (experimental; production
-qualification and the remaining optional adapter slices #240–#241 remain
-separate).
+qualification and the optional adapter/embedding and reproducibility
+layers described below remain scoped to the recorded evidence).
 
 **Deliberate lifecycle evolution from A02/A03 to A04–A06:**
 - `Server.Start` now runs persistently until parent `ctx` cancellation,
@@ -451,10 +455,10 @@ without CGO and 20 times under `-race`; all passed.
 
 The test profiles use `--disable-dco`, `--ifconfig-noexec`, `--route-noexec`
 with disposable TUN addresses configured from parsed, verified `PUSH_REPLY`
-assignments; server epoch framing, client-side/TCP/multipath migration, the
-optional network adapter/integration contract (#240), the server
-interoperability qualification matrix (#241) and production server
-qualification remain outside this slice. A skipped run is not evidence of
+assignments. A11/A12 (the optional Linux adapter/embedding contract and
+server interoperability qualification matrix) are delivered separately below;
+server epoch framing, client-side/TCP/multipath migration and production server
+qualification remain outside those slices. A skipped run is not evidence of
 interoperability.
 
 `TestNativeServerOpenVPNUDPFloat` drives the same stock OpenVPN client process
@@ -481,6 +485,44 @@ across 9/9 suites plus 170/170 outbound leaf cases), 255 PASS log lines,
 top-level suites plus 1 version-gated `TestCommunity27EpochPolicy` SKIP
 (66/66 inbound leaf cases across 9/9 suites plus 168/168 applicable outbound
 leaf cases), 252 PASS log lines, 0 FAIL, 1 SKIP, package 122.861s (125s wall).
+
+### A11–A12 optional adapter and qualification status
+
+The native server remains experimental. The statuses below distinguish
+executed evidence from unavailable prerequisites and out-of-scope behavior; a
+skipped, zero-match or unrun case is never counted as supported. Executed
+evidence is recorded in detail in
+[A11/A12 native server adapter and qualification](evidence/a11-a12-server-adapter-2026-12-26.md).
+
+| Area | Test / command | Status |
+|---|---|---|
+| A11 adapter validation and unsupported platforms | `TestInvalidConfig`, `TestUnsupportedPlatform` (Windows non-Linux build) | **PASS** |
+| A11 packet boundaries, MTU rejection and no retention | `TestPacketBoundariesAndNoRetention`, `TestPacketWriteResultShortWrite` | **PASS** |
+| A11 cancellation, concurrent close and rollback | `TestPacketContextCancellationAndClose`, `TestConcurrentCloseAndPacketOperations`, `TestRunRejectsInvalidTunnelAndReleasesOwnedSocket` | **PASS** |
+| A11 real privileged Linux TUN | `OPENVPN_TUN_TEST=1` `TestLinuxTUNPacketConn` in isolated private network/mount namespace | **PASS** (race 0.04s; IPv4/IPv6 create/read/write, exclusive duplicate refusal, `%` template rejection tables and unrelated-loopback preservation; no production privilege claim) |
+| A11 adapter repeat/race stress | `go test -count=30 ./integrations/tun`; `go test -race -count=20 ./integrations/tun` | **PASS** (count=30: 3.312s; race count=20: 3.585s (pinned Go 1.26.11 WSL)) |
+| A11 embedding example | `go test ./examples/server` defaults/validation/rollback plus `TestNativeServerExampleExecutableAdapter` (actual built executable through real TUN, parsed push/MTU/cipher/TLS, bidirectional echo, SIGTERM/join, TUN/listener release and cleanup) | **PASS** (UDP dual-stack executable case: 2.6.23 10.68s, 2.7.9 12.25s race) |
+| A11 official client → Go server through real TUN adapter | `TestNativeServerOpenVPNAdapter` (UDP4/TCP4/UDP6/TCP6 outer, parsed push/topology/MTU/cipher/TLS assertions, dual-stack inner echo, controlled disconnect/final snapshot) | **PASS** 4/4 subtests on Community 2.6.23 (9.85s race) and 4/4 on Community 2.7.9 (9.54s race) |
+| A11 Go client → Go server through real TUN adapters | `TestNativeServerGoClientRealAdapter` (UDP4/TCP4/UDP6/TCP6 outer × TLS 1.2/1.3, ControlInfo cipher/TLS/format assertions, IPv4/IPv6 inner echo, final `InboundQueueDrops` comparison) | **PASS** 8/8 subtests (10.27s race on the 2.6.23 run; 10.30s on 2.7.9; peer-independent) |
+| A12 official client → Go server pinned matrix | 10 `TestNativeServerOpenVPN*` suites including real adapter and `TestNativeServerOpenVPNUDPFloat` | **PASS** Community 2.6.23: 10/10 suites, 70/70 leaf scenarios; Community 2.7.9: 10/10 suites, 70/70 leaf scenarios |
+| A12 Go client → official server pinned matrix | `TestControlOpenVPN26`, `TestDataOpenVPN26`, `TestDataIPv6OpenVPN26`, `TestDataRekeyOpenVPN26`, `TestTLSAuthVariantsOpenVPN26`, `TestNegotiationPolicyOpenVPN26`, `TestNativeUDPFrameLimitInAuthenticatedMTU`, `TestCommunity27EpochPolicy` | **PASS** Community 2.6.23: 7/7 applicable suites, 168/168 leaves, `TestCommunity27EpochPolicy` version-gated **SKIP**; Community 2.7.9: 8/8 suites, 170/170 leaves |
+| A12 combined selector result | Race-enabled selector including runnable-example case, pinned peers, opt-in isolated network+mount namespace | **PASS** 2.6.23: 19 top-level pass + 1 version-gated skip, 247 leaf pass + 1 skip, 267 PASS / 0 FAIL / 1 SKIP result lines (155s wall); 2.7.9: 20 top-level pass, 249 leaf pass, 0 fail, 0 skip, 270 PASS result lines (148s wall) |
+| A10 final official UDP Float rerun | `TestNativeServerOpenVPNUDPFloat`, plain/`tls-crypt`/`tls-crypt-v2` with forced cookies on exact A11/A12 head | **PASS** 3/3 modes each: 2.6.23 18.57s race; 2.7.9 18.56s race |
+| A10 focused stress | `CGO_ENABLED=0 go test -count=30 -run '^TestUDPFloat' ./server`; `go test -race -count=20 -run '^TestUDPFloat' ./server` | **PASS** (count=30: 119s / 1650 PASS lines; race count=20: 86s / 1100 PASS lines, pinned Go 1.26.11 WSL) |
+| Go-to-Go core regression | `CGO_ENABLED=0 go build ./...`, full no-CGO/race `go test ./...`, `go vet`, architecture, six fuzz smoke targets; separate netstack module | **PASS** (pinned Go 1.26.11 WSL no-CGO server 40.622s, race server 43.286s, adapter stress 3.312/3.585s, netstack Go 1.27.4 1.010s; Windows Go 1.27.0 no-CGO full tests passed with server 46.044s) |
+| Legacy Community 2.4.12/2.5.11 | Historical distinct key-derivation/epoch peers are not installed in this lab | **SKIP / NOT RUN** (no claim; unsupported classical paths unchanged) |
+| Optional external tooling | Xray egress, OpenVPN 3 differential, external load/profile/Access Server peers require binaries or authorized lab inputs not present in the A11/A12 run | **NOT RUN / SKIP** (outside A11/A12 acceptance; not counted) |
+| TAP, client-side/TCP/multipath endpoint migration, compression, DATA_V1, persistent migration history, production capacity | — | **UNSUPPORTED** (deliberately out of scope) |
+| 3x-ui panel code or database/schema changes | Documentation-only embedding contract in [integration contract](INTEGRATIONS.md#embedding-the-native-openvpn-server-in-a-management-panel) | **UNSUPPORTED** (deliberately untouched) |
+
+The Linux adapter creates only a fresh exclusive nonpersistent Layer 3 TUN
+interface and owns only its descriptor. The embedding application owns address,
+MTU/link state, routes, DNS, NAT/forwarding, firewall, privilege provisioning
+and cleanup. Host packets supplied after an address is reused carry no
+previous-session identity; routing/NAT/conntrack remnants remain the
+application's responsibility. The SDK provides no panel database, account
+store, quota/expiry scheduler, production capacity claim, listener hot handoff
+or session restoration.
 
 ## Evidence records
 
@@ -629,3 +671,56 @@ live Community peers:
 Pure-Go userspace remains the sole supported beta backend (DCO is not shipped);
 the beta scope is a pure-Go OpenVPN TLS client library for integration and
 operational evaluation rather than full production capacity certification.
+
+### 2026-12-26 A11/A12 native server adapter and pinned-peer qualification
+
+Executed on qualification implementation/test head
+`5ed8dd81f2e3fadae37bdb68ab1cfec29fbfe7ad` (follow-up example-only commit
+`ec8eddc718c43ed859cab62e467d9d80b56f3b11` re-verified by example unit/race
+and both-peer executable smoke) on base `9e82950d63dc2e457e4e683771aacddfd2c3f5c6`
+in an isolated `unshare --net --mount --propagation private` lab with private
+`/run/netns` and explicit `OPENVPN_ADAPTER_TEST=1` / `OPENVPN_TUN_TEST=1` opt-in.
+Local verification used pinned Go 1.26.11 in WSL Ubuntu 24.04.4 for main
+build/test/race/vet/architecture/fuzz/interop runs, Windows Go 1.27.0 for the
+full no-CGO package suite, and Go 1.27.4 for the separate
+`integrations/netstack` module. Existing pinned OpenVPN binaries reported:
+2.6.23 SHA-256 `5387414f02db20870dfd1f8bfcbfc4ab498a27ca2f1c3d5b03a94110deed1481`
+and 2.7.9 SHA-256 `04816fc1b7350fdd96f3b5ac1717b46e1d346069570fd0b951563ab65aeac50c`
+(OpenSSL 3.5.5, LZO 2.10, DCO disabled). Full report, commands, per-suite
+timings and status details are in the
+[A11/A12 evidence report](evidence/a11-a12-server-adapter-2026-12-26.md).
+
+- Adapter/example checks: `integrations/tun` validation (including `%` template
+  rejection), packet boundaries, cancellation/concurrent-close and rollback
+  tests passed; real privileged `TestLinuxTUNPacketConn` passed (`0.04s` race)
+  and verified exclusive duplicate refusal, verified returned name and
+  unrelated-loopback preservation. `examples/server` validation passed and
+  `TestNativeServerExampleExecutableAdapter` (actual built executable, UDP
+  dual-stack) passed on both peers. Adapter repeat/race stress passed
+  (`count=30` 3.312s, `-race -count=20` 3.585s). Default opt-in-unset runs
+  skipped all three adapter suites with topology unchanged; missing
+  prerequisites never counted as PASS.
+- Pinned-peer race-enabled selector (official client → Go server, official
+  client → Go server real adapter, Go → Go real adapter, runnable example
+  through real adapter, and A10 UDP Float): Community 2.6.23 passed 19/19
+  applicable top-level suites and 247/247 applicable leaf scenarios, plus a
+  version-gated SKIP for `TestCommunity27EpochPolicy` (1 leaf); total 267 PASS
+  result lines, 0 FAIL, 1 SKIP (155s wall). Community 2.7.9 passed 20/20
+  top-level suites, 249/249 leaf scenarios, 270 PASS result lines, 0 FAIL,
+  0 SKIP (148s wall). Real-adapter subtests passed 4/4 per official peer
+  (9.85s on 2.6.23, 9.54s on 2.7.9, race), example executable passed (10.68s /
+  12.25s), and Go-to-Go passed 8/8 (10.27s / 10.30s race). Cleanup checks for
+  owned TUN/veth/netns and loopback/sentinel route passed.
+- Focused stress and full local checks: A10 Float `count=30` passed in 119s
+  (1650 PASS lines) and `-race -count=20` in 86s (1100 PASS lines); prior
+  A04–A10 critical race selectors passed (`ALL_REVIEW_FOCUSED_PASS`). WSL
+  pinned Go 1.26.11 no-CGO build/full tests/race/vet/architecture/fuzz passed;
+  Windows Go 1.27.0 no-CGO full package tests passed; separate
+  `integrations/netstack` passed (Go 1.27.4).
+- Legacy Community 2.4.12/2.5.11 peers were absent (explicit SKIP/NOT RUN);
+  Xray, OpenVPN 3, external load/profile and Access Server checks were outside
+  this selector and not run. TAP, client-side/TCP/multipath migration,
+  compression, DATA_V1, persistent migration history, embedded panel/database
+  policy and production capacity qualification remain unsupported/out of scope.
+  No 3x-ui or schema changes were made. These results are not production
+  certification.

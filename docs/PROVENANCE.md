@@ -47,7 +47,18 @@ and authentication concepts for certificate/password modes, topologies,
 `tls-auth`/`tls-crypt`/`tls-crypt-v2`, stateless cookies and soft-reset
 rekey behavior. They add no third-party source, runtime dependency, database
 schema or copied implementation code. Official OpenVPN executables remain
-test-only reference clients in the isolated interop harness.
+test-only reference clients in the isolated interop harness. A11/A12 add an
+independently authored Linux TUN adapter using the existing `golang.org/x/sys`
+dependency and public Linux tuntap/kernel interface facts, plus a runnable
+certificate-only server example and isolated black-box qualification harness.
+No third-party adapter source, fixtures or copied implementation is used;
+generated PKI/profiles stay in disposable test directories, and the adapter
+does not provide or modify host networking, panel storage or production
+qualification claims. Peer builds remain test-only; `tests/interop/build-peer.sh`
+may fall back to the official OpenVPN GitHub release asset when the canonical
+host is unavailable, but still requires the pinned archive SHA-256 and verified
+release signature (or an explicitly supplied key file for the pinned key
+fingerprint).
 
 Protocol citations identify interoperable behavior. Keep upstream code,
 expressive text, and tests out of project code and fixtures unless a
