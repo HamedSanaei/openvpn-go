@@ -22,7 +22,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-010 | Implement control-channel ACK, retransmission, packet IDs and replay protection. | MUST |
 | FR-011 | Negotiate and implement the declared AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 data ciphers. | MUST |
 | FR-012 | Implement protocol-correct data packet IDs, replay defense and key generation selection. Client and server may tighten the UDP data replay limits of 64 IDs and 15 seconds. Keep authenticated commits per generation, strictly increasing TCP data IDs and separate protected control state. | MUST |
-| FR-013 | Implement key derivation and rekey for the declared compatibility matrix. Preserve authentication, nonce limits and bounded key handoff during promotion. | MUST |
+| FR-013 | Implement key derivation and rekey for the declared compatibility matrix. Optional byte and packet thresholds may only advance a rekey. Preserve authentication, mandatory usage reserves, nonce limits and bounded key handoff during promotion. | MUST |
 | FR-014 | Parse OVPN profiles, including inline and external CA/cert/key/auth material. | MUST |
 | FR-015 | Support multiple remote entries, remote-random, connection blocks and per-remote proto/port. | MUST |
 | FR-016 | Preserve per-endpoint TLS identity and transport settings during failover. | MUST |

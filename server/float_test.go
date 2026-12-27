@@ -984,6 +984,8 @@ func TestUDPFloatUnitRejectsGenerationCollisionAndLifecycle(t *testing.T) {
 
 func TestUDPFloatUnitPayloadValidationAndReplay(t *testing.T) {
 	u := newUDPFloatUnit(t, 41)
+	u.receiver.SetRekeyThresholds(0, 1)
+	u.session.rotate = make(chan struct{}, 1)
 	oldRecv := time.Now().Add(-time.Minute)
 	u.plane.lastRecv = oldRecv
 	checksDrops := func(checks, migrations, drops uint64) {
@@ -1003,6 +1005,9 @@ func TestUDPFloatUnitPayloadValidationAndReplay(t *testing.T) {
 		t.Fatal("tampered candidate accepted")
 	}
 	checksDrops(1, 0, 1)
+	if len(u.session.rotate) != 0 {
+		t.Fatal("unauthenticated packet requested rotation")
+	}
 	if u.receiver.KeyUsage().Received != 0 || !u.plane.lastRecv.Equal(oldRecv) || u.destination() != u.oldAddr.String() {
 		t.Fatal("tampered candidate mutated replay, liveness or endpoint")
 	}
@@ -1011,6 +1016,11 @@ func TestUDPFloatUnitPayloadValidationAndReplay(t *testing.T) {
 		t.Fatal("invalid plaintext accepted")
 	}
 	checksDrops(2, 0, 2)
+	select {
+	case <-u.session.rotate:
+	default:
+		t.Fatal("rejected authenticated packet missed rekey threshold")
+	}
 	// Spoofed assigned source.
 	if _, ok := u.process(u.candidate(u.frame(ipv4Packet("10.49.0.99", "10.49.0.1", []byte("spoof"))), u.otherAddr, 0)); ok {
 		t.Fatal("spoofed source accepted")

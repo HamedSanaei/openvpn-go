@@ -123,6 +123,8 @@ type Server struct {
 	writeDeadline    time.Duration
 	candidateTimeout time.Duration
 	rekeyInterval    time.Duration
+	rekeyBytes       uint64
+	rekeyPackets     uint64
 
 	// Optional package-private test synchronization hooks.
 	candidateDone func(error)
@@ -299,6 +301,8 @@ func newServer(cfg Config, network string) (*Server, error) {
 		writeDeadline:    defaultWriteDeadline,
 		candidateTimeout: handshakeTimeout,
 		rekeyInterval:    rekeyInterval,
+		rekeyBytes:       cfg.RekeyBytes,
+		rekeyPackets:     cfg.RekeyPackets,
 	}, nil
 }
 

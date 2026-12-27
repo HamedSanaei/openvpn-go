@@ -141,7 +141,18 @@ Changing that window could discard legitimate retransmissions independently
 of data reordering. It retains its fixed 64 counters and 15 seconds.
 [Control replay rules](PROTOCOL_BASELINE.md) · [Wire draft §6](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-6)
 
-The usage-triggered rekey samples the two directions every 250 ms.
+Both client and server accept optional `RekeyBytes` and `RekeyPackets`
+thresholds per session and key generation. These combine the two directions
+and count sealed packets and successfully opened packets once each, including
+keepalives and individual fragments. Bytes measure the AEAD plaintext.
+Missing packet IDs, failed authentication and replay drops add nothing.
+Promotion starts fresh counters even when a key ID repeats. Late packets
+stay charged to their retiring generation. A threshold requests the existing
+soft reset and leaves forwarding available during admission and exchange.
+Zero disables only the corresponding request. A large setting cannot delay
+the mandatory reserves or increase either hard limit.
+
+The client's rate-based rekey samples the two directions every 250 ms.
 The send reserve covers the handshake and admission deadline plus
 500 ms of scheduling margin. The receive reserve adds a 65-second
 allowance for peers that delay activation of their transmit key.

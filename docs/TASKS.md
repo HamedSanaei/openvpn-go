@@ -59,6 +59,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M3-008 Rekey from either endpoint and bound previous-key overlap and TCP transmit handoff. [Session lifecycle](../internal/session/rekey.go)
 - [x] M3-009 Cover tampering, truncation, replay, key limits and rollover. [Data tests](../internal/data/channel_test.go)
 - [x] M3-010 Pass bidirectional traffic and rekey tests against OpenVPN 2.6.23. [Interop evidence](COMPATIBILITY_MATRIX.md#evidence-records)
+- [x] [#255](https://github.com/HamedSanaei/openvpn-go/issues/255) Add optional per-generation byte and packet rekey thresholds to both roles and client profiles under FR-013. [Admission, cancellation and rollover](../server/rekey_usage_test.go) · [Thresholds and allocation benchmark](../internal/data/rekey_threshold_test.go) · [Reference-peer continuity](FEATURE_LEDGER.md)
 
 ## M4 — Profile parser
 

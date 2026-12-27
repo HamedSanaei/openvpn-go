@@ -146,6 +146,12 @@ type Config struct {
 	// Timer-driven TCP rekeys wait for the preceding data-key handoff
 	// within a bounded window.
 	RekeyInterval time.Duration
+	// RekeyBytes and RekeyPackets request an earlier rekey after this much
+	// data-channel plaintext or this many data packets, summed across both
+	// directions of one generation. Each zero disables only that trigger.
+	// Mandatory key usage limits and rekey reserves always apply.
+	RekeyBytes   uint64
+	RekeyPackets uint64
 	// DisableTimedRekey disables only timer-driven client rekeys. Peer
 	// requests and data-channel key usage limits still require rekeying.
 	DisableTimedRekey bool
