@@ -263,6 +263,7 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 	workers.Wait()
 	other := <-results
 	if forwardPriority(other) > forwardPriority(result) {
+		other.beforeStop = result.beforeStop
 		return other
 	}
 	return result
