@@ -72,11 +72,14 @@ type handshakeFunc func(context.Context, Endpoint, transport.PacketConn) (tunnel
 // Client owns the authenticated session and coordinates its lifecycle.
 // Construct a Client with New and use it through a pointer.
 type Client struct {
-	config         Config
-	defaultDialer  bool
-	nativeResolver Resolver // Private test seam; production uses net.DefaultResolver.
-	handshakes     []handshakeFunc
-	order          []int
+	// Keep only capabilities here. The configured callbacks and credentials
+	// remain private to the verified handshake closures.
+	hasChallenge, needsInput, promptBudget bool
+	config                                 Config
+	defaultDialer                          bool
+	nativeResolver                         Resolver // Private test seam; production uses net.DefaultResolver.
+	handshakes                             []handshakeFunc
+	order                                  []int
 
 	mu            sync.Mutex
 	state         ClientState
@@ -119,7 +122,11 @@ func New(config Config) (*Client, error) {
 	cfg.TLS, cfg.Credentials, cfg.Control.Key, cfg.DataCiphers = nil, nil, nil, nil
 	cfg.Authentication = Authentication{}
 	cfg.EndpointControls = nil
-	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order}, nil
+	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order,
+		hasChallenge: config.Authentication.Challenge != nil,
+		needsInput:   config.Authentication.Credentials != nil || config.Authentication.StaticChallenge != nil,
+		promptBudget: config.Authentication.StaticChallenge != nil || config.Authentication.WebAuth != nil,
+	}, nil
 }
 
 // State returns a concurrent-safe lifecycle snapshot.

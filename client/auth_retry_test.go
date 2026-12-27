@@ -269,7 +269,7 @@ func TestAuthRetryChallengeEndpointIsolationAndRedaction(t *testing.T) {
 			t.Cleanup(func() { peer.Close() })
 			return local, nil
 		}))
-		c.config.Authentication.Challenge = func(context.Context, Challenge) (string, error) { return "answer", nil }
+		c.hasChallenge = true
 		challenge := tlscontrol.ParseAuthFailure([]byte("AUTH_FAILED,CRV1:R,E:state-1:Y3Ix:secret prompt"))
 		c.handshakes[1] = func(context.Context, Endpoint, transport.PacketConn) (tunnel.PacketConn, error) {
 			t.Fatal("challenge retry was sent to an unrelated endpoint")
@@ -539,7 +539,7 @@ func TestInteractiveDefaultSharesPromptBudget(t *testing.T) {
 			t.Cleanup(func() { peer.Close() })
 			return local, nil
 		}))
-		c.config.Authentication.Challenge = func(context.Context, Challenge) (string, error) { return "", nil }
+		c.promptBudget = true
 		var initial *tlscontrol.AuthRetryState
 		c.handshakes[0] = func(ctx context.Context, _ Endpoint, _ transport.PacketConn) (tunnel.PacketConn, error) {
 			s, _ := ctx.Value(authRetryContextKey{}).(*tlscontrol.AuthRetryState)

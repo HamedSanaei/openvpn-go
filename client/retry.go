@@ -79,7 +79,7 @@ func (c *Client) establish(ctx context.Context, start int, recovery bool, lost E
 	var rejected [MaxEndpoints]bool
 	var cursors [MaxEndpoints]candidateCursor
 	var authState *tlscontrol.AuthRetryState
-	if policy.AuthRetry != AuthRetryNone || c.config.Authentication.Interactive() {
+	if policy.AuthRetry != AuthRetryNone || c.promptBudget {
 		authState = tlscontrol.NewAuthRetryState(policy.AuthRetry == AuthRetryNoInteract)
 		defer authState.Clear()
 	}
@@ -259,7 +259,7 @@ func (c *Client) planAuthRetry(failure *tlscontrol.AuthFailure, policy RetryPoli
 	}
 	if failure.TokenExpired {
 		state.ClearCredentials()
-		if policy.AuthRetry == AuthRetryNoInteract && (c.config.Authentication.Credentials != nil || c.config.Authentication.StaticChallenge != nil) {
+		if policy.AuthRetry == AuthRetryNoInteract && c.needsInput {
 			return authRetryPlan{}, false
 		}
 	}
@@ -286,7 +286,7 @@ func (c *Client) planAuthRetry(failure *tlscontrol.AuthFailure, policy RetryPoli
 		return plan, true
 	}
 	if failure.Challenge != nil {
-		if c.config.Authentication.Challenge == nil ||
+		if !c.hasChallenge ||
 			policy.AuthRetry == AuthRetryNoInteract && failure.Challenge.Required ||
 			!state.SetChallenge(failure.Challenge) {
 			state.ClearChallenge()
