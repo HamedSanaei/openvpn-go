@@ -62,6 +62,40 @@ type Route struct {
 	HasMetric   bool
 }
 
+// ExcludedRoute requests the gateway in use before the VPN came up.
+// An adapter must resolve that gateway locally. It must never substitute
+// the default VPN gateway used by Route.
+type ExcludedRoute struct {
+	Destination netip.Prefix
+	Metric      uint32
+	HasMetric   bool
+}
+
+// RedirectMode identifies the peer's requested routing operation.
+// The zero value means no request.
+type RedirectMode string
+
+const (
+	RedirectGateway RedirectMode = "redirect-gateway"
+	RedirectPrivate RedirectMode = "redirect-private"
+)
+
+// Redirect preserves the flags of one routing request. Only RedirectGateway
+// requests default traffic redirection (IPv4 unless NoIPv4, IPv6 if IPv6).
+// RedirectPrivate leaves the default gateway in place. All host routing
+// decisions belong to the adapter.
+type Redirect struct {
+	Mode       RedirectMode
+	Local      bool
+	AutoLocal  bool
+	Def1       bool
+	BypassDHCP bool
+	BypassDNS  bool
+	BlockLocal bool
+	IPv6       bool
+	NoIPv4     bool
+}
+
 type DNSTransport string
 type DNSSECMode string
 
@@ -105,8 +139,13 @@ type Configuration struct {
 	// BlockIPv6 rejects IPv6 packets in the tunnel. The embedding application
 	// must also enforce its host routing/leak policy outside the tunnel.
 	BlockIPv6 bool
+	// BlockOutsideDNS asks the adapter to prevent TCP and UDP port 53
+	// traffic outside the tunnel. The core cannot enforce host DNS policy.
+	BlockOutsideDNS bool
+	Redirect        Redirect
 
-	options *networkOptions
+	options  *networkOptions
+	excluded *[]ExcludedRoute
 }
 
 type networkOptions struct {
@@ -120,11 +159,43 @@ func (c Configuration) WithNetworkOptions(routes []Route, dns DNSConfig) Configu
 	return c
 }
 
+// Addresses returns detached assigned host prefixes in IPv4, IPv6 order.
+// Each family appears at most once. An absent assignment contributes no entry.
+func (c Configuration) Addresses() []netip.Prefix {
+	var addresses []netip.Prefix
+	for _, prefix := range [...]netip.Prefix{c.IPv4, c.IPv6} {
+		if prefix.IsValid() {
+			addresses = append(addresses, prefix)
+		}
+	}
+	return addresses
+}
+
+// Routes returns a detached copy of the VPN routes. It never includes
+// excluded routes or synthesizes routes from a redirect.
 func (c Configuration) Routes() []Route {
 	if c.options == nil {
 		return nil
 	}
 	return slices.Clone(c.options.routes)
+}
+
+// WithExcludedRoutes returns a copy with its own pre-VPN gateway exclusions.
+func (c Configuration) WithExcludedRoutes(routes []ExcludedRoute) Configuration {
+	c.excluded = nil
+	if len(routes) != 0 {
+		excluded := slices.Clone(routes)
+		c.excluded = &excluded
+	}
+	return c
+}
+
+// ExcludedRoutes returns a detached copy of the pre-VPN gateway exclusions.
+func (c Configuration) ExcludedRoutes() []ExcludedRoute {
+	if c.excluded == nil {
+		return nil
+	}
+	return slices.Clone(*c.excluded)
 }
 
 func (c Configuration) DNS() DNSConfig {

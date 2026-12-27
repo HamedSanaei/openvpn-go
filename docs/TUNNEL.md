@@ -4,7 +4,7 @@
 configuration. The IPv4 and IPv6 prefixes preserve the assigned host
 address. The snapshot supplies topology, point-to-point peers, default
 VPN gateways, canonical routes with optional metrics and a pushed MTU.
-`Routes()` and `DNS()` return detached copies. An unset field has no
+`Addresses()`, `Routes()`, `ExcludedRoutes()` and `DNS()` return detached copies. An unset field has no
 value from the peer or was ignored by policy. Route entries with an
 unset gateway use the VPN gateway for that family. The embedding
 application owns interface addresses, routes, DNS and privileges.
@@ -50,9 +50,9 @@ together before publication.
 | Class | Accepted metadata |
 | --- | --- |
 | Addresses | `topology`, `ifconfig`, `ifconfig-ipv6`; `tun-ipv6` is a compatibility hint. |
-| Routes | `route`, `route-ipv6`, `route-gateway`, `route-ipv6-gateway`. Use numeric gateways or the default VPN gateway on a route. `redirect-gateway` is recognized as an advisory OS operation and has no metadata effect. |
+| Routes | `route`, `route-ipv6`, `route-gateway`, `route-ipv6-gateway`, `redirect-gateway` and `redirect-private`. IPv4 `net_gateway` exclusions are returned separately. |
 | MTU | `tun-mtu` from 68 to 65535. When IPv6 is assigned, the minimum is 1280. The application sets its device MTU and selects a client packet-size limit that accommodates it. |
-| DNS | Numeric `dhcp-option DNS` and `DNS6`, `DOMAIN`, `ADAPTER_DOMAIN_SUFFIX` and `DOMAIN-SEARCH`, plus `dns search-domains` and indexed `dns server` settings. Validated legacy hints `WINS`, `NBDD`, `NTP`, `NBT`, `NBT-SCOPE`, `DISABLE-NBT` and `block-outside-dns` have no host effect. Unknown suboptions fail under the accepting policy. |
+| DNS | Numeric `dhcp-option DNS` and `DNS6`, `DOMAIN`, `ADAPTER_DOMAIN_SUFFIX` and `DOMAIN-SEARCH`, plus `dns search-domains`, indexed `dns server` settings and `block-outside-dns`. Validated legacy hints `WINS`, `NBDD`, `NTP`, `NBT`, `NBT-SCOPE` and `DISABLE-NBT` have no host effect. Unknown suboptions fail under the accepting policy. |
 
 An IPv4 `route` accepts `default` in the netmask, gateway and metric fields.
 The netmask becomes /32, the gateway uses the existing VPN gateway
@@ -76,6 +76,47 @@ are validated transport hints. Socket flags and buffer sizes are owned by
 the dialer. The optional legacy `explicit-exit-notify` retry count is
 validated, and reliable exit notification still depends on the
 authenticated `cc-exit` protocol flag.
+
+### Routing and DNS policy
+
+`Addresses()` returns assigned host prefixes in IPv4 then IPv6 order.
+Existing consumers can still read `IPv4`, `IPv6`, the peer addresses and
+`ControlInfo.TunnelIP` and `TunnelIPv6`. An omitted IPv6 peer leaves
+`IPv6Peer` unset. The [2.6](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/)
+and [2.7](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/)
+manuals describe a single assignment per family. Repeated assignments
+within a family and IPv6 `net_gateway` semantics remain unverified and
+fail negotiation under the accepting policy.
+
+* `Routes()` contains only explicit VPN routes. An omitted route gateway
+  uses the matching `GatewayIPv4` or `GatewayIPv6`, falling back to the
+  corresponding peer if available. Never treat a subnet mask as a peer.
+* `ExcludedRoutes()` contains IPv4 destinations requested via `net_gateway`.
+  Resolve the original host gateway before changing any routes. Apply
+  local authorization to each exclusion, including more-specific prefixes
+  within VPN networks. Both lists share the 128-entry limit and inherit
+  `route-metric` unless an explicit metric is present. The parser rejects
+  repeated canonical prefixes across either list and a /0 exclusion.
+* `Redirect.Mode` is empty, `tunnel.RedirectGateway` or
+  `tunnel.RedirectPrivate`. Only the gateway mode requests default
+  redirection. It includes IPv4 unless `NoIPv4` is set and includes IPv6
+  when `IPv6` is set. Private mode preserves the host default gateway.
+  The adapter evaluates all flags and preserves access to the control
+  endpoint. The core never synthesizes redirect routes.
+* A pushed `block-outside-dns` sets `BlockOutsideDNS`. It requests a
+  host restriction on TCP and UDP port 53 outside the tunnel. Encrypted
+  DNS and other ports require separate application policy. The parser
+  rejects a simultaneous `bypass-dns` redirect flag. A local profile
+  compatibility hint remains distinct from this authenticated request.
+
+Use [transactional configuration](#transactional-reconnect) to check every
+generation before forwarding. Install the required DNS guard before
+changing resolver state. Reject setup if an exclusion, gateway or DNS
+restriction cannot be safely applied. Return a rollback on partial failure
+and keep the guard until the previous resolver and routes are restored.
+`Client.Run` alone provides no host policy. An application requiring
+DNS isolation must enforce its own policy even when the request is absent
+or suppressed by filtering.
 
 ### Ordered pull filters
 

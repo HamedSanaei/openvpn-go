@@ -71,12 +71,15 @@ guarantees.
   `route-nopull`, byte limits or mandatory protocol and security checks.
   Prefixes are literal text. Applications requiring an address allow-list
   must check the canonical tunnel snapshot before forwarding packets.
-- Under route `PushAccept`, a `redirect-gateway` advisory may be empty or
+- Under route `PushAccept`, one `redirect-gateway` or `redirect-private` request may be empty or
   contain one occurrence of each supported flag. The recognized flags are
   `local`, `autolocal`, `def1`, `bypass-dhcp`, `bypass-dns`,
   `block-local`, `ipv6` and `!ipv4`. This parser treats `local` and
   `autolocal` as mutually exclusive and requires `ipv6` with `!ipv4`.
-  The advisory does not create a route. [Community 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Community 2.7.9 manual](https://github.com/OpenVPN/openvpn/blob/v2.7.9/doc/man-sections/vpn-network-options.rst)
+  The snapshot retains these flags without creating a route. A simultaneous
+  `bypass-dns` and `block-outside-dns` fails negotiation. Adapters must
+  authorize pre-VPN gateway exclusions and enforce required DNS protections
+  before acknowledging setup. [Adapter contract](TUNNEL.md#routing-and-dns-policy) · [Community 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Community 2.7 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/)
 - Retry transport timeouts and I/O loss with bounded per-attempt resources.
   Treat a UDP packet rejected before authentication as an input drop.
   Authentication failure from a verified peer is terminal by default and
