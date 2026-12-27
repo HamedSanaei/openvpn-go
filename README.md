@@ -99,7 +99,7 @@ The project does **not** claim a production capacity number until the 24h/72h so
 
 ## Explicit non-goals for the first release
 
-- Production server release qualification. The `server` package currently implements the experimental bounded A02–A12 server slices (including the optional Linux TUN adapter and isolated qualification harness): TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook, opt-in authenticated UDP outer source-endpoint migration (`AllowUDPFloat`, default disabled) for established DATA_V2 sessions, and a panic-safe exactly-once final accounting callback. Classic key method 2, DATA_V1, compression, epoch, client-side server-endpoint migration, TCP/multipath migration, continuous CRL reloading, an embedded database/panel policy, host route/DNS/NAT provisioning and production capacity qualification remain separate roadmap work. The optional Linux TUN adapter and isolated native-server qualification harness are integration/evidence layers only; they do not add panel or database responsibilities to the SDK.
+- Production server release qualification. The `server` package currently implements the experimental bounded A02–A12 server slices (including the optional Linux TUN adapter and isolated qualification harness): TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, an optional ordered explicit `Config.DataCiphers` allow-list (empty preserves AES-256-GCM, AES-128-GCM and CHACHA20-POLY1305; AES-192-GCM is explicit-only; validated/runtime-filtered and detached before socket ownership), explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook, opt-in authenticated UDP outer source-endpoint migration (`AllowUDPFloat`, default disabled) for established DATA_V2 sessions, and a panic-safe exactly-once final accounting callback. Server-side classic key method 2, DATA_V1, compression, epoch, client-side server-endpoint migration, TCP/multipath migration, continuous CRL reloading, an embedded database/panel policy, host route/DNS/NAT provisioning and production capacity qualification remain separate roadmap work. The optional Linux TUN adapter and isolated native-server qualification harness are integration/evidence layers only; they do not add panel or database responsibilities to the SDK.
 - TAP / layer-2 bridging.
 - Legacy compression.
 - Weak or obsolete non-AEAD data ciphers.
@@ -227,6 +227,19 @@ application configures its own tunnel interface and routes.
 `Client.GenerationReports` for redacted lifecycle and traffic
 information. [Retry policy and custom transports](docs/LIFECYCLE.md) · [Report fields](docs/INTEGRATIONS.md#session-leases-and-reports)
 
+Modern TLS-exporter negotiation is unchanged by default and offers
+`AES-256-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`. List `AES-192-GCM` in
+`Config.DataCiphers` (or an explicit profile `data-ciphers` offer) to enable it;
+it is never added automatically. For verified peers that do not support the
+exporter, set `Endpoint.ClassicKM2` explicitly. Classic mode offers
+`AES-256-GCM:AES-128-GCM` by default, permits explicit `AES-192-GCM`, never
+offers ChaCha20-Poly1305, requires DATA_V2 with a peer ID, and does not retry or
+downgrade automatically. `Endpoint.DataCipherFallback` is an optional explicit
+fallback for a classic peer that pushes no cipher; it must be in the offer and
+match the authenticated key-method-2 cipher hint. Contradictory options
+(fixed-AEAD or legacy framing conflicts, excluded/unsupported/ChaCha fallback,
+or FIPS mode) are rejected before dialing.
+
 Use `profile.Parse` to load an OVPN profile into `client.Config`. References
 require an explicitly authorized filesystem root or resolver. Inspect a
 profile locally with `go run ./cmd/ovpn-inspect client.ovpn`.
@@ -241,7 +254,9 @@ shutdown. Host TUN creation, route/DNS application, firewall rules, storage
 and panel policy remain caller-owned. Typed routes, DNS, redirects and metric
 bounds are validated before transport ownership; metric-bearing IPv6 routes
 without an explicit gateway are normalized once to the assigned numeric IPv6
-gateway for stock OpenVPN compatibility.
+gateway for stock OpenVPN compatibility. `Config.DataCiphers` optionally sets
+an ordered server allow-list; its empty default and validation/runtime rules
+match the client, and `AES-192-GCM` must be listed explicitly.
 
 The example below shows the ownership boundary for authentication, policy,
 snapshots and final accounting. It is illustrative; adapt storage and error

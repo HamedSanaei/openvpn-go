@@ -108,7 +108,7 @@ sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" \
     mount -t tmpfs tmpfs /run && mkdir -p /run/netns &&
     ip link set lo up &&
     exec go test -v -race -count=1 -timeout=15m \
-      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$" ./tests/interop'
+      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestAES192GCMOpenVPN$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$" ./tests/interop'
 ```
 
 Repeat with the pinned 2.7.9 executable and `OPENVPN_INTEROP_VERSION=2.7.9`.
@@ -197,8 +197,24 @@ sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROX
   unshare --net sh -c 'ip link set lo up && exec go test -race -v -count=1 -run "^TestLegacyCommunityAEADPolicy$" ./tests/interop'
 ~~~
 
-The legacy test expects verified TLS 1.2, then rejects the unsupported
-data-channel negotiation before publishing a session.
+The legacy test first verifies that the strict default still rejects the
+legacy negotiation before publishing a session. With explicit
+`Endpoint.ClassicKM2` authorization it then verifies TLS 1.2, classic
+key-method-2 derivation and `DATA_V2` traffic and server-initiated rekey over
+TCP and UDP for negotiated AES-256/128/192. On 2.4.12 it also covers explicit
+non-NCP fallback (matching hint accepted, mismatch rejected, AES-192 matching
+accepted) and the absence of `IV_NCP=2` when the offer omits AES-128-GCM. On
+2.5.11 it verifies a pushed cipher wins over fallback and that non-NCP still
+pushes the cipher. No-common-cipher rejection is checked for both peers.
+
+Run the explicit modern AES-192-GCM TCP/UDP/rekey and native-server
+allow-list qualification with either pinned 2.6.23 or 2.7.9 peer:
+
+~~~sh
+OPENVPN_INTEROP_BIN=/absolute/path/to/openvpn-2.6.23 \
+OPENVPN_INTEROP_VERSION=2.6.23 \
+  go test -v -count=1 -run '^TestAES192GCMOpenVPN$' ./tests/interop
+~~~
 
 The matrix also records [historical Community peers and MikroTik CHR](../../docs/COMPATIBILITY_MATRIX.md#historical-community-peers-and-mikrotik-chr).
 The [isolated CHR recipe](../../docs/EXTERNAL_INTEROP.md#mikrotik-routeros)

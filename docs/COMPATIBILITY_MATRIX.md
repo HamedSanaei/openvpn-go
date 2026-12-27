@@ -18,7 +18,9 @@ Each row was exercised with each transport and authentication mode, TLS 1.2
 and 1.3, and each forced data cipher. The resulting 120 positive cases cover
 `P_DATA_V2`, IPv4 tunnel traffic and key method 2 with TLS exporter derivation.
 The ciphers were `AES-256-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`.
-Session, failover, IPv6 and negative cases have separate acceptance criteria.
+That default matrix is unchanged. `AES-192-GCM` is explicit-only and has
+separate B01/B02 qualification below. Session, failover, IPv6 and negative
+cases have separate acceptance criteria.
 [Protocol baseline](PROTOCOL_BASELINE.md) · [Test strategy](TEST_STRATEGY.md)
 
 Use generated server and client certificates, a test-only CA and a server
@@ -105,12 +107,69 @@ the client publishes control information or an active endpoint.
 `compat-fixed-aead` selects one AES-GCM cipher for a specific endpoint.
 It requires verified server identity, a client certificate, TLS 1.2 or
 later, and `DATA_V2` with a peer ID. Classic key method 2 derivation is
-confined to this policy. The default requires negotiated AEAD and the TLS
-exporter. `cipher` remains advisory for eligible AEAD values, and
-`data-ciphers-fallback` remains unsupported. Older TLS, CBC, compression,
-and `DATA_V1` remain outside both policies. The CHR results do not qualify
-RouterOS 6.x, the historical Community peers in fixed mode, or other
-appliances. [Profile syntax](PROFILE.md) · [Fixed-AEAD ADR](adr/0009-fixed-aead-compatibility.md)
+confined to this policy or the separate explicit `Endpoint.ClassicKM2`
+opt-in below. The default requires negotiated AEAD and the TLS exporter.
+`cipher` remains advisory for eligible AEAD values. `data-ciphers-fallback`
+remains unsupported under strict and fixed-AEAD policies; only explicit
+`ClassicKM2` authorizes it. Older TLS, CBC, compression, and `DATA_V1`
+remain outside both policies. The CHR results do not qualify RouterOS 6.x,
+the historical Community peers in fixed mode, or other appliances.
+[Profile syntax](PROFILE.md) · [Fixed-AEAD ADR](adr/0009-fixed-aead-compatibility.md)
+
+## Explicit AES-192-GCM and classic KM2 qualification (B01/B02)
+
+Qualification on 2026-12-27 used code commits `27aa4b3` (crypt keys and
+server allow-list), `19beef7` (client/profile classic opt-in) and
+`0a360708873c49ec9a9267168644071df289b6b3` (interop coverage) from baseline
+`cb798736c6827cd82866456c8bbd77a8aa16a008`. The host was Windows 10 with
+WSL2 Ubuntu 24.04.4 LTS x86_64 (kernel `6.6.114.1-microsoft-standard-WSL2`,
+GCC 13.3.0, OpenSSL 3.0.13). Interop peers ran in a disposable
+`unshare -Urnm` Linux network namespace with private mounts and `/run/netns`.
+All certificates, keys, credentials, addresses and logs were generated for the
+tests. No production profile or provider key was used.
+
+| Peer | Binary SHA-256 | Source archive and signature provenance |
+|---|---|---|
+| OpenVPN Community 2.6.23 | `5dfdebf210b177e259c9fb7b04959b17e9fc1694b6db6973d1a9e425dce16040` | Signed `v2.6.23` archive SHA-256 `4041c709162bec1325abf5aa8cf27a255cc477c634b15ee310411c701fc40a96`; detached `.asc` verified with release fingerprint `F554A3687412CFFEBDEFE0A312F5F7B42F2B01E7`; built with OpenSSL 3.0.13 and `--disable-dco --disable-plugin-auth-pam --disable-systemd`. |
+| OpenVPN Community 2.7.9 | `56220c754e773bc14660e757efdc672842952048363bcd8599625ef82e08d762` | Signed `v2.7.9` archive SHA-256 `c42a6ed892ddfe2d6e3317a5040f19bec5827564affb2fe3f2b3904a94daacb1`; detached `.asc` verified with the same release fingerprint; built with OpenSSL 3.0.13 and the same flags. |
+| OpenVPN Community 2.5.11 | `ddd1c7ef74d33079d4d04a9cb4b055f0deae26fd5101a7f0818c74e5fb3544b1` | Signed `v2.5.11` archive SHA-256 `7e2672119bd4639819d560f332a8b9b7e28f562425c77899f36d419fe4265f56`; detached `.asc` verified with the same release fingerprint; built with OpenSSL 3.0.13 and `--disable-lzo --disable-lz4 --disable-plugins`. |
+| OpenVPN Community 2.4.12 | `62a20d55f4f0050a7508572ba9d17aad23872bf86117d99745f71a01d25618ff` | Archive SHA-256 `66952d9c95490e5875f04c9f8fa313b5e816d1b7b4d6cda3fb2ff749ad405dee` matched the repository pin; built with `--enable-iproute2 --disable-lzo --disable-lz4 --disable-plugins` and private OpenSSL 1.1.1w source SHA-256 `cf3098950cb4d853ad95c0841f1f9c6d3dc102dccfcacd521d93925208b76ac8`. Detached `.asc` limitation: `build.openvpn.net` timed out in this restricted lab and GitHub tag `v2.4.12` has no release asset, so only the pinned SHA-256 was verified locally. |
+
+B01 covers explicit 24-byte-key AES-192-GCM data protection while preserving
+GCM framing, exporter layout, implicit-IV offsets, nonce/AAD/tag construction,
+packet limits and replay limits. B02 covers explicit classic key-method-2
+AES-GCM compatibility: default modern offers remain unchanged; classic offers
+default to `AES-256-GCM:AES-128-GCM`, permit explicit `AES-192-GCM`, never add
+ChaCha20-Poly1305, send `IV_NCP=2` only when the offer contains both
+AES-256-GCM and AES-128-GCM, require `DATA_V2` with a peer ID, reject exporter
+push flags, and accept `Endpoint.DataCipherFallback` only when no cipher is
+pushed and the authenticated key-method-2 `cipher` option matches. A valid
+pushed cipher wins; unsupported or duplicate pushed ciphers never fall back.
+The native server accepts an explicit `Config.DataCiphers` allow-list with the
+same validation/runtime rules and detached ownership; server classic mode is
+still unsupported.
+
+| Qualification check | Command / pinned peer | Result |
+|---|---|---|
+| Modern AES-192-GCM client to official server, official client to native server, and negative default offers | `TestAES192GCMOpenVPN` with 2.6.23 | **PASS** 13/13 leaf cases in 22.39s: client-to-official TCP/UDP TLS 1.2/1.3 with AES-192-GCM payload before and after rekey; default and AES-256-only offers rejected by an AES-192 official server; official-to-native server TCP/UDP TLS 1.2/1.3 with explicit server allow-list and server-initiated rekey traffic; default native server rejected official AES-192 TCP. |
+| Same modern matrix | `TestAES192GCMOpenVPN` with 2.7.9 | **PASS** 13/13 leaf cases in 21.50s with the same coverage. |
+| Legacy default-policy rejection and explicit classic KM2 TCP/UDP/rekey/fallback matrix | `TestLegacyCommunityAEADPolicy` with 2.4.12 | **PASS** strict-default protocol rejection plus 13/13 subtests in 66.67s: TCP/UDP AES-256/128/192 traffic and rekey; non-NCP fallback AES-256 and AES-192 accepted when the KM2 hint matches; fallback mismatch and missing `IV_NCP=2` (offer without AES-128) rejected; no-common-cipher rejected. |
+| Legacy explicit classic KM2 matrix | `TestLegacyCommunityAEADPolicy` with 2.5.11 | **PASS** strict-default protocol rejection plus 8/8 subtests in 14.75s: TCP/UDP AES-256, negotiated AES-128, TCP/UDP AES-192, pushed cipher wins over fallback, non-NCP pushed cipher over fallback, and no-common-cipher rejection. |
+| Existing modern interoperability regressions | `TestNativeServerOpenVPN`, `TestDataRekeyOpenVPN26`, `TestNegotiationPolicyOpenVPN26` on both modern peers | **PASS** 2.6.23: 15.55s, 15.23s, 1.77s; 2.7.9: 14.46s, 15.03s, 1.37s. |
+| Go-to-Go AES-192 and server allow-list/default policy | `TestBasicTCPAndUDPForwarding`, `TestServerExplicitAES192NegotiationRekeyAndDefaultRejection`, `TestServerDataCiphersValidationAndOwnership`, `TestServerRuntimeCipherPolicy` | **PASS** TCP/UDP TLS 1.2/1.3 forwarding; explicit allow-list order, traffic and rekey; default server rejects AES-192; invalid/duplicate allow-lists fail before listener/socket ownership; FIPS runtime modes covered (`off`/`on`/`only`). |
+| Cryptography, profile and transport unit matrices | Crypt vector/tamper/wrong-key/key-layout/classic vector tests, `TestClassicKM2ConfigurationValidationBeforeDial`, `TestRuntimeClassicPolicy`, `TestClassicPushDecisionMatrix`, bounded KM2 reader and option-cipher tests, `TestClassicProfile*`, `TestStrictProfileExplicitAES192`, provider/Inspector regressions | **PASS** including 24-byte key layout and implicit-IV offset, default-offer AES-192 exclusion, 4-field parser bounds, malformed option metadata, exporter push rejection, duplicate/unsupported pushed cipher non-fallback, profile conflicts and Inspector/Parse parity. |
+| Full Windows checks (Go 1.27.4 windows/amd64) | `CGO_ENABLED=0 go build ./...`, `go vet ./...`, `CGO_ENABLED=0 go test -count=1 -timeout 5m ./...` | **PASS** (server 51.548s, client 13.087s; all packages pass). |
+| Full Linux checks (Go 1.27.5 linux/amd64) | `CGO_ENABLED=0 go build ./...`, `CGO_ENABLED=0 go vet ./...`, `CGO_ENABLED=0 go test -count=1 -timeout 5m ./...`, `go test -race -count=1 -timeout 10m ./...` | **PASS** no-CGO server 47.917s and race server 59.675s; no race reports. |
+| Fuzz smoke and architecture | `FUZZ_TIME=5s sh tests/fuzz/run.sh`, `tests/architecture` | **PASS** six targets including classic push seeds/invariants (5.1-6.1s each); architecture/import guard passed on Linux and Windows. |
+| Separate netstack module | no-CGO test, race test and vet in `integrations/netstack` | **PASS** 1.034s no-CGO, 2.084s race. |
+| Focused stress | `-count=30` no-CGO and `-race -count=20` for new crypt/data/tlscontrol/client/profile/server tests | **PASS** (server count-30 10.810s, race count-20 14.738s; all packages pass). |
+| Provider/profile regressions | full `go test ./profile` plus provider-focused selector (`Proton`, `Pritunl`, `Express`, `Access`, `SoftEther`, `Capability`, `Inspect`, `Invalid`, `Classic`, `Strict`) | **PASS**; classic mode combined with each provider import is rejected consistently by `ValidateImportPolicy`, `Parse` and `InspectWithOptions`. |
+| Paired benchmarks | `go test ./client ./internal/data ./integrations/sessions -run '^$' -bench 'Benchmark(IdleClient|Reconnect|DataRoundTrip|DiscardUnauthenticated|ManagerStartStop)$' -benchmem -benchtime 500ms -count 3` from clean `cb79873` worktree and `0a36070` | Ran on both; allocation counts and B/op were unchanged (`IdleClient` 152 allocs, `Reconnect` 54, `DataRoundTrip` 2/3072 B, `DiscardUnauthenticated` 1/1536 B, `ManagerStartStop` 152). Host CPU timing was noisy across runs; no per-packet data-plane code changed. |
+
+The 2.4.12 detached-signature retrieval limitation remains recorded in
+[Provenance](PROVENANCE.md). Server-side classic KM2, CBC/obsolete ciphers,
+TLS below 1.2, automatic fallback/downgrade and new dependencies remain out of
+scope.
 
 The external profile record tracks Access Server exports and the pending
 authorized provider cases. [Provider and Access Server results](EXTERNAL_INTEROP.md#provider-and-access-server-profiles)
@@ -510,7 +569,7 @@ evidence is recorded in detail in
 | A10 final official UDP Float rerun | `TestNativeServerOpenVPNUDPFloat`, plain/`tls-crypt`/`tls-crypt-v2` with forced cookies on exact A11/A12 head | **PASS** 3/3 modes each: 2.6.23 18.57s race; 2.7.9 18.56s race |
 | A10 focused stress | `CGO_ENABLED=0 go test -count=30 -run '^TestUDPFloat' ./server`; `go test -race -count=20 -run '^TestUDPFloat' ./server` | **PASS** (count=30: 119s / 1650 PASS lines; race count=20: 86s / 1100 PASS lines, pinned Go 1.26.11 WSL) |
 | Go-to-Go core regression | `CGO_ENABLED=0 go build ./...`, full no-CGO/race `go test ./...`, `go vet`, architecture, six fuzz smoke targets; separate netstack module | **PASS** (pinned Go 1.26.11 WSL no-CGO server 40.622s, race server 43.286s, adapter stress 3.312/3.585s, netstack Go 1.27.4 1.010s; Windows Go 1.27.0 no-CGO full tests passed with server 46.044s) |
-| Legacy Community 2.4.12/2.5.11 | Historical distinct key-derivation/epoch peers are not installed in this lab | **SKIP / NOT RUN** (no claim; unsupported classical paths unchanged) |
+| Legacy Community 2.4.12/2.5.11 | Historical distinct key-derivation/epoch peers were not installed during the A11/A12 run; separately qualified under B01/B02 above | **PASS** in B01/B02 qualification (see [Explicit AES-192-GCM and classic KM2 qualification](#explicit-aes-192-gcm-and-classic-km2-qualification-b01b02)); strict default remains fail-closed |
 | Optional external tooling | Xray egress, OpenVPN 3 differential, external load/profile/Access Server peers require binaries or authorized lab inputs not present in the A11/A12 run | **NOT RUN / SKIP** (outside A11/A12 acceptance; not counted) |
 | TAP, client-side/TCP/multipath endpoint migration, compression, DATA_V1, persistent migration history, production capacity | — | **UNSUPPORTED** (deliberately out of scope) |
 | 3x-ui panel code or database/schema changes | Documentation-only embedding contract in [integration contract](INTEGRATIONS.md#embedding-the-native-openvpn-server-in-a-management-panel) | **UNSUPPORTED** (deliberately untouched) |
