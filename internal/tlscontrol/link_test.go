@@ -5,11 +5,53 @@ import (
 	"crypto/tls"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
+
+func TestPullFilterTokenRefresh(t *testing.T) {
+	const token = "auth-token new-token"
+	const user = "auth-token-user bmV3LXVzZXI="
+	for _, tc := range []struct {
+		name, prefix, fields string
+		action               tunnel.PushAction
+	}{
+		{"reject-token", "auth-token ", user + "," + token, tunnel.PushReject},
+		{"ignore-token", "auth-token ", user + "," + token, tunnel.PushIgnore},
+		{"reject-user", "auth-token-user", token + "," + user, tunnel.PushReject},
+		{"ignore-user", "auth-token-user", token + "," + user, tunnel.PushIgnore},
+		{"first-accept", "auth-token", token + "," + user, tunnel.PushAccept},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			policy := addPullRule(t, tunnel.PushPolicy{}, tc.action, tc.prefix)
+			if tc.action == tunnel.PushAccept {
+				policy = addPullRule(t, policy, tunnel.PushReject, "auth-token")
+			}
+			auth := NewAuthentication(Credentials{})
+			defer auth.Clear()
+			auth.set([]byte("prior-token"), "prior-user")
+			// HALT terminates the reader only if the entire refresh succeeds.
+			commands := "PUSH_REPLY," + tc.fields + "\x00HALT\x00"
+			link := &Link{auth: auth, pushPolicy: policy, reader: bufio.NewReader(strings.NewReader(commands))}
+			wantErr := ErrNegotiation
+			want := Credentials{Username: "prior-user", Password: "prior-token"}
+			if tc.action == tunnel.PushAccept {
+				wantErr = ErrPeerStopped
+				want = Credentials{Username: "new-user", Password: "new-token"}
+			}
+			if err := link.ReadUntilClosed(); err != wantErr || link.RetireControl() != wantErr {
+				t.Fatalf("refresh decision = %v, want %v", err, wantErr)
+			}
+			if got, err := auth.forHandshake(t.Context(), Interaction{}, nil); err != nil || got != want {
+				t.Fatal("unexpected credentials after token refresh")
+			}
+		})
+	}
+}
 
 func TestAuthenticatedControlAuthorityAtRetirement(t *testing.T) {
 	pki := testkit.NewPKI(t)

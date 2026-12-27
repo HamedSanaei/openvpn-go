@@ -77,6 +77,57 @@ the dialer. The optional legacy `explicit-exit-notify` retry count is
 validated, and reliable exit notification still depends on the
 authenticated `cc-exit` protocol flag.
 
+### Ordered pull filters
+
+Use global profile rules to select a subset of authenticated pushes.
+For example, this profile keeps the IPv4 routes whose text begins with
+`10.42.`, ignores other IPv4 `route` entries and rejects a DNS server
+with the specified address prefix.
+
+~~~text
+pull-filter accept "route 10.42."
+pull-filter ignore "route "
+pull-filter reject "dhcp-option DNS 192.0.2."
+~~~
+
+In Go, call `cfg.PushPolicy.WithPullFilter(tunnel.PushIgnore, "route ")`
+and assign the returned policy to `cfg.PushPolicy` after checking the
+error. Each call adds one rule to a copy. Each policy allows 128 rules
+with nonempty UTF-8 prefixes of at most 1,024 bytes. Commas and control
+characters are invalid. Use `cfg.PushPolicy.RouteNoPull = true` for
+`route-nopull`.
+
+1. Compare the original name and arguments of each option with the
+   prefixes in declaration order, including on continued replies.
+   Comparison is case-sensitive and preserves spaces. The first match
+   wins. The space in `"route "` leaves `route-gateway` and `route-ipv6`
+   alone. The prefix `"route"` matches both. This is a text comparison,
+   so it cannot enforce network membership.
+2. A matching `reject` or a class set to `PushReject` fails negotiation
+   with a redacted `CodeProtocol` error before publishing a snapshot.
+   The library does not initiate a signal-based restart.
+3. A matching `ignore`, class `PushIgnore` or applicable `route-nopull`
+   omits recognized optional metadata. `route-nopull` covers all Routes
+   and DNS directives above, including gateways, DHCP, modern DNS and
+   `block-outside-dns`, regardless of rule order. Interface addresses
+   and MTU remain subject to their own policies. An `ignore` rule can
+   also omit validated ping timers. Transport hints remain validated.
+4. `accept` stops the search. Accepted and unmatched options still
+   undergo class policy and ordinary validation. Unknown directives fail.
+   Attempts to ignore the cipher, peer ID, key derivation, protocol flags,
+   token fields, compression framing, continuation or `block-ipv6` fail.
+   Byte and continuation limits apply before filtering. Remaining route,
+   address and DNS settings must form a valid configuration together.
+
+These rules use the prefix semantics in the
+[Community 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/)
+and the route and DHCP exclusions in the
+[Community 2.7 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/).
+The library extends DNS suppression to indexed DNS for consistent resolver
+policy. The application owns all host changes.
+
+### DNS capabilities
+
 Applications that apply authenticated DNS metadata may set
 `client.Config.AdvertiseDNS` with `PushAccept`. Set it only when the
 application can handle the authenticated DNS settings it requests.
@@ -84,8 +135,11 @@ Ordinary AEAD negotiation uses the following capability policy.
 
 | Policy | DNS bits in `IV_PROTO` |
 |---|---|
-| Default, `PushIgnore`, `PushReject` or fixed AEAD | None |
-| `AdvertiseDNS` and `PushAccept` | Bit 6 for 2.6 and bit 11 for 2.7 and OpenVPN 3 |
+| Default, `PushIgnore`, `PushReject`, `RouteNoPull` or fixed AEAD | None |
+| `AdvertiseDNS` and `PushAccept` without `RouteNoPull` | Bit 6 for 2.6 and bit 11 for 2.7 and OpenVPN 3 |
+
+Individual prefix rules apply to received options and do not affect
+capability advertisement.
 
 Both reference Community versions document the same pushed
 `dns search-domains` and indexed `dns server` fields. Their native

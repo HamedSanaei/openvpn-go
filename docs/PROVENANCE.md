@@ -6,9 +6,12 @@ references beside the affected requirement or behavior.
 
 | Item | Origin and version | License or use | Evidence |
 |---|---|---|---|
+| UDP data replay policy (B12, FR-012) | OpenVPN [2.6](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) and [2.7](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/) manuals, `--replay-window`, and [wire draft §§6–7](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) | Public protocol facts. Bounds and zero-value defaults are local API choices. Tests generate packet IDs, times and authenticated frames with project helpers. | [Security model](SECURITY_MODEL.md#bounds-and-cryptographic-policy) · [Replay tests](../internal/data/replay_test.go) |
+| Optional rekey thresholds (FR-013, #255) | [OpenVPN 2.6 manual, Data Channel Renegotiation](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) | Public semantics of `reneg-bytes` and `reneg-pkts`. The `reneg-packets` alias and precise counter policy are project choices. Independently authored tests reuse synthetic PKI and generated packets. | [Feature ledger](FEATURE_LEDGER.md) · [Peer checks](../tests/interop/data_test.go) |
 | Initial scaffold and project documents | Project-authored at commit `5b4dafc1a80198e6dca4f5eee57834ee19a4de7a` | MIT | Initial Git commit and [LICENSE](../LICENSE) |
 | M0 specifications and policy | Independently authored for this project, 2026-11-26 | MIT | [M0 decision](adr/0006-m0-governance-and-scope.md) and [baseline](PROTOCOL_BASELINE.md) |
 | Protocol references | OpenVPN's public wire draft, 2.6 manual and official generated protocol documentation | Technical references for wire facts | [Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) · [Manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Protocol documentation](https://build.openvpn.net/doxygen/network_protocol.html) |
+| Client push filters (B07, FR-023) | [Community 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) (`pull-filter`) and [2.7 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/) (`route-nopull`) | Public option semantics. The precedence of application policy and the limits on filters are local decisions. Profiles, reply fragments and server push inputs are project-authored. | [Policy](TUNNEL.md#push-policy) · [Feature ledger](FEATURE_LEDGER.md) |
 | Optional host, proxy and resource evaluation | IETF proxy standards, operating-system VPN and netlink documentation, and pinned OpenVPN Community and Core executables | Public references and locally generated lab inputs for issues #26–#34 | [Feature ledger](FEATURE_LEDGER.md) · [Optional integrations](INTEGRATIONS.md) · [Resource evidence](RESOURCE_EVIDENCE.md) |
 | RouterOS CHR fixed AEAD, issue #16 | Official CHR 7.25.2 ZIP, signed Community 2.6.23, OpenVPN wire draft, published PRF parameters, and RFC 2246 §5 | Black-box packet observations and project-generated PKI only. OpenSSL TLS1-PRF generated the synthetic known-answer block. No upstream implementation or fixtures were copied. | [Lab results](EXTERNAL_INTEROP.md#mikrotik-routeros) · [Design](adr/0009-fixed-aead-compatibility.md) · [Vector generator](../internal/crypt/testdata/generate_classic.py) |
 | Connection policies | OpenVPN management and web authentication documentation, official protocol flag definitions and public X.509/PMTU/MSS standards | Protocol facts for issues #18–#25. Test inputs are project-authored. | [Policy and references](CONNECTION_POLICIES.md) · [OpenVPN 2.6.23 flag definitions](https://github.com/OpenVPN/openvpn/blob/v2.6.23/src/openvpn/ssl.h) |
@@ -64,6 +67,18 @@ may fall back to the official OpenVPN GitHub release asset when the canonical
 host is unavailable, but still requires the pinned archive SHA-256 and verified
 release signature (or an explicitly supplied key file for the pinned key
 fingerprint).
+
+The [server regressions for #259 and #260](evidence/server-regressions-259-260.md)
+use project-authored packet layouts, ephemeral testkit PKI, locally generated
+control keys and synthetic tunnel packets. The loss, duplicate and stale
+packet cases reuse only frames generated within that test. Community clients
+remain test-only black boxes. No external fixtures or dependencies were added.
+
+The [managed lifecycle tests](../integrations/sessions/lifecycle_test.go)
+for [#254](https://github.com/HamedSanaei/openvpn-go/issues/254) use the
+project's synthetic test PKI, packet pipes, native TCP loopback peer and
+scripted dialers. The implementation and tests are project-authored under
+MIT. Run `go test -race ./integrations/sessions ./integrations/platform`.
 
 Protocol citations identify interoperable behavior. Keep upstream code,
 expressive text, and tests out of project code and fixtures unless a
@@ -175,6 +190,21 @@ The Core comparison reuses the project's test PKI and OpenVPN key
 generation, then passes one generated profile to both clients. The UDP
 probe uses a project-authored payload and runs on isolated interfaces.
 [Differential lab](../tests/interop/openvpn3_test.go)
+
+The [#261 liveness cases](TEST_STRATEGY.md#transport-and-session-liveness)
+use project-authored MIT fixtures generated by the tests at the revision
+under test. [TCP abort tests](../transport/tcp_abort_test.go) split synthetic
+frame bytes over Go pipes and script short writes. [Server close tests](../server/close_barrier_test.go)
+gate a synthetic listener. [Session tests](../internal/session/liveness_test.go)
+use [PacketPipe](../internal/testkit/packet.go), the test PKI above, and
+synthetic IP packets. Go's `testing/synctest` advances protocol time and
+waits for goroutines in each test. All fixture material stays in memory.
+Reproduce the new tests from the module root with Go 1.26.11.
+
+```sh
+GOTOOLCHAIN=local go test -race ./transport ./internal/session ./server \
+  -run '^Test(TCPTruncatedDiscard|TCPInterruptedFrameWrite|ConcurrentStartCloseSharesCleanup|RefusedResetACKStopsBeforeTLS|HandshakeInterruptedAfterTLS|WithheldPushACKRollsBackAdmissionInOrder|StalledKeepaliveReceivesAndCancels|RekeyRetiresControlBeforeDataOverlapEnds)$'
+```
 
 For each new fixture, record
 the path, origin, generator and revision, synthetic inputs, intended

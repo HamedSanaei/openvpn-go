@@ -9,6 +9,7 @@ import (
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/control"
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 const maxFields = 4
@@ -52,7 +53,9 @@ func (d directive) enabled(policy importPolicy) bool {
 // The registry is also the allow-list for directive names in diagnostics.
 var directives = map[string]directive{
 	"client": {}, "tls-client": {}, "pull": {},
-	"dev": {min: 1, max: 1}, "dev-type": {min: 1, max: 1},
+	"pull-filter":  {min: 2, max: 2, apply: (*parser).applyPullFilter},
+	"route-nopull": {},
+	"dev":          {min: 1, max: 1}, "dev-type": {min: 1, max: 1},
 	"connection": {}, "remote-random": {},
 	"remote": {min: 1, max: 3, connection: true},
 	"proto":  {min: 1, max: 1, connection: true}, "port": {min: 1, max: 1, connection: true}, "rport": {min: 1, max: 1, connection: true},
@@ -79,6 +82,7 @@ var directives = map[string]directive{
 	"compat-fixed-aead":    {min: 1, max: 1, connection: true}, "compat-fixed-aead-v1": {min: 1, max: 1, connection: true},
 	"connect-retry": {min: 1, max: 2}, "connect-retry-max": {min: 1, max: 1},
 	"hand-window": {min: 1, max: 1}, "reneg-sec": {min: 1, max: 1},
+	"reneg-bytes": {min: 1, max: 1}, "reneg-pkts": {min: 1, max: 1}, "reneg-packets": {min: 1, max: 1},
 	"auth-nocache": {}, "resolv-retry": {min: 1, max: 1},
 	// These advisory directives have historically also been accepted in strict mode.
 	"persist-key": {apply: (*parser).applyHint}, "persist-tun": {apply: (*parser).applyHint},
@@ -112,7 +116,7 @@ var directives = map[string]directive{
 	"http-proxy": {class: blocked}, "key-method": {class: blocked},
 	"management": {class: blocked}, "mode": {class: blocked}, "ncp-disable": {class: blocked},
 	"no-replay": {class: blocked}, "pkcs12": {class: blocked},
-	"plugin": {class: blocked}, "proto-force": {class: blocked}, "pull-filter": {class: blocked}, "remote-cert-eku": {class: blocked},
+	"plugin": {class: blocked}, "proto-force": {class: blocked}, "remote-cert-eku": {class: blocked},
 	"remote-cert-ku": {class: blocked}, "remote-random-hostname": {class: blocked}, "route-up": {class: blocked},
 	"secret": {class: blocked}, "server": {class: blocked}, "server-bridge": {class: blocked},
 	"setenv-safe": {class: blocked}, "socks-proxy": {class: blocked}, "tls-cert-profile": {class: blocked},
@@ -135,6 +139,8 @@ func (p *parser) apply(loc location, args []string) error {
 		p.tlsClient = true
 	case "pull":
 		p.pull = true
+	case "route-nopull":
+		p.cfg.PushPolicy.RouteNoPull = true
 	case "dev":
 		if args[0] != "tun" && !isTunDevice(args[0]) {
 			return loc.diagnostic(CodeUnsupported)
@@ -255,6 +261,19 @@ func (p *parser) apply(loc location, args []string) error {
 			return loc.diagnostic(CodeValue)
 		}
 		p.cfg.HandshakeTimeout = value
+	case "reneg-bytes", "reneg-pkts", "reneg-packets":
+		value, ok := uintValue(args[0], 64)
+		if !ok {
+			return loc.diagnostic(CodeValue)
+		}
+		name, dst := "reneg-pkts", &p.cfg.RekeyPackets
+		if loc.name == "reneg-bytes" {
+			name, dst = loc.name, &p.cfg.RekeyBytes
+		}
+		if err := p.rememberCompat(loc, name); err != nil {
+			return err
+		}
+		*dst = value
 	case "reneg-sec":
 		maximum := 86400
 		clampToWeek := p.opts.legacy == legacyPritunl || p.opts.legacy == 0 && p.opts.AllowCompatHints
@@ -279,6 +298,29 @@ func (p *parser) apply(loc location, args []string) error {
 		}
 		p.cfg.RekeyInterval, p.cfg.DisableTimedRekey = value, value == 0
 	}
+	return nil
+}
+
+func (p *parser) applyPullFilter(loc location, args []string) error {
+	var action tunnel.PushAction
+	switch args[0] {
+	case "accept":
+		action = tunnel.PushAccept
+	case "ignore":
+		action = tunnel.PushIgnore
+	case "reject":
+		action = tunnel.PushReject
+	default:
+		return loc.diagnostic(CodeValue)
+	}
+	policy, err := p.cfg.PushPolicy.WithPullFilter(action, args[1])
+	if err == tunnel.ErrPullFilterLimit {
+		return loc.diagnostic(CodeLimit)
+	}
+	if err != nil {
+		return loc.diagnostic(CodeValue)
+	}
+	p.cfg.PushPolicy = policy
 	return nil
 }
 

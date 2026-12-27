@@ -20,6 +20,7 @@ var (
 	ErrCapacity  = errors.New("session quota exhausted")
 	ErrDuplicate = errors.New("session identifier already in use")
 	ErrClosed    = errors.New("session manager closed")
+	ErrInactive  = errors.New("session lease inactive")
 )
 
 // Limits bound the active lease count and the sum of configured packet ceilings.
@@ -68,15 +69,20 @@ type Manager struct {
 }
 
 type Lease struct {
-	id       string
-	reserved Usage
-	cancel   context.CancelFunc
-	done     chan struct{}
-	mu       sync.Mutex
-	client   *client.Client
-	result   client.ErrorCode
-	cleanup  CleanupStatus
-	final    client.Stats
+	id         string
+	reserved   Usage
+	adapter    AdapterReservation
+	cancel     context.CancelFunc
+	stopping   <-chan struct{}
+	restarting bool // protected by Manager.mu
+	done       chan struct{}
+	mu         sync.Mutex
+	ready      context.Context // canceled by RunConfigured when this generation ends
+	nextReady  chan struct{}
+	client     *client.Client
+	result     client.ErrorCode
+	cleanup    CleanupStatus
+	final      client.Stats
 }
 
 type Status struct {
@@ -156,7 +162,10 @@ func (m *Manager) StartWithResources(ctx context.Context, id string, config clie
 		return nil, ErrCapacity
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	lease := &Lease{id: id, reserved: reservation, cancel: cancel, done: make(chan struct{})}
+	lease := &Lease{
+		id: id, reserved: reservation, adapter: adapter,
+		cancel: cancel, stopping: ctx.Done(), done: make(chan struct{}),
+	}
 	m.leases[id] = lease
 	m.usage.PacketBytes += reservation.PacketBytes
 	m.usage.BufferBytes += reservation.BufferBytes
@@ -175,7 +184,7 @@ func (m *Manager) StartWithResources(ctx context.Context, id string, config clie
 	lease.mu.Unlock()
 	go func() {
 		defer m.workers.Done()
-		result, cleanup := run(ctx, c, open)
+		result, cleanup := lease.run(ctx, c, open)
 		if err := c.Close(); err != nil {
 			cleanup.ClientFailed = true
 			if result == "" {
@@ -187,7 +196,7 @@ func (m *Manager) StartWithResources(ctx context.Context, id string, config clie
 	return lease, nil
 }
 
-func run(ctx context.Context, c *client.Client, open DeviceFactory) (result client.ErrorCode, status CleanupStatus) {
+func (l *Lease) run(ctx context.Context, c *client.Client, open DeviceFactory) (result client.ErrorCode, status CleanupStatus) {
 	if err := ctx.Err(); err != nil {
 		return code(err), status
 	}
@@ -211,7 +220,7 @@ func run(ctx context.Context, c *client.Client, open DeviceFactory) (result clie
 	if err := c.Connect(ctx); err != nil {
 		return code(err), status
 	}
-	return code(c.RunConfigured(ctx, device, configure)), status
+	return code(c.RunConfigured(ctx, device, l.observeReady(configure))), status
 }
 
 func (m *Manager) finish(lease *Lease, c *client.Client, result client.ErrorCode, cleanup CleanupStatus) {
@@ -226,7 +235,7 @@ func (m *Manager) finish(lease *Lease, c *client.Client, result client.ErrorCode
 	if c != nil {
 		lease.final = c.Stats()
 	}
-	lease.client, lease.result, lease.cleanup = nil, result, cleanup
+	lease.client, lease.ready, lease.result, lease.cleanup = nil, nil, result, cleanup
 	m.mu.Lock()
 	// A lease is registered once and removed once. A stale completion may
 	// still publish its terminal state, but it must not release a reused

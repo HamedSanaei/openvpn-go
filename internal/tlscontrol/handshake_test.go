@@ -242,6 +242,7 @@ func TestPeerInfoCapabilities(t *testing.T) {
 		{Options{AdvertiseDNS: true}, "2122"},
 		{Options{AdvertiseDNS: true, PushPolicy: tunnel.PushPolicy{DNS: tunnel.PushReject}}, "10"},
 		{Options{AdvertiseDNS: true, PushPolicy: tunnel.PushPolicy{DNS: tunnel.PushIgnore}}, "10"},
+		{Options{AdvertiseDNS: true, PushPolicy: tunnel.PushPolicy{RouteNoPull: true}}, "10"},
 		{Options{AdvertiseDNS: true, FixedAEAD: "AES-256-GCM"}, "2"},
 		{Options{Interaction: Interaction{AllowPassivePending: true}, ExitNotify: true}, "154"},
 	} {

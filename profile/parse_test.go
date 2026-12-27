@@ -119,6 +119,35 @@ func assertFailure(t *testing.T, source string, opts Options, code Code, directi
 	}
 }
 
+func TestRekeyThresholdProfile(t *testing.T) {
+	material := inlinePKI(testkit.NewPKI(t))
+	for _, name := range []string{"reneg-pkts", "reneg-packets"} {
+		body := testProfile + "reneg-sec 0\nreneg-bytes 4294967296\n" + name + " 42\n" + material
+		cfg, warnings, err := Parse(strings.NewReader(body), Options{})
+		if err != nil || len(warnings) != 0 || !cfg.DisableTimedRekey || cfg.RekeyBytes != 1<<32 || cfg.RekeyPackets != 42 {
+			t.Fatalf("thresholds for %s = %d/%d, warnings %v, error %v", name, cfg.RekeyBytes, cfg.RekeyPackets, warnings, err)
+		}
+	}
+	for _, tc := range []struct {
+		line string
+		code Code
+	}{
+		{"reneg-bytes +1", CodeValue},
+		{"reneg-bytes 4MiB", CodeValue},
+		{"reneg-pkts 18446744073709551616", CodeValue},
+		{"reneg-packets -1", CodeValue},
+		{"reneg-pkts 2\nreneg-packets 0", CodeConflict},
+		{"reneg-bytes 0\nreneg-bytes 1", CodeConflict},
+		{"<connection>\nreneg-bytes 2\n</connection>", CodeScope},
+	} {
+		_, _, err := Parse(strings.NewReader("client\ndev tun\n"+tc.line+"\n"+material), Options{})
+		var diag *Diagnostic
+		if !errors.As(err, &diag) || diag.Code != tc.code {
+			t.Fatalf("%q error = %v, want %v", tc.line, err, tc.code)
+		}
+	}
+}
+
 func TestDirectiveRegistry(t *testing.T) {
 	pki := testkit.NewPKI(t)
 	pkiText := inlinePKI(pki)
@@ -139,6 +168,8 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"client", "client", "client yes", false},
 		{"tls-client", "tls-client", "tls-client yes", false},
 		{"pull", "pull", "pull yes", false},
+		{"pull-filter", "pull-filter ignore 'route '", "pull-filter allow route", false},
+		{"route-nopull", "route-nopull", "route-nopull yes", false},
 		{"dev", "dev tun7", "dev tap", false},
 		{"dev-type", "dev-type tun", "dev-type tap", false},
 		{"remote", "remote vpn2.example.test 8443 tcp6-client", "remote vpn2.example.test 0", false},
@@ -175,6 +206,9 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"connect-retry-max", "connect-retry-max 3", "connect-retry-max 1025", false},
 		{"hand-window", "hand-window 90", "hand-window 301", false},
 		{"reneg-sec", "reneg-sec 0", "reneg-sec 86401", false},
+		{"reneg-bytes", "reneg-bytes 4294967296", "reneg-bytes 18446744073709551616", false},
+		{"reneg-pkts", "reneg-pkts 1200", "reneg-pkts -1", false},
+		{"reneg-packets", "reneg-packets 0", "reneg-packets 1 2", false},
 		{"explicit-exit-notify", "explicit-exit-notify 2", "explicit-exit-notify -1", false},
 		{"compat-fixed-aead", "compat-fixed-aead AES-256-GCM", "compat-fixed-aead AES-256-CBC", false},
 		{"compat-fixed-aead-v1", "compat-fixed-aead-v1 AES-256-GCM\nremote-cert-tls server\nverify-x509-name vpn.example.test name\nauth-user-pass", "compat-fixed-aead-v1 AES-256-CBC", false},
@@ -760,6 +794,7 @@ func FuzzProfile(f *testing.F) {
 		"client\ndev tun\n<connection>\nremote 2001:db8::1 443 tcp6\n</connection>\n" + pki,
 		testProfile + "ca ../../../outside", "<connection>\n<connection>", testProfile + "<key>\n",
 		testProfile + "remote \"unterminated", testProfile + "data-ciphers AES-256-CBC",
+		testProfile + "pull-filter accept 'route 10.'\npull-filter ignore 'route '\nroute-nopull\n" + pki,
 		testProfile + section("tls-crypt-v2", wrappedFixture()) + pki,
 		testProfile + "auth-user-pass\nauth-retry interact\n" + pki,
 		testProfile + "auth-user-pass\nstatic-challenge \"Enter OTP\" 0\n" + pki,
