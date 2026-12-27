@@ -103,7 +103,7 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 		if failure != nil {
 			var authFailure *AuthFailure
 			if errors.As(failure, &authFailure) && authFailure.Challenge != nil && opts.Interaction.Challenge == nil {
-				failure = &AuthFailure{TokenExpired: authFailure.TokenExpired}
+				failure = ErrAuth
 			}
 		}
 		failure = streamError(stream, failure)

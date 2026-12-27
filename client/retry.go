@@ -71,7 +71,7 @@ func (p *RetryPolicy) normalize(endpoints int) bool {
 
 // establish is called exclusively by the owner of Connect or Run. It starts
 // at a position in the fixed order and wraps around within the attempt budget.
-func (c *Client) establish(ctx context.Context, start int, recovery bool, lost ErrorCode, initialAuth *tlscontrol.AuthFailure) (*connection, error) {
+func (c *Client) establish(ctx context.Context, start int, recovery bool, lost ErrorCode, initialAuth *tlscontrol.AuthFailure, previous candidateCursor) (*connection, error) {
 	policy := c.config.Retry
 	backoff := failover.NewBackoff(policy.InitialBackoff, policy.MaxBackoff)
 	position := start
@@ -79,13 +79,14 @@ func (c *Client) establish(ctx context.Context, start int, recovery bool, lost E
 	var rejected [MaxEndpoints]bool
 	var cursors [MaxEndpoints]candidateCursor
 	var authState *tlscontrol.AuthRetryState
-	if policy.AuthRetry != AuthRetryNone || initialAuth != nil {
+	if policy.AuthRetry != AuthRetryNone || c.promptBudget {
 		authState = tlscontrol.NewAuthRetryState(policy.AuthRetry == AuthRetryNoInteract)
 		defer authState.Clear()
 	}
 	authRetries := 0
 	var pendingBackoff time.Duration
 	if initialAuth != nil {
+		cursors[c.order[start]] = previous
 		if policy.AuthRetry == AuthRetryNone {
 			return nil, &Error{Op: "connect", Code: CodeAuthentication}
 		}
@@ -93,12 +94,12 @@ func (c *Client) establish(ctx context.Context, start int, recovery bool, lost E
 			authState.SuppressInitialPrompts()
 		}
 		plan, ok := c.planAuthRetry(initialAuth, policy, authState, position)
-		if !ok {
+		if !ok || plan.pin && !previous.peer.IsValid() {
 			return nil, &Error{Op: "connect", Code: CodeAuthentication}
 		}
 		position, pendingBackoff = plan.position, plan.backoff
 		if plan.pin {
-			cursors[position].repeatNext()
+			cursors[c.order[position]].repeatNext()
 		}
 		authRetries = 1
 	}
@@ -147,7 +148,7 @@ func (c *Client) establish(ctx context.Context, start int, recovery bool, lost E
 		report.PhaseSteps = progress.Steps
 		if err == nil && stopped == nil {
 			c.stats.Connections++
-			active := &connection{link: link, index: index, position: position, generation: c.stats.Connections, started: time.Now()}
+			active := &connection{candidate: cursors[index], link: link, index: index, position: position, generation: c.stats.Connections, started: time.Now()}
 			report.Stage, report.Generation = StageConnected, active.generation
 			c.recordAttempt(report)
 			c.active = active
@@ -197,7 +198,7 @@ func (c *Client) establish(ctx context.Context, start int, recovery bool, lost E
 		authRetry := false
 		var plan authRetryPlan
 		if authFailure != nil && policy.AuthRetry != AuthRetryNone {
-			if candidate, ok := c.planAuthRetry(authFailure, policy, authState, position); ok {
+			if candidate, ok := c.planAuthRetry(authFailure, policy, authState, position); ok && (!candidate.pin || cursors[index].peer.IsValid()) {
 				authRetries++
 				if authRetries <= maxAuthRetries {
 					plan, authRetry = candidate, true
@@ -216,7 +217,7 @@ func (c *Client) establish(ctx context.Context, start int, recovery bool, lost E
 			position = plan.position
 			pendingBackoff = plan.backoff
 			if plan.pin {
-				cursors[position].repeatNext()
+				cursors[c.order[position]].repeatNext()
 			}
 			continue
 		}
@@ -256,6 +257,12 @@ func (c *Client) planAuthRetry(failure *tlscontrol.AuthFailure, policy RetryPoli
 	if failure == nil || policy.AuthRetry == AuthRetryNone {
 		return authRetryPlan{}, false
 	}
+	if failure.TokenExpired {
+		state.ClearCredentials()
+		if policy.AuthRetry == AuthRetryNoInteract && c.needsInput {
+			return authRetryPlan{}, false
+		}
+	}
 	if failure.Temp != nil {
 		if failure.Temp.Backoff > policy.MaxBackoff {
 			state.ClearChallenge()
@@ -279,7 +286,9 @@ func (c *Client) planAuthRetry(failure *tlscontrol.AuthFailure, policy RetryPoli
 		return plan, true
 	}
 	if failure.Challenge != nil {
-		if policy.AuthRetry == AuthRetryNoInteract && failure.Challenge.Required || !state.SetChallenge(failure.Challenge) {
+		if !c.hasChallenge ||
+			policy.AuthRetry == AuthRetryNoInteract && failure.Challenge.Required ||
+			!state.SetChallenge(failure.Challenge) {
 			state.ClearChallenge()
 			return authRetryPlan{}, false
 		}

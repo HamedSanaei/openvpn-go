@@ -57,6 +57,7 @@ type DynamicChallenge struct {
 	Prompt   string
 	Echo     bool
 	Required bool
+	expires  time.Time
 	stateID  string
 	username string
 }
@@ -103,7 +104,7 @@ func (s *AuthRetryState) SuppressInitialPrompts() {
 // attempt. Reused or stale state identifiers and overlapping challenges are
 // rejected.
 func (s *AuthRetryState) SetChallenge(challenge *DynamicChallenge) bool {
-	if s == nil || challenge == nil || challenge.stateID == "" || s.challenge != nil {
+	if s == nil || challenge == nil || !time.Now().Before(challenge.expires) || challenge.stateID == "" || s.challenge != nil {
 		return false
 	}
 	for i := range s.usedCount {
@@ -137,6 +138,7 @@ func (s *AuthRetryState) Clear() {
 	s.cached = Credentials{}
 	s.haveCached = false
 	s.started = false
+	s.suppressInitial = false
 	s.prompts = 0
 	s.webPrompts = 0
 	for i := range s.usedChallenges {
@@ -149,7 +151,7 @@ func (s *AuthRetryState) takePrompt() bool {
 	if s == nil {
 		return true
 	}
-	if s.prompts >= maxChallengePrompts {
+	if s.suppressInitial || s.prompts >= maxChallengePrompts {
 		return false
 	}
 	s.prompts++
@@ -160,7 +162,7 @@ func (s *AuthRetryState) takeWeb() bool {
 	if s == nil {
 		return true
 	}
-	if s.webPrompts >= maxChallengePrompts {
+	if s.suppressInitial || s.webPrompts >= maxChallengePrompts {
 		return false
 	}
 	s.webPrompts++
@@ -290,7 +292,7 @@ func parseDynamicChallenge(reason string) (*DynamicChallenge, bool) {
 		strings.ContainsFunc(prompt, unicode.IsControl) {
 		return nil, false
 	}
-	challenge := &DynamicChallenge{Prompt: prompt, stateID: stateID, username: username}
+	challenge := &DynamicChallenge{expires: time.Now().Add(MaxPendingTimeout), Prompt: prompt, stateID: stateID, username: username}
 	if flags != "" {
 		for flag := range strings.SplitSeq(flags, ",") {
 			switch {
@@ -315,24 +317,26 @@ func ParseAuthFailure(message []byte) error {
 func parseAuthFailure(message []byte) error {
 	failure := &AuthFailure{}
 	if len(message) > maxKeyString || !utf8.Valid(message) {
-		return failure
+		return ErrAuth
 	}
 	reason, ok := bytes.CutPrefix(message, []byte("AUTH_FAILED,"))
 	if !ok {
 		return failure
 	}
 	text := string(reason)
-	if strings.HasPrefix(text, "TEMP") {
+	if text == "TEMP" || strings.HasPrefix(text, "TEMP:") || strings.HasPrefix(text, "TEMP[") {
 		if hint, valid := parseTempHint(text[len("TEMP"):]); valid {
 			failure.Temp = hint
+			return failure
 		}
-		return failure
+		return ErrAuth
 	}
-	if strings.HasPrefix(text, "CRV1:") {
+	if text == "CRV1" || strings.HasPrefix(text, "CRV1:") {
 		if challenge, valid := parseDynamicChallenge(text); valid {
 			failure.Challenge = challenge
+			return failure
 		}
-		return failure
+		return ErrAuth
 	}
 	if text == "SESSION" || strings.HasPrefix(text, "SESSION:") {
 		failure.TokenExpired = true
@@ -368,7 +372,7 @@ func (a *Authentication) rememberUsername(username string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if len(a.token) == 0 {
-		a.base.Username = username
+		a.tokenUser = username
 	}
 }
 
@@ -382,6 +386,9 @@ func (a *Authentication) forHandshake(ctx context.Context, interaction Interacti
 	base := a.base
 	a.mu.Unlock()
 
+	if retry != nil && retry.NoInteract && retry.started {
+		retry.SuppressInitialPrompts()
+	}
 	if retry != nil && retry.challenge != nil {
 		cred, err := a.dynamicChallengeCredentials(ctx, interaction, retry)
 		if err != nil {
@@ -391,9 +398,10 @@ func (a *Authentication) forHandshake(ctx context.Context, interaction Interacti
 		return cred, nil
 	}
 	if retry != nil && retry.NoInteract && retry.haveCached {
+		a.rememberUsername(retry.cached.Username)
 		return retry.cached, nil
 	}
-	if retry != nil && retry.NoInteract && (retry.suppressInitial || retry.started) &&
+	if retry != nil && retry.NoInteract && retry.suppressInitial &&
 		(interaction.Credentials != nil || interaction.StaticChallenge != nil) {
 		return Credentials{}, ErrAuth
 	}
@@ -478,7 +486,7 @@ func staticChallengeCredentials(ctx context.Context, interaction Interaction, re
 func (a *Authentication) dynamicChallengeCredentials(ctx context.Context, interaction Interaction, retry *AuthRetryState) (Credentials, error) {
 	challenge := retry.challenge
 	retry.challenge = nil
-	if challenge == nil || interaction.Challenge == nil {
+	if challenge == nil || interaction.Challenge == nil || !time.Now().Before(challenge.expires) {
 		return Credentials{}, ErrAuth
 	}
 	if retry.usedCount >= len(retry.usedChallenges) {
@@ -507,7 +515,7 @@ func (a *Authentication) dynamicChallengeCredentials(ctx context.Context, intera
 			return Credentials{}, ErrAuth
 		}
 	}
-	if !validKeyString(answer) || !validKeyString(challenge.username) || challenge.username == "" || challenge.stateID == "" {
+	if !time.Now().Before(challenge.expires) || !validKeyString(answer) || !validKeyString(challenge.username) || challenge.username == "" || challenge.stateID == "" {
 		return Credentials{}, ErrAuth
 	}
 	total := len("CRV1::") + len(challenge.stateID) + 2 + len(answer)

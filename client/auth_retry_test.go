@@ -41,6 +41,13 @@ func TestAuthRetryModesAndBudgets(t *testing.T) {
 		dials   int
 	}{
 		{"none-terminal", AuthRetryNone, "AUTH_FAILED,private reason", 1},
+		{"malformed-challenge", AuthRetryInteract, "AUTH_FAILED,CRV1:bad", 1},
+		{"invalid-utf8", AuthRetryInteract, "AUTH_FAILED,\xff", 1},
+		{"oversize", AuthRetryInteract, "AUTH_FAILED," + strings.Repeat("z", 4096), 1},
+		{"ordinary-prefix", AuthRetryInteract, "AUTH_FAILED,TEMPORARY issue", maxAuthRetries + 1},
+		{"malformed-hint", AuthRetryInteract, "AUTH_FAILED,TEMP[backoff -1]", 1},
+		{"opaque-peer", AuthRetryInteract, "AUTH_FAILED,TEMP[advance no]", 1},
+		{"missing-handler", AuthRetryInteract, "AUTH_FAILED,CRV1:R:state:Y3Ix:Prompt", 1},
 		{"interact-bounded", AuthRetryInteract, "AUTH_FAILED,private reason", maxAuthRetries + 1},
 		{"nointeract-bounded", AuthRetryNoInteract, "AUTH_FAILED,private reason", maxAuthRetries + 1},
 		{"interact-token-expired", AuthRetryInteract, "AUTH_FAILED,SESSION:private-token", maxAuthRetries + 1},
@@ -116,7 +123,7 @@ func TestAuthRetryTemporaryHintPolicy(t *testing.T) {
 	t.Run("backoff-never-shortened", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var dialTimes []time.Time
-			c := authRetryTestClient(t, fallbackEndpoints[:1], RetryPolicy{
+			c := authRetryTestClient(t, []Endpoint{{Network: "udp", Host: "192.0.2.1", Port: 1194}}, RetryPolicy{
 				MaxAttempts: UnlimitedAttempts, AuthRetry: AuthRetryInteract,
 				InitialBackoff: time.Second, MaxBackoff: 2 * time.Minute,
 			}, nil, testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
@@ -262,6 +269,7 @@ func TestAuthRetryChallengeEndpointIsolationAndRedaction(t *testing.T) {
 			t.Cleanup(func() { peer.Close() })
 			return local, nil
 		}))
+		c.hasChallenge = true
 		challenge := tlscontrol.ParseAuthFailure([]byte("AUTH_FAILED,CRV1:R,E:state-1:Y3Ix:secret prompt"))
 		c.handshakes[1] = func(context.Context, Endpoint, transport.PacketConn) (tunnel.PacketConn, error) {
 			t.Fatal("challenge retry was sent to an unrelated endpoint")
@@ -287,7 +295,7 @@ func TestAuthRetryChallengeEndpointIsolationAndRedaction(t *testing.T) {
 func TestAuthRetryFailureRedactionAndNoSecretInReports(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const secret = "private-auth-marker"
-		c := authRetryTestClient(t, fallbackEndpoints[:1], RetryPolicy{
+		c := authRetryTestClient(t, []Endpoint{{Network: "udp", Host: "192.0.2.1", Port: 1194}}, RetryPolicy{
 			MaxAttempts: UnlimitedAttempts, AuthRetry: AuthRetryInteract,
 			InitialBackoff: time.Millisecond, MaxBackoff: 2 * time.Second,
 		}, nil, testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
@@ -329,7 +337,7 @@ func TestAuthRetryCancellationAndClose(t *testing.T) {
 		t.Run(map[bool]string{false: "cancel", true: "close"}[closeClient], func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				dials := 0
-				c := authRetryTestClient(t, fallbackEndpoints[:1], RetryPolicy{
+				c := authRetryTestClient(t, []Endpoint{{Network: "udp", Host: "192.0.2.1", Port: 1194}}, RetryPolicy{
 					MaxAttempts: UnlimitedAttempts, AuthRetry: AuthRetryInteract,
 					InitialBackoff: time.Minute, MaxBackoff: time.Minute,
 				}, nil, testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
@@ -467,4 +475,89 @@ func TestAuthRetryValidationAndStaticChallenge(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPinnedRetryAfterReorderAndRecovery(t *testing.T) {
+	for _, mode := range []string{"no", "addr"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var addresses []string
+				first, second := netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")
+				lookups := 0
+				resolver := authRetryResolver(func(context.Context, string, string) ([]netip.Addr, error) {
+					lookups++
+					if lookups > 1 && mode == "no" {
+						return []netip.Addr{first}, nil
+					}
+					return []netip.Addr{first, second}, nil
+				})
+				c := authRetryTestClient(t, fallbackEndpoints[:2], RetryPolicy{MaxAttempts: 2, AuthRetry: AuthRetryInteract}, resolver,
+					testkit.DialerFunc(func(_ context.Context, _, address string) (transport.PacketConn, error) {
+						addresses = append(addresses, address)
+						local, peer := testkit.PacketPipe(0, 64)
+						t.Cleanup(func() { peer.Close() })
+						return local, nil
+					}))
+				c.order[0], c.order[1] = 1, 0
+				c.handshakes[0] = acceptTestSession
+				c.handshakes[1] = func(ctx context.Context, ep Endpoint, raw transport.PacketConn) (tunnel.PacketConn, error) {
+					if len(addresses) == 1 {
+						return nil, setControlError(tlscontrol.ParseAuthFailure([]byte("AUTH_FAILED,TEMP[advance no]")))
+					}
+					return acceptTestSession(ctx, ep, raw)
+				}
+				if err := c.Connect(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if !slices.Equal(addresses, []string{"192.0.2.1:982", "192.0.2.1:982"}) || lookups != 1 {
+					t.Fatalf("shuffled retry %v, lookups %d", addresses, lookups)
+				}
+				err := tlscontrol.ParseAuthFailure([]byte("AUTH_FAILED,TEMP[advance " + mode + "]"))
+				failure, _ := errors.AsType[*tlscontrol.AuthFailure](err)
+				previous := candidateCursor{host: second.String(), peer: second, position: 1}
+				c.active.link.Close()
+				c.active = nil
+				if _, err := c.recoverSession(t.Context(), 0, previous, forwardingError{fromSession: true, err: &Error{Code: CodeAuthentication}, authFailure: failure}); err != nil {
+					t.Fatal(err)
+				}
+				want := "192.0.2.2:982"
+				if mode == "addr" {
+					want = "192.0.2.1:982"
+				}
+				if got := addresses[2]; got != want {
+					t.Fatalf("recovery used %s want %s", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestInteractiveDefaultSharesPromptBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := authRetryTestClient(t, fallbackEndpoints[:1], RetryPolicy{MaxAttempts: UnlimitedAttempts}, nil, testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+			local, peer := testkit.PacketPipe(0, 64)
+			t.Cleanup(func() { peer.Close() })
+			return local, nil
+		}))
+		c.promptBudget = true
+		var initial *tlscontrol.AuthRetryState
+		c.handshakes[0] = func(ctx context.Context, _ Endpoint, _ transport.PacketConn) (tunnel.PacketConn, error) {
+			s, _ := ctx.Value(authRetryContextKey{}).(*tlscontrol.AuthRetryState)
+			if s == nil {
+				t.Fatal("no prompt budget")
+			}
+			if initial == nil {
+				initial = s
+				return nil, &Error{Code: CodeNetwork}
+			}
+			if initial != s {
+				t.Fatal("network retry reset prompt budget")
+			}
+			return nil, &Error{Code: CodeAuthentication}
+		}
+		assertCode(t, c.Connect(t.Context()), CodeAuthentication)
+		if c.Stats().Attempts != 2 {
+			t.Fatal("unexpected attempts")
+		}
+	})
 }

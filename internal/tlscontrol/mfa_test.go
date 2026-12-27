@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/tunnel"
@@ -174,6 +175,18 @@ func TestAuthFailureParsing(t *testing.T) {
 		}
 	}
 
+	for _, message := range []string{
+		"AUTH_FAILED,CRV1:bad",
+		"AUTH_FAILED,TEMP[backoff 42,backoff 1]: message",
+		"AUTH_FAILED,TEMP[backoff -1]: message",
+		"AUTH_FAILED,TEMP[advance elsewhere]: message",
+		"AUTH_FAILED,TEMP[backoff 42: message",
+	} {
+		if err := parseAuthFailure([]byte(message)); err != ErrAuth {
+			t.Fatalf("malformed response became retryable: %v", err)
+		}
+	}
+
 	for _, tc := range []struct {
 		message string
 		check   func(*testing.T, *AuthFailure)
@@ -181,11 +194,6 @@ func TestAuthFailureParsing(t *testing.T) {
 		{"AUTH_FAILED,CRV1:R:state:Y3Ix:Prompt", func(t *testing.T, f *AuthFailure) {
 			if f.Challenge == nil || f.Challenge.stateID != "state" || f.Challenge.username != "cr1" {
 				t.Fatal("missing dynamic challenge")
-			}
-		}},
-		{"AUTH_FAILED,CRV1:bad", func(t *testing.T, f *AuthFailure) {
-			if f.Challenge != nil || f.Temp != nil || f.TokenExpired {
-				t.Fatal("malformed CRV1 became a challenge")
 			}
 		}},
 		{"AUTH_FAILED,TEMP[backoff 42,advance no]: No free IP addresses", func(t *testing.T, f *AuthFailure) {
@@ -206,26 +214,6 @@ func TestAuthFailureParsing(t *testing.T) {
 		{"AUTH_FAILED,TEMP: message", func(t *testing.T, f *AuthFailure) {
 			if f.Temp == nil || f.Temp.Backoff != 0 || f.Temp.Advance != AuthAdvanceSame {
 				t.Fatal("missing bare TEMP hint")
-			}
-		}},
-		{"AUTH_FAILED,TEMP[backoff 42,backoff 1]: message", func(t *testing.T, f *AuthFailure) {
-			if f.Temp != nil {
-				t.Fatal("duplicate backoff hint accepted")
-			}
-		}},
-		{"AUTH_FAILED,TEMP[backoff -1]: message", func(t *testing.T, f *AuthFailure) {
-			if f.Temp != nil {
-				t.Fatal("negative backoff hint accepted")
-			}
-		}},
-		{"AUTH_FAILED,TEMP[advance elsewhere]: message", func(t *testing.T, f *AuthFailure) {
-			if f.Temp != nil {
-				t.Fatal("unknown advance hint accepted")
-			}
-		}},
-		{"AUTH_FAILED,TEMP[backoff 42: message", func(t *testing.T, f *AuthFailure) {
-			if f.Temp != nil {
-				t.Fatal("unterminated TEMP flags accepted")
 			}
 		}},
 		{"AUTH_FAILED,SESSION:private-session-token", func(t *testing.T, f *AuthFailure) {
@@ -282,6 +270,9 @@ func TestDynamicChallengeResponseState(t *testing.T) {
 		Prompt: "new", stateID: "state-1", username: "cr1",
 	}) {
 		t.Fatal("reused challenge state identifier was accepted")
+	}
+	if base, err := auth.forHandshake(ctx, Interaction{}, nil); err != nil || base.Username != "original" || base.Password != "password" {
+		t.Fatal("a tokenless rekey changed the static credentials")
 	}
 	// The authenticated username change remains token metadata.
 	auth.set([]byte("token"), "")
@@ -457,6 +448,103 @@ func TestOpenURLAndCapabilityAdvertisement(t *testing.T) {
 		}
 		if !bytes.Contains(wire.Bytes(), []byte("IV_PROTO="+tc.want+"\n")) {
 			t.Fatalf("expected IV_PROTO=%s", tc.want)
+		}
+	}
+}
+
+func TestNoInteractCachedRetryScopesPromptsAndToken(t *testing.T) {
+	retry := NewAuthRetryState(true)
+	defer retry.Clear()
+	calls := 0
+	interaction := Interaction{
+		Credentials: func(context.Context) (Credentials, error) {
+			calls++
+			return Credentials{Username: "original", Password: "fixture"}, nil
+		},
+		Challenge: func(context.Context, Challenge) (string, error) { t.Fatal("new challenge on retry"); return "", nil },
+		WebAuth:   func(context.Context, string) error { t.Fatal("new handoff on retry"); return nil },
+	}
+	for i := 0; i < 2; i++ {
+		auth := NewAuthentication(Credentials{})
+		cred, err := auth.forHandshake(t.Context(), interaction, retry)
+		if err != nil || cred.Username != "original" || calls != 1 {
+			t.Fatal("unexpected credential acquisition")
+		}
+		if i == 0 {
+			continue
+		}
+		for _, msg := range []string{"CR_TEXT:R:prompt", "WEB_AUTH:external:https://login.example.test", "OPEN_URL:https://login.example.test"} {
+			p := pendingAuth{ctx: t.Context(), retry: retry, Interaction: interaction}
+			if handled, _, err := p.handle(t.Context(), []byte("INFO_PRE,"+msg)); !handled || !errors.Is(err, ErrAuth) {
+				t.Fatal("new interaction accepted")
+			}
+		}
+		auth.set([]byte("token"), "")
+		if got, err := auth.forHandshake(t.Context(), interaction, nil); err != nil || got.Username != "original" || got.Password != "token" || calls != 1 {
+			t.Fatal("cached retry lost its token username")
+		}
+	}
+}
+
+func TestDynamicChallengeLifetime(t *testing.T) {
+	for _, delay := range []string{"handoff", "dial", "callback"} {
+		t.Run(delay, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ch, _ := parseDynamicChallenge("CRV1:R:state:Y3Ix:Prompt")
+				retry := NewAuthRetryState(false)
+				defer retry.Clear()
+				if delay == "handoff" {
+					time.Sleep(MaxPendingTimeout)
+					if retry.SetChallenge(ch) {
+						t.Fatal("stale challenge accepted")
+					}
+					return
+				}
+				if !retry.SetChallenge(ch) {
+					t.Fatal("fresh challenge refused")
+				}
+				if delay == "dial" {
+					time.Sleep(MaxPendingTimeout)
+				}
+				cred, err := NewAuthentication(Credentials{}).forHandshake(t.Context(), Interaction{Challenge: func(context.Context, Challenge) (string, error) {
+					if delay != "callback" {
+						t.Fatal("expired prompt shown")
+					}
+					time.Sleep(MaxPendingTimeout)
+					return "123", nil
+				}}, retry)
+				if !errors.Is(err, ErrAuth) || cred != (Credentials{}) || retry.challenge != nil {
+					t.Fatal("expired challenge retained or serialized")
+				}
+			})
+		})
+	}
+}
+
+func TestInteractiveSequenceBudgets(t *testing.T) {
+	for _, web := range []bool{false, true} {
+		state := NewAuthRetryState(false)
+		count := 0
+		interaction := Interaction{WebAuth: func(context.Context, string) error { count++; return nil },
+			StaticChallenge: &Challenge{Prompt: "fixture"}, Challenge: func(context.Context, Challenge) (string, error) { count++; return "1", nil }}
+		for range 2 {
+			count = 0
+			for i := 0; i <= maxChallengePrompts; i++ {
+				var err error
+				if web {
+					p := pendingAuth{ctx: t.Context(), Interaction: interaction, retry: state}
+					err = p.openURL("https://login.example.test/start")
+				} else {
+					_, err = NewAuthentication(Credentials{Username: "user", Password: "pass"}).forHandshake(t.Context(), interaction, state)
+				}
+				if (err != nil) != (i == maxChallengePrompts) {
+					t.Fatalf("prompt %d: %v", i, err)
+				}
+			}
+			if count != maxChallengePrompts {
+				t.Fatal("prompt budget bypass")
+			}
+			state.Clear()
 		}
 	}
 }

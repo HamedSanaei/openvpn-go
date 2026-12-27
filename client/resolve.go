@@ -146,9 +146,7 @@ func (e Endpoint) hasLocalBind() bool { return e.LocalAddress.IsValid() || e.Loc
 type candidateCursor struct {
 	host     string
 	position int
-	// peer is the actual address of the last successful native hostname
-	// socket. It is used only for a direct TCP retry after a post-dial
-	// failure; explicit resolver candidates keep host/position.
+	// peer is the numeric destination of the last successful dial.
 	peer   netip.Addr
 	repeat bool
 }
@@ -183,35 +181,32 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 	nativeRetry := native && cursor.peer.IsValid()
 	var hosts []string
 	var err error
-	if nativeRetry {
+	// A challenge or advance-no retry belongs to the exact previous peer.
+	// Never fall through to a different candidate or delegate a new lookup.
+	repeat := cursor.repeat
+	cursor.repeat = false
+	switch {
+	case repeat:
+		if !cursor.peer.IsValid() {
+			return nil, "", errResolution
+		}
+		hosts = []string{cursor.peer.String()}
+	case nativeRetry:
 		hosts, err = c.lookupNative(ctx, endpoint)
-	} else {
+	default:
 		hosts, err = c.resolve(ctx, endpoint)
 	}
 	if err != nil {
 		return nil, "", errors.Join(errResolution, err)
 	}
-	// A socket can connect before OpenVPN has replied. Start after the
-	// selected address when retrying with freshly resolved candidates. An
-	// explicit same-address retry starts at the previous destination.
-	repeat := cursor.repeat
-	cursor.repeat = false
 	start := 0
 	if nativeRetry {
 		if previous := slices.Index(hosts, cursor.peer.String()); previous >= 0 {
-			if repeat {
-				start = previous
-			} else {
-				start = (previous + 1) % len(hosts)
-			}
+			start = (previous + 1) % len(hosts)
 		}
 	} else if cursor.host != "" {
 		if previous := slices.Index(hosts, cursor.host); previous >= 0 {
-			if repeat {
-				start = previous
-			} else {
-				start = (previous + 1) % len(hosts)
-			}
+			start = (previous + 1) % len(hosts)
 		} else {
 			start = min(cursor.position, len(hosts)-1)
 		}
@@ -252,7 +247,7 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 			if native {
 				cursor.peer, cursor.host, cursor.position = addr, "", 0
 			} else {
-				*cursor = candidateCursor{host: host, position: position}
+				*cursor = candidateCursor{host: host, position: position, peer: addr}
 			}
 			return conn, tlsNetwork, nil
 		}

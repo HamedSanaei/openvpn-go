@@ -55,6 +55,7 @@ type operation struct {
 }
 
 type connection struct {
+	candidate       candidateCursor
 	link            tunnel.PacketConn
 	index, position int
 	generation      uint64
@@ -71,11 +72,14 @@ type handshakeFunc func(context.Context, Endpoint, transport.PacketConn) (tunnel
 // Client owns the authenticated session and coordinates its lifecycle.
 // Construct a Client with New and use it through a pointer.
 type Client struct {
-	config         Config
-	defaultDialer  bool
-	nativeResolver Resolver // Private test seam; production uses net.DefaultResolver.
-	handshakes     []handshakeFunc
-	order          []int
+	// Keep only capabilities here. The configured callbacks and credentials
+	// remain private to the verified handshake closures.
+	hasChallenge, needsInput, promptBudget bool
+	config                                 Config
+	defaultDialer                          bool
+	nativeResolver                         Resolver // Private test seam; production uses net.DefaultResolver.
+	handshakes                             []handshakeFunc
+	order                                  []int
 
 	mu            sync.Mutex
 	state         ClientState
@@ -118,7 +122,11 @@ func New(config Config) (*Client, error) {
 	cfg.TLS, cfg.Credentials, cfg.Control.Key, cfg.DataCiphers = nil, nil, nil, nil
 	cfg.Authentication = Authentication{}
 	cfg.EndpointControls = nil
-	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order}, nil
+	return &Client{config: cfg, defaultDialer: defaultDialer, handshakes: handshakes, order: order,
+		hasChallenge: config.Authentication.Challenge != nil,
+		needsInput:   config.Authentication.Credentials != nil || config.Authentication.StaticChallenge != nil,
+		promptBudget: config.Authentication.StaticChallenge != nil || config.Authentication.WebAuth != nil,
+	}, nil
 }
 
 // State returns a concurrent-safe lifecycle snapshot.
@@ -168,7 +176,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.mu.Unlock()
 	defer c.finish(attempt, &c.attempt)
 
-	_, err := c.establish(ctx, 0, false, "", nil)
+	_, err := c.establish(ctx, 0, false, "", nil, candidateCursor{})
 	return err
 }
 
@@ -222,7 +230,14 @@ func (c *Client) dial(ctx context.Context, index int, cursor *candidateCursor) (
 		dialDeadline = pollDeadline
 	}
 	dialCtx, cancelDial := context.WithDeadline(ctx, dialDeadline)
+	previous := cursor.peer
 	conn, network, err := c.connectSocket(dialCtx, endpoint, cursor)
+	if err == nil && (!previous.IsValid() || cursor.peer != previous) {
+		// Only this peer may reuse credentials acquired on its verified link.
+		if retry, ok := ctx.Value(authRetryContextKey{}).(*tlscontrol.AuthRetryState); ok {
+			retry.ClearCredentials()
+		}
+	}
 	_, cleanupFailed := errors.AsType[attemptCleanupFailure](err)
 	stage := StageDial
 	if errors.Is(err, errResolution) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,7 @@ import (
 	"github.com/hamedsanaei/openvpn-go/integrations/webauth"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	"github.com/hamedsanaei/openvpn-go/profile"
+	"github.com/hamedsanaei/openvpn-go/transport"
 )
 
 func writeAuthScript(t *testing.T, f fixture, name, body string) {
@@ -75,6 +77,72 @@ func TestInteractiveAuthenticationOpenVPN(t *testing.T) {
 	pki := testkit.NewPKI(t)
 	f := makeFixture(t, binary, pki)
 	renamed64 := base64.StdEncoding.EncodeToString([]byte("renamed-user"))
+
+	t.Run("nointeract_pending_retry", func(t *testing.T) {
+		for _, prompt := range []struct{ method, message string }{
+			{"crtext", "CR_TEXT:R:Enter PIN"},
+			{"webauth", "WEB_AUTH:external:https://login.example.test/start"},
+			{"openurl", "OPEN_URL:https://login.example.test/start"},
+		} {
+			t.Run(prompt.method, func(t *testing.T) {
+				marker := filepath.Join(f.dir, "retry-"+prompt.method)
+				writeAuthScript(t, f, "pending-retry", replaceScriptValues(`#!/bin/sh
+if [ ! -f "__MARK__" ]; then
+    echo first > "__MARK__"
+    exit 1
+fi
+echo second >> "__MARK__"
+printf '5\n__METHOD__\n__PROMPT__\n' > "$auth_pending_file" || exit 1
+( sleep 0.5; printf '1' > "$auth_control_file" ) >/dev/null 2>&1 &
+exit 2
+`, map[string]string{"__MARK__": marker, "__METHOD__": prompt.method, "__PROMPT__": prompt.message}))
+				port, _ := startDataPeer(t, f, "tcp", "tls", false, "1.2", "AES-256-GCM", "--script-security", "2", "--auth-user-pass-verify", "./pending-retry", "via-file")
+				cfg := f.config(pki, "tcp", "tls", port, true)
+				cfg.Retry = client.RetryPolicy{MaxAttempts: 2, AuthRetry: client.AuthRetryNoInteract, InitialBackoff: time.Millisecond}
+				var calls atomic.Int32
+				cfg.Authentication.Challenge = func(context.Context, client.Challenge) (string, error) { calls.Add(1); return "123", nil }
+				cfg.Authentication.WebAuth = func(context.Context, string) error { calls.Add(1); return nil }
+				requireAuthFailure(t, cfg, client.CodeAuthentication)
+				if got, err := os.ReadFile(marker); err != nil || string(got) != "first\nsecond\n" || calls.Load() != 0 {
+					t.Fatalf("pending retries %q, calls=%d, err=%v", got, calls.Load(), err)
+				}
+			})
+		}
+	})
+
+	t.Run("nointeract_new_candidate", func(t *testing.T) {
+		// Both candidates use the same verified local TLS fixture. Only the first
+		// may receive an acquired SCRV1 password, even after a successful redial.
+		marker := filepath.Join(f.dir, "candidate-attempts")
+		writeAuthScript(t, f, "candidate-retry", replaceScriptValues(`#!/bin/sh
+echo received >> "__MARK__"
+printf 'TEMP[advance addr]: busy' > "$auth_failed_reason_file"
+exit 1
+`, map[string]string{"__MARK__": marker}))
+		port, _ := startDataPeer(t, f, "tcp", "tls", false, "1.2", "AES-256-GCM", "--script-security", "2", "--auth-user-pass-verify", "./candidate-retry", "via-file")
+		cfg := f.config(pki, "tcp", "tls", port, false)
+		cfg.Endpoints[0].Host = testkit.TestServerName
+		cfg.Resolver = interopResolver(func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}, nil
+		})
+		var addresses []string
+		cfg.Dialer = transport.SocketDialer{}.WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			addresses = append(addresses, addr)
+			return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port))))
+		})
+		cfg.Retry = client.RetryPolicy{MaxAttempts: 2, AuthRetry: client.AuthRetryNoInteract, InitialBackoff: time.Millisecond}
+		var creds, otp atomic.Int32
+		cfg.Authentication.Credentials = func(context.Context) (client.Credentials, error) {
+			creds.Add(1)
+			return client.Credentials{Username: username, Password: password}, nil
+		}
+		cfg.Authentication.StaticChallenge = &client.Challenge{Prompt: "Enter OTP", Required: true}
+		cfg.Authentication.Challenge = func(context.Context, client.Challenge) (string, error) { otp.Add(1); return "123", nil }
+		requireAuthFailure(t, cfg, client.CodeAuthentication)
+		if got, err := os.ReadFile(marker); err != nil || string(got) != "received\n" || creds.Load() != 1 || otp.Load() != 1 || len(addresses) != 2 || !strings.HasPrefix(addresses[1], "127.0.0.2:") {
+			t.Fatalf("server attempts %q, dials=%v creds=%d otp=%d err=%v", got, addresses, creds.Load(), otp.Load(), err)
+		}
+	})
 
 	t.Run("callbacks_only_after_verified_tls", func(t *testing.T) {
 		port := f.start(t, "tcp", "tls", false)
