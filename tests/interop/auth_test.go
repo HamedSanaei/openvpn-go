@@ -714,8 +714,10 @@ exit 1
 			t.Skip("OpenVPN 2.4 has no client-pending-auth management command; covered by protocol fixtures")
 		}
 		mgmtPort := freeManagementPort(t)
+		// The shared legacy fixture renegotiates after two seconds; defer the
+		// initial OPEN_URL handoff past that timer so it is not mistaken for rekey.
 		port, echo, _ := startLegacyDataPeer(t, f, version, "tcp", "AES-256-GCM", "AES-256-GCM:AES-128-GCM",
-			"--management", "127.0.0.1", strconv.Itoa(mgmtPort), "--management-client-auth")
+			"--management", "127.0.0.1", strconv.Itoa(mgmtPort), "--management-client-auth", "--reneg-sec", "30")
 		conn := dialLegacyManagement(t, mgmtPort)
 		serveLegacyManagement(t, conn, func(session *legacyManagementSession, cid, kid int, env map[string]string, reauth bool) {
 			session.send(fmt.Sprintf("client-pending-auth %d OPEN_URL:https://login.example.test/start?state=one", cid))
