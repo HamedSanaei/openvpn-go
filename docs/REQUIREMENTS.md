@@ -32,7 +32,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-020 | Expose a packet-oriented API for an external TUN or Xray adapter. | MUST |
 | FR-021 | Expose active endpoint, state and redacted connection statistics. | SHOULD |
 | FR-022 | Provide an isolated 3x-ui/Xray integration adapter after the core API stabilizes. | MUST for integration milestone |
-| FR-023 | Provide explicit parser warnings/errors for unsupported directives; never silently ignore security-sensitive options. | MUST |
+| FR-023 | Provide explicit parser warnings/errors for unsupported directives. Apply ordered `pull-filter` rules and `route-nopull` only to authenticated pushes. Never silently ignore security-sensitive options or weaken mandatory negotiation. | MUST |
 
 ## Security requirements
 

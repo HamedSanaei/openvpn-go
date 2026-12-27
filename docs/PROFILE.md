@@ -72,6 +72,8 @@ their own lines.
 |---|---|
 | `client` | Enables TLS client mode and authenticated push. |
 | `tls-client`, `pull` | Together equivalent to `client`. |
+| `pull-filter` | One of `accept`, `ignore` or `reject`, followed by a literal option prefix. Quote spaces, including trailing ones. Repeat up to 128 times at global scope. See [ordered filters](TUNNEL.md#ordered-pull-filters). |
+| `route-nopull` | No arguments. Suppress route and DNS metadata across all remotes, preserving interface addresses and MTU. |
 | `dev` | `tun` or a numbered TUN name such as `tun0`. The embedding application supplies the tunnel. |
 | `dev-type` | Optional explicit `tun`. |
 | `remote` | `host [port [proto]]`. Use a DNS name or an unbracketed IP address and a numeric port from 1 to 65535. |

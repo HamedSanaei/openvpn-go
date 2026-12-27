@@ -11,6 +11,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 const (
@@ -568,10 +570,15 @@ func tokenUsername(arg []byte) (string, error) {
 
 // update accepts only a token refresh on a live control channel. Other
 // options must have been negotiated in the initial PUSH_REPLY.
-func (a *Authentication) update(options []byte) error {
+func (a *Authentication) update(options []byte, policy tunnel.PushPolicy) error {
 	var token []byte
 	var user string
 	for field := range bytes.SplitSeq(options, []byte{','}) {
+		// As in the initial reply, token fields cannot be silently ignored.
+		// Commit the pair only after every field passes policy and validation.
+		if policy.PullFilterAction(field) != tunnel.PushAccept {
+			return ErrNegotiation
+		}
 		name, value, _ := bytes.Cut(field, []byte{' '})
 		switch string(name) {
 		case "auth-token":
