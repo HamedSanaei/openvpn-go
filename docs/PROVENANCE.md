@@ -62,6 +62,12 @@ host is unavailable, but still requires the pinned archive SHA-256 and verified
 release signature (or an explicitly supplied key file for the pinned key
 fingerprint).
 
+The [server regressions for #259 and #260](evidence/server-regressions-259-260.md)
+use project-authored packet layouts, ephemeral testkit PKI, locally generated
+control keys and synthetic tunnel packets. The loss, duplicate and stale
+packet cases reuse only frames generated within that test. Community clients
+remain test-only black boxes. No external fixtures or dependencies were added.
+
 Protocol citations identify interoperable behavior. Keep upstream code,
 expressive text, and tests out of project code and fixtures unless a
 separate compatibility and rights review explicitly authorizes reuse.

@@ -66,6 +66,9 @@ work to these requirements.
 
 ## Execution and evidence
 
+- [Server admission, routing and accounting regressions](evidence/server-regressions-259-260.md)
+  map the deterministic race tests and isolated Community clients to issues
+  #259 and #260.
 - M1 supplies a deterministic packet transport and manual clock. Use
   generated test roots, credentials and isolated loopback or documentation
   addresses. Store reproduction instructions and provenance for fixtures.

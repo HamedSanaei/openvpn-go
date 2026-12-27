@@ -601,7 +601,13 @@ func TestSessionFinalAccountingFreezesStaleRouteEnqueue(t *testing.T) {
 			}
 			dropCancel()
 			checkBidirectional(t, fresh, serverApp, "fresh-owner-after-reuse")
-			if current := sessionSnapshotByID(t, srv, freshSnapshot.ID); current.RXPackets != 1 || current.TXPackets != 1 {
+			// The peer can read its reply before the server's transport
+			// write returns and publishes TX. Wait for both publications,
+			// then check the exact counts so extra deliveries still fail.
+			current := waitSessionSnapshot(t, srv, freshSnapshot.ID, "fresh owner RX/TX publication", func(s SessionSnapshot) bool {
+				return s.RXPackets >= 1 && s.TXPackets >= 1
+			})
+			if current.RXPackets != 1 || current.TXPackets != 1 {
 				t.Fatalf("fresh owner accounting = %+v, want RX/TX 1", current)
 			}
 			if afterOld := sessionSnapshotLocked(oldSession); afterOld != final {
