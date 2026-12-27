@@ -138,7 +138,7 @@ func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) er
 	// Transport hints still undergo validation and have no local effects.
 	if filter == tunnel.PushIgnore {
 		switch name {
-		case "cipher", "peer-id", "key-derivation", "protocol-flags", "comp-lzo", "auth-token", "auth-token-user":
+		case "cipher", "peer-id", "key-derivation", "protocol-flags", "comp-lzo", "compress", "auth-token", "auth-token-user":
 			return ErrNegotiation
 		}
 	}
