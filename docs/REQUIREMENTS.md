@@ -67,8 +67,8 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 
 - Server mode was deferred in the original client release. The [SDK roadmap](https://github.com/HamedSanaei/openvpn-go/issues/229) tracks native server development.
 - TAP, bridging and L2 Ethernet.
-- Data compression. Explicit provider import may support its uncompressed framing.
-- Legacy non-AEAD data ciphers and obsolete key method 1 unless a real compatibility case is approved.
+- Static-key VPN, key method 1, TLS 1.0/1.1, selectable MD5 authentication and certificate verification bypasses.
+- Data compression and non-AEAD data ciphers. Explicit compatibility settings may handle uncompressed framing and advisory cipher hints. [C09 exclusions and criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09)
 - Scripts, plugins and arbitrary external command execution from profiles.
 - Route/DNS mutation and privileged OS configuration.
 - Management interface emulation.
