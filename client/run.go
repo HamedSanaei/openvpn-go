@@ -150,7 +150,7 @@ func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn
 	defer func() {
 		// A caller can request a restart while rollback is still running.
 		// Remember whether the generation already had an independent outcome.
-		result.beforeStop = ctx.Err() == nil
+		result.beforeStop = result.beforeStop || ctx.Err() == nil
 		cancel()
 		watcher.Wait()
 		if rollback != nil {
@@ -216,9 +216,12 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 	stopped := c.operationError(ctx, "run")
 	// A late cancellation must not turn a terminal rejection into a
 	// retryable stop. Preserve Close and errors caused by cancellation.
-	if beforeStop && stopped != nil && errorCode(stopped) != CodeClosed &&
-		!canRecover(result.err.Code) && result.err.Code != CodeCanceled && result.err.Code != CodeCleanup {
-		stopped = nil
+	terminal := (beforeStop || peerTerminal(result.err.Code)) && stopped != nil && errorCode(stopped) != CodeClosed &&
+		!canRecover(result.err.Code) && result.err.Code != CodeCanceled && result.err.Code != CodeCleanup
+	if terminal {
+		// Return directly, without entering a fresh retry sequence on a
+		// canceled context that would mask this error again.
+		stopped = result.err
 	}
 	if result.tunnelCleanupFailed {
 		active.cleanupFailed, c.cleanupFailed = true, true
@@ -227,7 +230,7 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 		active.cleanupFailed = active.cleanupFailed || cleanupFailed
 		c.cleanupFailed = c.cleanupFailed || cleanupFailed
 		var code ErrorCode
-		if stopped == nil {
+		if stopped == nil || terminal {
 			c.state = StateIdle
 			code = result.err.Code
 		}
@@ -255,6 +258,7 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 		results <- forward(ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
 	})
 	result := <-results
+	result.beforeStop = ctx.Err() == nil
 	cancel()
 	workers.Wait()
 	other := <-results
