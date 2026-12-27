@@ -24,8 +24,9 @@ const (
 	protoTLSExporter = 1 << 3
 	protoAuthPending = 1 << 4
 	protoDNS26       = 1 << 6
-	protoDNS27       = 1 << 11
 	protoExitNotify  = 1 << 7
+	protoAuthTemp    = 1 << 8
+	protoDNS27       = 1 << 11
 )
 
 func writeKeyMethod(w io.Writer, network, digest string, ciphers []string, user Credentials) error {
@@ -88,6 +89,9 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	flags := protoDataV2
 	if cfg.FixedDataV1 {
 		flags = 0
+	}
+	if cfg.AdvertiseAuthTemp {
+		flags |= protoAuthTemp
 	}
 	if cfg.FixedAEAD == "" && !cfg.ClassicKM2 {
 		flags |= protoTLSExporter
@@ -285,7 +289,9 @@ func (c *commandReader) read(r *bufio.Reader) ([]byte, error) {
 func unexpectedCommand(message []byte) error {
 	command, detail, _ := bytes.Cut(message, []byte{','})
 	switch string(command) {
-	case "AUTH_FAILED", "AUTH_PENDING":
+	case "AUTH_FAILED":
+		return parseAuthFailure(message)
+	case "AUTH_PENDING":
 		return ErrAuth
 	case "HALT", "EXIT":
 		return ErrPeerStopped

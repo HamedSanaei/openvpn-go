@@ -108,7 +108,7 @@ sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" \
     mount -t tmpfs tmpfs /run && mkdir -p /run/netns &&
     ip link set lo up &&
     exec go test -v -race -count=1 -timeout=15m \
-      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestAES192GCMOpenVPN$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$" ./tests/interop'
+      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestAES192GCMOpenVPN$|^TestInteractiveAuthenticationOpenVPN$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$" ./tests/interop'
 ```
 
 Repeat with the pinned 2.7.9 executable and `OPENVPN_INTEROP_VERSION=2.7.9`.
@@ -209,14 +209,29 @@ with fallback-not-first and push peer-id without cipher, and the absence of
 cipher wins over fallback and that non-NCP still pushes the cipher.
 No-common-cipher rejection is checked for both peers.
 
-Run the explicit modern AES-192-GCM TCP/UDP/rekey and native-server
-allow-list qualification with either pinned 2.6.23 or 2.7.9 peer:
+The same legacy environment also runs `TestLegacyInteractiveAuthentication`:
+static SCRV1 OTP with token-preserving rekey traffic and incorrect-OTP retry,
+management `client-auth` dynamic CRV1 username change/response and temporary
+`TEMP` backoff on 2.4/2.5, and management `client-pending-auth` OPEN_URL on
+2.5. OpenVPN 2.4 lacks `client-pending-auth`, so legacy OPEN_URL is recorded
+as SKIP and covered by the independently authored protocol fixtures plus real
+2.6.23/2.7.9 tests. Add `^TestLegacyInteractiveAuthentication$` to the legacy
+`-run` regex above to execute it.
+
+Run the explicit modern AES-192-GCM and B04/B05 interactive authentication
+qualification with either pinned 2.6.23 or 2.7.9 peer:
 
 ~~~sh
 OPENVPN_INTEROP_BIN=/absolute/path/to/openvpn-2.6.23 \
 OPENVPN_INTEROP_VERSION=2.6.23 \
-  go test -v -count=1 -run '^TestAES192GCMOpenVPN$' ./tests/interop
+  go test -v -count=1 -run '^TestAES192GCMOpenVPN$|^TestInteractiveAuthenticationOpenVPN$' ./tests/interop
 ~~~
+
+`TestInteractiveAuthenticationOpenVPN` qualifies pre-TLS callback gating,
+static SCRV1/wrong-OTP/cancellation/token rekey, dynamic CRV1 username change and
+wrong-OTP retry, `OPEN_URL` success/denial/insecure rejection and origin policy,
+temporary `AUTH_FAILED,TEMP` backoff, and `interact`/`nointeract` bounded retry
+using the pinned official reference servers.
 
 The matrix also records [historical Community peers and MikroTik CHR](../../docs/COMPATIBILITY_MATRIX.md#historical-community-peers-and-mikrotik-chr).
 The [isolated CHR recipe](../../docs/EXTERNAL_INTEROP.md#mikrotik-routeros)
