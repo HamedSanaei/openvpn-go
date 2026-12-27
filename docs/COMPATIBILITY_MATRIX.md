@@ -233,6 +233,17 @@ protocol manuals, management/wire documentation and issues #229/#244/#245/#246;
 no GPL implementation, fixtures or tests were copied. See
 [Provenance](PROVENANCE.md) and [Connection policies](CONNECTION_POLICIES.md#interactive-authentication-and-federation).
 
+## Client live updates (B06)
+
+The [in-memory conformance fixture](../tests/interop/push_update_test.go)
+uses standard TLS over the project reliable stream. It checks
+`IV_PROTO` bit 12 on initial connection and soft reset, then exercises
+route replacement, DNS removal, stale DNS access, forwarding during setup
+and rejection of an authentication change. The supported subset and local
+failure policy are in [Live route and DNS updates](TUNNEL.md#live-route-and-dns-updates).
+This evidence covers a constructed peer only. Stock peer interoperability
+and server-side update emission remain unqualified.
+
 ## OpenVPN Community 2.7.9
 
 The signed stable reference is tag `v2.7.9` at

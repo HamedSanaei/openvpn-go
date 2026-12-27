@@ -170,11 +170,12 @@ belong to the application resolver.
 Call `Client.RunConfigured(ctx, device, configure)` after `Connect` when
 the application needs to acknowledge settings. `configure` receives a
 generation number, the authenticated endpoint and control information.
-It runs serially for every initial or recovered connection. Rekey keeps
-the generation unchanged. Apply the interface and resolver state in
-the callback, then return the restore function and a nil error to permit
-packet forwarding. Return the restore function with an error if setup
-partially changes state and must be rolled back.
+It runs serially for every initial or recovered connection and any
+enabled live updates. Rekey keeps the generation unchanged. Apply the
+interface and resolver state in the callback, then return the restore
+function and a nil error to permit packet forwarding. Return the restore
+function with an error if setup partially changes state and must be rolled
+back.
 
 On disconnect, cancellation or failure, the client cancels the
 generation context, joins the packet workers and runs the restore
@@ -183,6 +184,48 @@ rejection stops forwarding and returns a redacted tunnel error.
 Callbacks should honor cancellation and release their changes promptly.
 The application retains ownership of the packet device. A connected
 control session can be observed before configuration is acknowledged.
+
+## Live route and DNS updates
+
+Set `client.Config.PushUpdate` only with modern TLS exporter negotiation
+and a non-nil `RunConfigured` callback. The default client omits
+`IV_PROTO` bit 12 and rejects unsolicited `PUSH_UPDATE` commands. Enabling
+updates leaves the separate `AdvertiseDNS` capability unchanged. A profile
+cannot enable updates on its own.
+[Wire draft §6.7](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-6.7)
+· [§8.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-8.4)
+
+After the initial authenticated push, each update replaces all prior
+instances of each supplied option name. Omitted names survive. A bare
+`-name` removes the group. For example, `PUSH_UPDATE,route 10.1.0.8,-dns`
+replaces the IPv4 routes, preserves IPv6 routes and removes indexed DNS
+and modern search domains. Any retained legacy DHCP DNS then applies.
+The supported names are `route`, `route-ipv6`, `route-gateway`,
+`route-ipv6-gateway`, `route-metric`, `dns` and the DNS/domain forms of
+`dhcp-option`. Ordered filters see the option without the `-` and optional
+`?` prefixes. Class rejection, `route-nopull` and ignore rules retain
+their precedence. An entirely ignored group leaves its old values intact.
+
+The client enforces the same allow-list even for optional operations.
+Unknown or unsupported changes, including address, MTU, authentication,
+cipher and compression changes, are terminal protocol errors. An update
+must be a single command. Both the command and the resulting retained
+option list are bounded to 16 KiB. Invalid settings, conflicting removals
+or more than four pending snapshots terminate the session without
+publishing the invalid change. The queue belongs to one connection. Its
+current control reader transfers authority on a soft reset.
+
+`TunnelGeneration.Reason` distinguishes `TunnelInitial`, `TunnelReconnect`
+and `TunnelPushUpdate`. Use `Number` to scope adapter resources. It advances
+for every replacement, even if the DNS endpoint is unchanged. `Connection`
+matches the underlying connection reports. On a live change the client
+stops and joins both forwarding workers, cancels the old callback context,
+then runs its rollback before requesting the new complete snapshot.
+`ControlInfo` retains the prior snapshot until setup succeeds. Failure
+runs any partial rollback and stops the session. A callback that detects
+uncertain cleanup must report it through `TunnelCleanupFailed() bool`.
+The application must maintain its own host traffic and DNS restrictions
+through the entire transition, including gaps between callbacks.
 
 ## Xray adapter
 

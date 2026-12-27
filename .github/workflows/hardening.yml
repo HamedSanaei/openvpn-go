@@ -193,7 +193,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [FuzzProfile, FuzzTCPFrame, FuzzControlPacket, FuzzProtectedControl, FuzzDataPacket, FuzzControlPush]
+        target: [FuzzProfile, FuzzTCPFrame, FuzzControlPacket, FuzzProtectedControl, FuzzDataPacket, FuzzControlPush, FuzzPushUpdate]
     env:
       FUZZ_TIME: 2m
       FUZZ_TARGET: ${{ matrix.target }}

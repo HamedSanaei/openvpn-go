@@ -52,12 +52,16 @@ type Options struct {
 	AllowLZOStub       bool
 	AdvertiseFragment  bool
 	AdvertiseDNS       bool
+	PushUpdate         bool
 	AdvertiseAuthTemp  bool
 	ServerPollTimeout  time.Duration
 	AuthRetry          *AuthRetryState
 }
 
 func validateClientOptions(opts Options) error {
+	if opts.PushUpdate && (opts.ClassicKM2 || opts.FixedAEAD != "" || opts.FixedDataV1) {
+		return ErrConfig
+	}
 	if opts.Interaction.StaticChallenge != nil &&
 		(opts.Interaction.Challenge == nil || !ValidStaticChallengePrompt(opts.Interaction.StaticChallenge.Prompt)) {
 		return ErrConfig
@@ -212,6 +216,9 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 			classicKM2: opts.ClassicKM2, dataCipherFallback: opts.DataCipherFallback,
 			peerOptionCipher: peerOptions.optionCipher, peerOptionCipherState: peerOptions.optionCipherState,
 			allowLZOStub: opts.AllowLZOStub,
+		}
+		if opts.PushUpdate {
+			push.updates = newPushUpdates()
 		}
 		pending := pendingAuth{Interaction: opts.Interaction, retry: opts.AuthRetry}
 		defer pending.close()

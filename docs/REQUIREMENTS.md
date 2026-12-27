@@ -33,6 +33,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-021 | Expose active endpoint, state and redacted connection statistics. | SHOULD |
 | FR-022 | Provide an isolated 3x-ui/Xray integration adapter after the core API stabilizes. | MUST for integration milestone |
 | FR-023 | Provide explicit parser warnings/errors for unsupported directives. Apply ordered `pull-filter` rules and `route-nopull` only to authenticated pushes. Never silently ignore security-sensitive options or weaken mandatory negotiation. | MUST |
+| FR-024 | Opt in to authenticated client route and DNS updates. Validate a bounded, complete replacement snapshot under the initial push policy. Stop forwarding, retire old adapter state and require acknowledgement before resuming. Preserve data keys and packet limits. | SHOULD |
 
 ## Security requirements
 
