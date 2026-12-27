@@ -43,6 +43,50 @@ the `server` package remains experimental pending production qualification gates
 Use the separate compatibility
 matrix for mode and platform detail. [Compatibility matrix](COMPATIBILITY_MATRIX.md)
 
+## Legacy feature exclusions (C09)
+
+The following features are explicit non-goals for the client and server.
+[Issue #266](https://github.com/HamedSanaei/openvpn-go/issues/266) records
+the policy under FR-006, FR-011, FR-023, SEC-001 and SEC-006. Profile hints,
+peer pushes and failed negotiations cannot authorize these features.
+
+| Excluded feature | Reason and supported boundary | Rejection evidence |
+|---|---|---|
+| Static-key VPN (`secret`, inline or file) | A long-lived shared data key bypasses TLS peer identity and session rekey. Static keys for `tls-auth` and `tls-crypt` protect the TLS control channel only. [OpenVPN 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) | `TestInvalidProfilesAreRedacted` |
+| LZO, LZ4 and LZ4-v2 compression or decompression | Compressing secrets with attacker-controlled data can expose information through packet lengths. Explicit `comp-lzo no` compatibility handles only uncompressed frames. [OpenVPN compression warning](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [ADR 0010](adr/0010-expressvpn-udp-framing.md) | `TestCapabilityPolicyRejectsUnsafeProfiles`, `TestLegacyUDPFragmentReassembly`, `TestUncompressedLZOWithoutFragmentation` |
+| Adaptive compression | A peer or traffic-dependent switch could reactivate the same length leak. Reject requests to turn compression on even when stub framing is authorized. | `TestLegacyLZOStubPush`, `TestCapabilityPolicyRejectsUnsafeProfiles` |
+| Blowfish (`BF-CBC`) | Its 64-bit block size limits safe traffic volume. The [Go package](https://pkg.go.dev/golang.org/x/crypto/blowfish) is deprecated. | `TestExcludedLegacyCiphers`, `TestCipherKeyBitsAndRegistryDefaults` |
+| DES | The [Go DES package](https://pkg.go.dev/crypto/des) identifies DES as insecure. Use a supported AEAD cipher. | `TestExcludedLegacyCiphers` |
+| 3DES (`DES-EDE3-CBC`) | [NIST retired TDEA](https://csrc.nist.gov/News/2023/nist-to-withdraw-sp-800-67-rev-2) for protecting new data. | `TestExcludedLegacyCiphers` |
+| MD5 signatures and selectable MD5 authentication | MD5 lacks collision resistance and new uses of HMAC-MD5 are discouraged. The explicit classic key derivation internally uses HMAC-MD5 alongside HMAC-SHA1. It cannot enable `auth MD5`. [RFC 6151](https://www.rfc-editor.org/rfc/rfc6151) · [ADR 0009](adr/0009-fixed-aead-compatibility.md) | Selectable authentication digests only — `TestDirectiveRegistry`, `TestClientRejectsLegacyCrypto`, `TestServerProtectionValidation` |
+| TLS 1.0 and 1.1 | [RFC 8996 §§4–5](https://www.rfc-editor.org/rfc/rfc8996#section-4) prohibits negotiating either version. All supported control channels require TLS 1.2 or 1.3. | `TestCapabilityPolicyRejectsUnsafeProfiles`, `TestClientRejectsLegacyCrypto`, `TestServerTLSConfigValidation` |
+| Insecure certificate modes | Skipping chain, time, purpose or server identity checks risks sending credentials to an impostor. Explicit password-only client authentication still requires verified server identity. [Identity policy](SECURITY_MODEL.md#identity-profile-and-failure-policy) | `TestCapabilityPolicyRejectsUnsafeProfiles`, `TestVerifiedTLSIdentityAndValidity`, `TestPeerIdentityPolicies`, `TestPasswordOnlyClientValidation` |
+| CFB and OFB | Neither mode authenticates packets. Each would need separate integrity handling outside the AEAD policy. Go deprecates both [CFB](https://pkg.go.dev/crypto/cipher#NewCFBEncrypter) and [OFB](https://pkg.go.dev/crypto/cipher#NewOFB). | `TestExcludedLegacyCiphers` |
+| Camellia | No documented peer requires this cipher. Another primitive would need dependency review and independent test vectors. Camellia-CBC also falls outside the AEAD policy. | `TestExcludedLegacyCiphers` |
+
+### Evidence for future compatibility requests
+
+The [Community 2.4–2.7 results](COMPATIBILITY_MATRIX.md#explicit-aes-192-gcm-and-classic-km2-qualification-b01b02)
+and [RouterOS CHR tests](EXTERNAL_INTEROP.md#mikrotik-routeros) demonstrate
+AES-GCM with verified TLS, including explicit classic or fixed AEAD where
+needed. The recorded peers supply no concrete demand for CFB, OFB or
+Camellia. The [B03 assessment](B03_AES_CBC_ASSESSMENT.md) remains **NO-GO**
+for AES-CBC. Advisory CBC hints never add a cipher to the negotiated offer.
+
+Consider only non-obsolete alternatives. Before implementation, open a
+separate issue and record the following for review.
+
+1. Identify an authorized deployment, peer version and configuration. Provide
+   redacted, reproducible evidence of the unmet need and explain why supported
+   settings or a peer upgrade cannot meet it.
+2. Document a [threat model](SECURITY_MODEL.md) covering identity, secrets,
+   downgrade, replay, rekey and resource limits. Describe how strict defaults
+   and rejection paths remain intact. Obtain independent security review.
+3. Record public protocol references, independently generated fixture origins
+   and dependency licenses in the [provenance ledger](PROVENANCE.md). Follow
+   the [clean-room rules](CLEAN_ROOM.md) and specify negative tests and
+   authorized real-peer checks for the proposed scope.
+
 ## Review cadence
 
 Review the upstream releases and security advisories monthly and before
