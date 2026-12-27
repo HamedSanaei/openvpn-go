@@ -12,8 +12,10 @@ import (
 
 const (
 	additionalSize = 8
+	v1PrefixSize   = 5
 	tagSize        = 16
 	Overhead       = additionalSize + tagSize
+	OverheadV1     = v1PrefixSize + tagSize
 	rekeyHeadroom  = 1024
 )
 
@@ -143,7 +145,7 @@ func (c *Channel) SealInto(dst, payload []byte) ([]byte, error) {
 	g.sent++
 	prefix, pidOffset, aadOffset := additionalSize, 4, 0
 	if c.dataV1 {
-		prefix, pidOffset, aadOffset = 5, 1, 1
+		prefix, pidOffset, aadOffset = v1PrefixSize, 1, 1
 	}
 	overhead := prefix + tagSize
 	if cap(dst) < overhead+len(payload) {
@@ -202,7 +204,7 @@ func (c *Channel) open(packet []byte, now time.Time, owned bool) ([]byte, uint64
 	prefix, pidOffset, aadOffset := additionalSize, 4, 0
 	opcode := wire.DataV2
 	if c.dataV1 {
-		prefix, pidOffset, aadOffset, opcode = 5, 1, 1, wire.DataV1
+		prefix, pidOffset, aadOffset, opcode = v1PrefixSize, 1, 1, wire.DataV1
 	}
 	overhead := prefix + tagSize
 	var id uint8

@@ -27,7 +27,7 @@ func TestProtonManualImport(t *testing.T) {
 			t.Fatal(err)
 		}
 		if !cfg.TLS.AllowPasswordOnly || !cfg.TLS.RequireServerUsage || !cfg.RemoteRandom ||
-			!cfg.DisableTimedRekey || len(cfg.Endpoints) != 2 || len(warnings) < 3 {
+			!cfg.DisableTimedRekey || len(cfg.Endpoints) != 2 || len(warnings) < 2 {
 			t.Fatal("import lost an authentication, retry or security setting")
 		}
 		for _, endpoint := range cfg.Endpoints {
@@ -82,6 +82,9 @@ func TestProtonHintInspection(t *testing.T) {
 	}
 	for i, entry := range report.Entries {
 		want := Ignored
+		if i == 1 {
+			want = Supported
+		}
 		if i == 5 {
 			want = PolicyDisabled
 		}

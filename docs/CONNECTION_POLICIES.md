@@ -225,8 +225,37 @@ For example, an outer MTU of 1500 yields an inner ceiling of 1448 or
 1428 bytes. TCP transport adds a two-byte frame length and uses the
 outer TCP stack's segmentation and PMTU handling.
 
-`xray.Options.MSSMTU` or `ovpn-xray -mss-mtu` optionally lowers existing
+Set `client.Endpoint.MSSFix` to a `tunnel.MSSFix` to lower existing TCP
+MSS options on complete SYN and SYN-ACK packets in both directions for
+any client tunnel adapter. The zero value and profiles without `mssfix`
+preserve packet contents. [OpenVPN 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/)
+
+| Profile | Mode | Meaning of Max |
+|---|---|---|
+| `mssfix 0` | `MSSDisabled` | Zero disables this endpoint policy. |
+| `mssfix N` | `MSSPayload` | UDP payload including the encrypted OpenVPN frame. |
+| `mssfix N mtu` | `MSSMTU` | Full UDP datagram including the base IP header. Subtract 28 bytes on IPv4 and 48 on IPv6 before accounting for OpenVPN. |
+| `mssfix N fixed` | `MSSFixed` | Inner IP size on UDP or TCP. |
+
+A bare directive uses the configured `fragment` payload limit or
+`1492 mtu`. UDP-derived modes subtract 24 bytes for DATA_V2 or 21 for
+DATA_V1, one byte when uncompressed LZO framing is enabled and four
+bytes for legacy fragmentation. They also respect the aligned single
+fragment limit. TCP transport rejects UDP-derived modes. A custom UDP
+transport that conceals the peer family should specify `udp6` for IPv6.
+Allow separately for proxy headers and IP extensions.
+
+Limits above 65535 or leaving less than 68 bytes of inner budget are
+invalid. Each connection caps its result at the effective inner MTU,
+then subtracts 40 for inner IPv4 or 60 for inner IPv6. Optional headers
+are excluded per RFC 6691. This policy never increases an MSS or adds
+a missing option. It leaves IP fragments, authenticated TCP headers and
+malformed option lists alone. Adjusting the MSS leaves the tunnel MTU
+and non-TCP traffic unchanged.
+
+`xray.Options.MSSMTU` or `ovpn-xray -mss-mtu` independently lowers existing
 TCP MSS options on complete IPv4 and IPv6 SYN and SYN-ACK packets in
 both directions. The adapter uses the lower of that ceiling and the
-generation's known MTU and updates the TCP checksum. Fragments and TCP
+generation's known MTU and updates the TCP checksum. If both policies
+apply, the lower ceiling wins. Fragments and TCP
 authentication options are left intact. [RFC 1191](https://www.rfc-editor.org/rfc/rfc1191) · [RFC 8201](https://www.rfc-editor.org/rfc/rfc8201) · [RFC 6691](https://www.rfc-editor.org/rfc/rfc6691)

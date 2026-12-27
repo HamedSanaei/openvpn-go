@@ -32,10 +32,7 @@ func (p *parser) applyHint(loc location, args []string) error {
 		if _, ok := uintValue(args[0], 16); !ok {
 			return loc.diagnostic(CodeValue)
 		}
-	case "mssfix", "sndbuf", "rcvbuf", "route-delay":
-		if p.opts.legacy == legacyProton && args[0] != "0" {
-			return loc.diagnostic(CodeUnsupported)
-		}
+	case "sndbuf", "rcvbuf", "route-delay":
 		if _, ok := uintValue(args[0], 31); !ok {
 			return loc.diagnostic(CodeValue)
 		}

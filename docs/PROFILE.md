@@ -116,6 +116,7 @@ their own lines.
 | `reneg-sec` | Client timer-driven rekey interval in seconds, 1–86400. Zero disables the timer. The key usage limit and peer resets still trigger rekey. |
 | `explicit-exit-notify` | Optional count from 0–255, default 1. A positive value enables authenticated exit on a capable UDP peer when the application calls `Close`. The count applies to legacy OpenVPN data-channel retransmissions. This client uses the reliable control channel. Authorized legacy UDP fragmentation enables exit notification when omitted, with explicit zero honored in global and connection settings. |
 | `tun-mtu` | Inner IP packet ceiling, 68–65535 bytes. See the packet size policy. |
+| `mssfix [max [mtu\|fixed]]` | Optional [TCP MSS ceiling](CONNECTION_POLICIES.md#inner-packet-size-and-mss). Omission or zero disables it. A bare directive inherits `fragment` or uses `1492 mtu`. One declaration per scope. A connection can override the inherited policy. |
 | `verb` | Levels 0 through 11. Reports `ignored_directive`. |
 
 Certificate-only imports without `auth-user-pass` leave both caller credential
@@ -181,7 +182,7 @@ classic mode; modern `data-ciphers` profiles remain unchanged, keep the prior
 last-valid-assignment behavior, and may list `AES-192-GCM` explicitly.
 
 Compatibility hints include `fast-io`, `mute`, `push-peer-info`,
-`mssfix`, `sndbuf`, `rcvbuf`, `route-delay`, `route-method exe`,
+`sndbuf`, `rcvbuf`, `route-delay`, `route-method exe`,
 `block-outside-dns`, `ping`, `ping-restart`, `setenv CLIENT_CERT 0`,
 printable `setenv UV_ID` and `setenv UV_NAME`, and
 `ignore-unknown-option` for `data-ciphers` or `block-outside-dns`.
@@ -277,7 +278,7 @@ blocks, each block inherits the defaults at its opening, including control
 protection. Inside the block, process `remote`, `proto`, `port` and `rport`
 in order. Later settings override earlier settings for the same field.
 The supported block directives are `remote`, `proto`, `port`, `rport`,
-`bind`, `nobind`, `local`, `lport`, `connect-timeout`, `server-poll-timeout`, `tun-mtu`,
+`bind`, `nobind`, `local`, `lport`, `connect-timeout`, `server-poll-timeout`, `tun-mtu`, `mssfix`,
 `explicit-exit-notify`, `key-direction`, `tls-auth`, `tls-crypt` and
 `tls-crypt-v2`. A `compat-fixed-aead` entry may be declared once inside
 each applicable connection block. At top level it requires exactly one
@@ -376,7 +377,7 @@ username on the first line and a password on the second.
 | Option in the export | Proton VPN import policy |
 |---|---|
 | `setenv CLIENT_CERT 0` | Records an ignored hint. The application must still enable password-only authentication explicitly. |
-| `mssfix 0` | Records an ignored request to leave MSS adjustment disabled. Nonzero values are rejected. |
+| `mssfix 0` | Leaves MSS adjustment disabled. The legacy Proton preset still rejects nonzero values. |
 | `tun-mtu` | Uses the existing validated per-endpoint MTU policy. |
 | `reneg-sec 0` | Uses the existing policy for explicitly disabling timer-driven client rekeys. Peer rekeys and key-usage limits stay active. |
 | `block-outside-dns` | Records an ignored Windows-specific hint. The application owns DNS routing and leak prevention. |
@@ -428,7 +429,8 @@ return client.New(cfg)
 | `ns-cert-type server` | **Implemented**: maps to TLS server key usage / EKU verification (`RequireServerUsage`). | **Rejected** (`unsupported_directive`) |
 | `verify-x509-name <prefix> name-prefix` | **Implemented**: required; checks certificate chain against export CA and CN prefix (`X509CommonNamePrefix`) without requiring a SAN. | **Implemented** (requires matching SAN alongside `name-prefix`) |
 | `auth-user-pass` (bare), `<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `key-direction`, `auth`, `tls-client`, `pull`, `dev tun`, `remote` (UDP) | **Implemented**: required (`auth-user-pass` must be bare with external credentials; TCP remotes and file/inline credentials are rejected). | **Implemented** (strict generic rules apply) |
-| `fast-io`, `route-method exe`, `route-delay <n>`, `mssfix <n>`, `sndbuf <n>`, `rcvbuf <n>`, `cipher <AEAD>`, `persist-key`, `persist-tun`, `verb <0..11>` | **Advisory ignored** (`ignored_directive` warning); application owns routes, socket buffers, and MSS clamping (`-mss-mtu` in `ovpn-xray`). | `fast-io`, `route-method`, `route-delay`, `mssfix`, `sndbuf`, `rcvbuf` **Rejected** (`unsupported_directive`) |
+| `mssfix <n>` | Applies the UDP payload ceiling including fragment and uncompressed framing. | Supported on UDP. |
+| `fast-io`, `route-method exe`, `route-delay <n>`, `sndbuf <n>`, `rcvbuf <n>`, `cipher <AEAD>`, `persist-key`, `persist-tun`, `verb <0..11>` | **Advisory ignored** (`ignored_directive` warning). The application owns routes and socket buffers. | `fast-io`, `route-method`, `route-delay`, `sndbuf`, `rcvbuf` **Rejected** (`unsupported_directive`) |
 | `comp-lzo yes/adaptive`, `compress`, CBC ciphers, `compat-fixed-aead`, `ignore-unknown-option`, `script-security`, `up`/`down`/`route-up`, `plugin`, file/inline `auth-user-pass` | **Rejected** | **Rejected** |
 
 The tested export shape uses UDP, a client certificate and key,

@@ -6,6 +6,7 @@ references beside the affected requirement or behavior.
 
 | Item | Origin and version | License or use | Evidence |
 |---|---|---|---|
+| TCP MSS policy (FR-020a, #250) | [OpenVPN 2.6 manual, mssfix](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [RFC 6691](https://www.rfc-editor.org/rfc/rfc6691) · [RFC 1624](https://www.rfc-editor.org/rfc/rfc1624) · [RFC 9293](https://www.rfc-editor.org/rfc/rfc9293) | Protocol facts. Reuses this project's MIT Xray option parser and incremental checksum logic. New fixtures use generated SYNs and isolated test PKI. | [Policy and references](CONNECTION_POLICIES.md#inner-packet-size-and-mss) |
 | Initial scaffold and project documents | Project-authored at commit `5b4dafc1a80198e6dca4f5eee57834ee19a4de7a` | MIT | Initial Git commit and [LICENSE](../LICENSE) |
 | M0 specifications and policy | Independently authored for this project, 2026-11-26 | MIT | [M0 decision](adr/0006-m0-governance-and-scope.md) and [baseline](PROTOCOL_BASELINE.md) |
 | Protocol references | OpenVPN's public wire draft, 2.6 manual and official generated protocol documentation | Technical references for wire facts | [Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) · [Manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Protocol documentation](https://build.openvpn.net/doxygen/network_protocol.html) |

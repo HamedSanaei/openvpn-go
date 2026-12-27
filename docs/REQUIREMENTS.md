@@ -30,6 +30,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-018 | Provide reconnect policy with bounded/unbounded attempt configuration and exponential backoff with jitter. | MUST |
 | FR-019 | Expose an injectable packet transport for proxy/custom transport integration. | MUST |
 | FR-020 | Expose a packet-oriented API for an external TUN or Xray adapter. | MUST |
+| FR-020a | [B09](https://github.com/HamedSanaei/openvpn-go/issues/250) Allow an explicit per-endpoint TCP MSS ceiling for all client tunnel adapters. Account for encapsulation and the negotiated MTU, preserve checksums and leave unrelated traffic and default profiles unchanged. | SHOULD |
 | FR-021 | Expose active endpoint, state and redacted connection statistics. | SHOULD |
 | FR-022 | Provide an isolated 3x-ui/Xray integration adapter after the core API stabilizes. | MUST for integration milestone |
 | FR-023 | Provide explicit parser warnings/errors for unsupported directives; never silently ignore security-sensitive options. | MUST |
