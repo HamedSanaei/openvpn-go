@@ -116,9 +116,17 @@ their own lines.
 | `connect-retry-max` | Number of visits per remote in rotating order. The total per sequence must be at most 1024. Omission allows retries until canceled or a terminal failure occurs. |
 | `hand-window` | Initial TLS/control deadline and rekey deadline in seconds, 1–300. |
 | `reneg-sec` | Client timer-driven rekey interval in seconds, 1–86400. Zero disables the timer. The key usage limit and peer resets still trigger rekey. |
+| `reneg-bytes` | Request an earlier rekey after this many bytes of data-channel plaintext in a key generation. |
+| `reneg-pkts`, `reneg-packets` | Request an earlier rekey after this many encrypted or authenticated packets in a generation. `reneg-pkts` is the [OpenVPN 2.6 spelling](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/). `reneg-packets` is a local alias. |
 | `explicit-exit-notify` | Optional count from 0–255, default 1. A positive value enables authenticated exit on a capable UDP peer when the application calls `Close`. The count applies to legacy OpenVPN data-channel retransmissions. This client uses the reliable control channel. Authorized legacy UDP fragmentation enables exit notification when omitted, with explicit zero honored in global and connection settings. |
 | `tun-mtu` | Inner IP packet ceiling, 68–65535 bytes. See the packet size policy. |
 | `verb` | Levels 0 through 11. Reports `ignored_directive`. |
+
+Configure each usage threshold once at global scope with a decimal unsigned
+64-bit value. Omission or zero disables that trigger only. Both directions
+count toward each total. The first threshold reached requests a rekey, even
+with `reneg-sec 0`. The existing mandatory reserves and hard limits still
+apply. See [key accounting](SECURITY_MODEL.md#bounds-and-cryptographic-policy).
 
 Certificate-only imports without `auth-user-pass` leave both caller credential
 sources unused. Applications that previously relied on the callback in such

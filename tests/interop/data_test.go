@@ -151,6 +151,40 @@ func TestDataRekeyOpenVPN26(t *testing.T) {
 	}
 }
 
+func TestRekeyUsageOpenVPN(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	f := makePKIFixture(t, interopPeer(t), pki)
+	for _, network := range []string{"tcp", "udp"} {
+		for _, trigger := range []string{"bytes", "packets"} {
+			t.Run(network+"/"+trigger, func(t *testing.T) {
+				port, echo := startDataPeer(t, f, network, "tls", false, "1.3", "AES-256-GCM", "--reneg-sec", "0")
+				cfg := f.config(pki, network, "tls", port, false)
+				cfg.DisableTimedRekey = true
+				if trigger == "bytes" {
+					cfg.RekeyBytes = 512
+				} else {
+					cfg.RekeyPackets = 4
+				}
+				c, app := connectData(t, cfg)
+				info, ok := c.ControlInfo()
+				if !ok || info.KeyID != 0 {
+					t.Fatal("missing initial generation")
+				}
+				for i := range 2 {
+					roundtrip(t, app, echo, info.TunnelIP.AsSlice(), bytes.Repeat([]byte{byte(i)}, 128))
+				}
+				waitForKeyID(t, c, 1)
+				roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("after usage rekey"))
+				reports := c.RekeyReports()
+				if len(reports) != 1 || reports[0].Code != "" || reports[0].KeyID != 1 ||
+					reports[0].PeerInitiated || !reports[0].KeyUsage || !reports[0].PeerDataReceived {
+					t.Fatalf("usage rekey handoff = %+v", reports)
+				}
+			})
+		}
+	}
+}
+
 func interopPeer(t *testing.T) string {
 	t.Helper()
 	path := os.Getenv("OPENVPN_INTEROP_BIN")

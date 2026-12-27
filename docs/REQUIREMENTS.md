@@ -21,12 +21,12 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-009 | Support tls-auth, tls-crypt and tls-crypt-v2 in the declared compatibility matrix. | MUST, staged by milestone |
 | FR-010 | Implement control-channel ACK, retransmission, packet IDs and replay protection. | MUST |
 | FR-011 | Negotiate and implement the declared AES-128-GCM, AES-256-GCM and ChaCha20-Poly1305 data ciphers. | MUST |
-| FR-012 | Implement protocol-correct data packet IDs, replay defense and key generation selection. | MUST |
-| FR-013 | Implement key derivation and rekey for the declared compatibility matrix. Preserve authentication, nonce limits and bounded key handoff during promotion. | MUST |
+| FR-012 | Implement protocol-correct data packet IDs, replay defense and key generation selection. Client and server may tighten the UDP data replay limits of 64 IDs and 15 seconds. Keep authenticated commits per generation, strictly increasing TCP data IDs and separate protected control state. | MUST |
+| FR-013 | Implement key derivation and rekey for the declared compatibility matrix. Optional byte and packet thresholds may only advance a rekey. Preserve authentication, mandatory usage reserves, nonce limits and bounded key handoff during promotion. | MUST |
 | FR-014 | Parse OVPN profiles, including inline and external CA/cert/key/auth material. | MUST |
 | FR-015 | Support multiple remote entries, remote-random, connection blocks and per-remote proto/port. | MUST |
 | FR-016 | Preserve per-endpoint TLS identity and transport settings during failover. | MUST |
-| FR-017 | Provide bounded connect/handshake timeouts, context cancellation and graceful Close. | MUST |
+| FR-017 | Provide bounded connect/handshake timeouts, context cancellation and graceful Close. Session leases must support cancellable readiness waits and join the previous lease before restart. | MUST |
 | FR-018 | Provide reconnect policy with bounded/unbounded attempt configuration and exponential backoff with jitter. | MUST |
 | FR-019 | Expose an injectable packet transport for proxy/custom transport integration. | MUST |
 | FR-020 | Expose a packet-oriented API for an external TUN or Xray adapter. | MUST |
@@ -68,8 +68,9 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 
 - Server mode was deferred in the original client release. The [SDK roadmap](https://github.com/HamedSanaei/openvpn-go/issues/229) tracks native server development.
 - TAP, bridging and L2 Ethernet.
-- Data compression. Explicit provider import may support its uncompressed framing.
-- Legacy non-AEAD data ciphers and obsolete key method 1 unless a real compatibility case is approved.
+- Obsolete key method 1 unless a verified deployment requires it and a compatibility case is approved.
+- Static-key VPN, TLS 1.0/1.1, selectable MD5 authentication and certificate verification bypasses.
+- Data compression and non-AEAD data ciphers. Explicit compatibility settings may handle uncompressed framing and advisory cipher hints. [C09 exclusions and criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09)
 - Scripts, plugins and arbitrary external command execution from profiles.
 - Route/DNS mutation and privileged OS configuration.
 - Management interface emulation.

@@ -1642,6 +1642,24 @@ func TestNativeServerOpenVPNAccountingAndDisconnect(t *testing.T) {
 					snapshot.RXBytes == uint64(28+len(tagA1)) &&
 					snapshot.TXPackets == 1 && snapshot.TXBytes == uint64(28+len("ok4:"+tagA1))
 			})
+			assertUnchanged := func(want openserver.SessionSnapshot) {
+				t.Helper()
+				got := waitNativeSessionSnapshot(t, server, "unrelated online session", func(s openserver.SessionSnapshot) bool {
+					return s.ID == want.ID && s.Online
+				})
+				// Linux can send ICMPv6 router solicitations on each newly
+				// configured TUN. These IPv4-only sessions reject them as
+				// unowned sources. Only that drop counter may increase.
+				if got.SourceOwnershipDrops < want.SourceOwnershipDrops {
+					t.Fatalf("source ownership drops decreased: before=%+v after=%+v", want, got)
+				}
+				want.SourceOwnershipDrops = got.SourceOwnershipDrops
+				if got != want {
+					t.Fatalf("unrelated session changed: before=%+v after=%+v", want, got)
+				}
+			}
+			assertUnchanged(a2)
+			assertUnchanged(bob)
 			if !server.DisconnectSession(a1.ID) || server.DisconnectSession(a1.ID) {
 				t.Fatal("targeted DisconnectSession acceptance was not exactly once")
 			}
@@ -1664,6 +1682,8 @@ func TestNativeServerOpenVPNAccountingAndDisconnect(t *testing.T) {
 			waitNativeSessions(t, server, "alice1 session removal", func(sessions []openserver.SessionSnapshot) bool {
 				return len(sessions) == 2
 			})
+			assertUnchanged(a2)
+			assertUnchanged(bob)
 
 			const tagA2 = "acct-a2-after-a1"
 			checkBoundUDP4(t, devA2, pushA2.ip4, pushA2.gw4, serverApp, tagA2)
@@ -1703,6 +1723,7 @@ func TestNativeServerOpenVPNAccountingAndDisconnect(t *testing.T) {
 			waitNativeSessions(t, server, "alice2 session removal", func(sessions []openserver.SessionSnapshot) bool {
 				return len(sessions) == 1
 			})
+			assertUnchanged(bobLive)
 
 			const tagBob2 = "acct-bob-after-user-disconnect"
 			checkBoundUDP4(t, devBob, pushBob.ip4, pushBob.gw4, serverApp, tagBob2)
@@ -1891,17 +1912,25 @@ func TestNativeServerOpenVPNMultiClientPoolAndRekey(t *testing.T) {
 				cfg.Control = tc.ctrl
 				cfg.CookiePolicy = tc.cookie
 				cfg.RekeyInterval = tc.rekeyInterval
-				port, serverApp := startNativeTestServer(t, tc.network, cfg)
+				finals := make(chan openserver.SessionSnapshot, 2)
+				cfg.OnSessionClosed = func(s openserver.SessionSnapshot) { finals <- s }
+				server, port, serverApp := startNativeTestServerFull(t, tc.network, cfg)
 				device := fmt.Sprintf("tunrk%02d", i)
 				profile := nativeProtectedProfile(pki, pki.Client, tc.network, port, device, tc.mode, staticKey, nil, tc.clientExtra)
 				proc := launchNativeClientProcess(t, peer, profile, device)
 				initialLog := waitNativeConnected(t, proc, 8*time.Second)
 				push := parseNativePushReply(t, initialLog)
-				if !push.ip4.IsValid() || !push.gw4.IsValid() {
-					t.Fatalf("missing IPv4 push for rekey: %+v", push)
+				if !push.ip4.IsValid() || !push.gw4.IsValid() || !push.hasPeer {
+					t.Fatalf("incomplete push for rekey: %+v", push)
 				}
 				configureLinkFromPush(t, device, push)
-				checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "before-rekey-"+tc.name)
+				before, after := "before-rekey-"+tc.name, "after-rekey-"+tc.name
+				checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, before)
+				initial := waitNativeSessionSnapshot(t, server, "before rekey", func(s openserver.SessionSnapshot) bool {
+					return s.Online && s.PeerID == push.peerID && s.IPv4 == push.ip4 &&
+						s.RXPackets == 1 && s.RXBytes == uint64(28+len(before)) &&
+						s.TXPackets == 1 && s.TXBytes == uint64(28+len("ok4:"+before))
+				})
 
 				// Require actual second data-channel cipher installation on the
 				// SAME session (strictly 1 Initialization Sequence Completed and
@@ -1933,8 +1962,27 @@ func TestNativeServerOpenVPNMultiClientPoolAndRekey(t *testing.T) {
 					raw, _ := os.ReadFile(proc.logPath)
 					t.Fatalf("official client did not complete in-session data-channel rekey:\n%s", raw)
 				}
-				checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, "after-rekey-"+tc.name)
+				checkBoundUDP4(t, device, push.ip4, push.gw4, serverApp, after)
+				live := waitNativeSessionSnapshot(t, server, "after rekey", func(s openserver.SessionSnapshot) bool {
+					return s.Online && s.ID == initial.ID && s.PeerID == initial.PeerID &&
+						s.UserID == initial.UserID && s.ConnectedAt.Equal(initial.ConnectedAt) && s.IPv4 == initial.IPv4 &&
+						s.RXPackets == 2 && s.RXBytes == initial.RXBytes+uint64(28+len(after)) &&
+						s.TXPackets == 2 && s.TXBytes == initial.TXBytes+uint64(28+len("ok4:"+after))
+				})
+				if !server.DisconnectSession(live.ID) || server.DisconnectSession(live.ID) {
+					t.Fatal("expected exactly one accepted disconnect after rekey")
+				}
+				final := waitNativeFinalSnapshot(t, finals, live.ID)
+				if final.Online || final.EndedAt.IsZero() || final.TerminalReason != "disconnected" ||
+					final.UserID != live.UserID || final.PeerID != live.PeerID || final.IPv4 != live.IPv4 ||
+					final.RXPackets != live.RXPackets || final.RXBytes != live.RXBytes ||
+					final.TXPackets != live.TXPackets || final.TXBytes != live.TXBytes {
+					t.Fatalf("rekey disconnect accounting: live=%+v final=%+v", live, final)
+				}
 				proc.stop(t)
+				waitNativeSessions(t, server, "rekey session removal", func(s []openserver.SessionSnapshot) bool {
+					return len(s) == 0
+				})
 			})
 		}
 	})
