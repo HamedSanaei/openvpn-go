@@ -112,7 +112,7 @@ func TestPacketBudgetAndApplyTunnelMTUComposition(t *testing.T) {
 
 func TestUncompressedLZOWithoutFragmentation(t *testing.T) {
 	const frameLimit = 1400
-	opts := Options{MaxPacketSize: frameLimit, TLS: tlscontrol.Options{AllowLZOStub: true}}
+	opts := Options{MaxPacketSize: frameLimit, TLS: tlscontrol.Options{Framing: tlscontrol.LZOStub}}
 	_, mtu, fragments, err := packetBudget(nil, opts, false)
 	if err != nil || mtu != frameLimit-data.Overhead-1 || fragments != nil {
 		t.Fatalf("stub framing budget = %d, fragments present = %v, error = %v", mtu, fragments != nil, err)
@@ -320,8 +320,8 @@ func newMTUSession(t *testing.T, mtu, frameLimit int, udp, dataV1 bool, fragment
 	var localFrag, peerFrag *fragmenter
 	if fragmentSize != 0 {
 		chunk := (min(fragmentSize, frameLimit) - fragmentHeaderSize - data.Overhead) &^ 3
-		localFrag = &fragmenter{chunkSize: chunk}
-		peerFrag = &fragmenter{chunkSize: chunk}
+		localFrag = &fragmenter{chunkSize: chunk, framing: tlscontrol.LZOStub}
+		peerFrag = &fragmenter{chunkSize: chunk, framing: tlscontrol.LZOStub}
 	}
 	s := &Session{
 		mux: mux, ctx: t.Context(), packetMTU: mtu, channel: channel, fragments: localFrag,

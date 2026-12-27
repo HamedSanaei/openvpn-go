@@ -68,7 +68,8 @@ func TestCapabilityProfileImports(t *testing.T) {
 			end := cfg.Endpoints[0]
 			if end.Host != tc.host || end.Network != tc.network || end.VerifyX509Name.Mode != tc.identity ||
 				tc.identity == client.X509CommonName && end.VerifyX509Name.Value != opts.ServerName ||
-				end.ExpressVPNFragmentSize != tc.fragment || end.ExplicitExitNotify != tc.exit || end.UncompressedLZO != tc.stub ||
+				end.FragmentSize != tc.fragment || end.ExpressVPNFragmentSize != 0 ||
+				end.ExplicitExitNotify != tc.exit || end.UncompressedLZO != (tc.stub || tc.fragment != 0) ||
 				cfg.TLS.AllowPasswordOnly != tc.passwordOnly || cfg.RekeyInterval != tc.rekey || !slices.Equal(cfg.DataCiphers, tc.ciphers) {
 				t.Fatalf("unexpected endpoint or policy: %+v, password-only=%v, ciphers=%v, rekey=%v",
 					end, cfg.TLS.AllowPasswordOnly, cfg.DataCiphers, cfg.RekeyInterval)
@@ -140,8 +141,8 @@ func TestCapabilityPolicyRejectsUnsafeProfiles(t *testing.T) {
 		{"conflicting exact identity", "verify-x509-name override name\n", "verify-x509-name", cn, CodeConflict},
 		{"prefix without server usage", "verify-x509-name example name-prefix\n" + pki, "verify-x509-name", compat, CodeConflict},
 		{"prefix without CA", "verify-x509-name example name-prefix\nremote-cert-tls server\n", "verify-x509-name", compat, CodeConflict},
-		{"fragment without stub", "fragment 1300\n" + pki, "fragment", compat, CodeConflict},
-		{"fragment without tls-auth", fragments + pki, "fragment", compat, CodeConflict},
+		{"fragment without caller opt-in", "fragment 1300\n" + pki, "fragment", Options{AllowCompatHints: true}, CodeUnsupported},
+		{"fragment with fixed cipher", "fragment 1300\ncompat-fixed-aead AES-256-GCM\n" + pki, "fragment", compat, CodeConflict},
 		{"fragment over TCP", "remote vpn.example.test 443 tcp\n" + fragments + pki + section("tls-auth", staticFixture()), "remote", compat, CodeValue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

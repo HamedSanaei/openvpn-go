@@ -253,7 +253,7 @@ func leaseUsage(cfg client.Config, size int, adapter AdapterReservation) (Usage,
 	// Two packet queues, bounded working frames, UDP scratch and rekey ciphertext.
 	core := int64(2*queue+6)*int64(size) + transport.MaxPacketSize + 1 + session.MaxEarlyRekeyBytes
 	for _, endpoint := range cfg.Endpoints {
-		if endpoint.ExpressVPNFragmentSize != 0 {
+		if endpoint.FragmentSize != 0 || endpoint.ExpressVPNFragmentSize != 0 {
 			core += 32 * (int64(size) + 1)
 			break
 		}

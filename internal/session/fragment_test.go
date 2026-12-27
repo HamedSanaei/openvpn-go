@@ -16,7 +16,7 @@ import (
 )
 
 func TestLegacyUDPFragmentReassembly(t *testing.T) {
-	f := fragmenter{}
+	f := fragmenter{framing: tlscontrol.LZOStub}
 	now := time.Now()
 	wrap := func(keyID byte, pid uint32) []byte {
 		packet := make([]byte, 8)
@@ -115,7 +115,7 @@ func TestIncompleteFragmentIsNotADrop(t *testing.T) {
 }
 
 func TestFragmentOutcomesDistinguishIncompleteRejectedExpiredAndOverflow(t *testing.T) {
-	f := fragmenter{}
+	f := fragmenter{framing: tlscontrol.LZOStub}
 	now := time.Now()
 	wrap := func(keyID byte, pid uint32) []byte {
 		packet := make([]byte, 8)
@@ -147,7 +147,7 @@ func TestFragmentOutcomesDistinguishIncompleteRejectedExpiredAndOverflow(t *test
 		t.Fatal("expired fragment state was not counted")
 	}
 
-	f = fragmenter{pending: make(map[fragmentKey]*fragmentSet)}
+	f = fragmenter{framing: tlscontrol.LZOStub, pending: make(map[fragmentKey]*fragmentSet)}
 	for i := 0; i < maxPendingPackets; i++ {
 		f.pending[fragmentKey{firstPacket: uint32(100 + i), epoch: 1}] = &fragmentSet{
 			bytes: make([]byte, mtu+1), expires: now.Add(time.Minute), stride: 4,
@@ -169,7 +169,7 @@ func TestFragmentEncoderRecordLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := fragmenter{chunkSize: 228}
+	f := fragmenter{chunkSize: 228, framing: tlscontrol.LZOStub}
 	for _, size := range []int{0, 229, 65536, 228} {
 		f.chunkSize = size
 		if _, err := f.seal(ch, make([]byte, 228*32)); !errors.Is(err, tunnel.ErrMTUExceeded) || f.sequence != 0 {
@@ -212,7 +212,7 @@ func TestKeepaliveUsesActiveDataFraming(t *testing.T) {
 			info: tlscontrol.Negotiation{PingInterval: time.Second}}
 		want := []byte(data.Keepalive)
 		if enabled {
-			s.fragments = &fragmenter{chunkSize: 1280}
+			s.fragments = &fragmenter{chunkSize: 1280, framing: tlscontrol.LZOStub}
 			want = append([]byte{0, 0, 0, 0, uncompressedLZO}, want...)
 		}
 		if due, err := s.maintain(time.Now()); err != nil || !due {

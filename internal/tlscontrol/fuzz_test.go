@@ -16,7 +16,7 @@ func FuzzControlPush(f *testing.F) {
 	const temp = "AUTH_FAILED,TEMP[backoff 42,advance no]: No free IP addresses"
 	const openURL = "INFO_PRE,OPEN_URL:https://login.example.test/start?state=one"
 	for _, seed := range []string{
-		"", valid, valid + ",compress lz4", valid + ",ping-exit 1", valid + ",ping-restart 2",
+		"", valid, valid + ",compress lz4", valid + ",compress stub", valid + ",compress stub-v2", valid + ",ping-exit 1", valid + ",ping-restart 2",
 		"PUSH_REPLY,key-derivation tls-ekm,push-continuation 2\x00PUSH_REPLY,peer-id 5,cipher AES-256-GCM,push-continuation 1",
 		classic, classicFallback,
 		"PUSH_REPLY,peer-id 5,key-derivation tls-ekm,cipher AES-256-GCM",
@@ -45,6 +45,12 @@ func FuzzControlPush(f *testing.F) {
 				}
 				break
 			}
+		}
+
+		for _, mode := range []Framing{LZOStub, Stub, StubV2} {
+			stub := pushState{allowed: []string{"AES-256-GCM"}, framing: mode}
+			_, _ = stub.add(input)
+			clear(stub.token)
 		}
 
 		classicOffers := []string{"AES-256-GCM", "AES-192-GCM", "AES-128-GCM"}

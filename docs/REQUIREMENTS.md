@@ -43,7 +43,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | SEC-003 | Packet and profile parsers reject malformed, oversized and truncated input safely. | Fuzzing and boundary tests |
 | SEC-004 | Control and data replay windows reject duplicates and stale packet IDs. | Property and replay tests |
 | SEC-005 | Queues, buffers, retries and parser nesting have explicit limits. | Load and adversarial tests |
-| SEC-006 | No compression or weak legacy data cipher is silently enabled. | Profile validation tests |
+| SEC-006 | No compression or weak legacy data cipher is silently enabled. For explicitly authorized client DATA_V2 framing, accept only uncompressed IP packets and keepalives. Reject compression and changes to the selected framing. | Profile, push and data framing tests |
 | SEC-007 | Cryptographic primitives come from Go standard libraries or reviewed maintained packages. | Dependency and code review |
 | SEC-008 | Secret material is not retained longer than needed; best-effort zeroization limitations are documented. | Design review |
 | SEC-009 | Endpoint failover does not bypass certificate identity validation. | Multi-endpoint TLS tests |
@@ -67,7 +67,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 
 - Server mode was deferred in the original client release. The [SDK roadmap](https://github.com/HamedSanaei/openvpn-go/issues/229) tracks native server development.
 - TAP, bridging and L2 Ethernet.
-- Data compression. Explicit provider import may support its uncompressed framing.
+- Data compression. Explicit client configuration may enable uncompressed framing and bounded UDP fragmentation. See [the framing decision](adr/0010-expressvpn-udp-framing.md).
 - Legacy non-AEAD data ciphers and obsolete key method 1 unless a real compatibility case is approved.
 - Scripts, plugins and arbitrary external command execution from profiles.
 - Route/DNS mutation and privileged OS configuration.

@@ -34,6 +34,16 @@ type Link struct {
 	terminal    error
 }
 
+// Framing is fixed by the local configuration, never negotiated into a
+// different format. No mode permits compression.
+type Framing string
+
+const (
+	LZOStub Framing = "comp-lzo no"
+	Stub    Framing = "stub"
+	StubV2  Framing = "stub-v2"
+)
+
 type Options struct {
 	TLS                *tls.Config
 	Network            string
@@ -48,7 +58,7 @@ type Options struct {
 	FixedDataV1        bool
 	ClassicKM2         bool
 	DataCipherFallback string
-	AllowLZOStub       bool
+	Framing            Framing
 	AdvertiseFragment  bool
 	AdvertiseDNS       bool
 	AdvertiseAuthTemp  bool
@@ -61,9 +71,16 @@ func validateClientOptions(opts Options) error {
 		(opts.Interaction.Challenge == nil || !ValidStaticChallengePrompt(opts.Interaction.StaticChallenge.Prompt)) {
 		return ErrConfig
 	}
+	switch opts.Framing {
+	case "", LZOStub, Stub, StubV2:
+	default:
+		return ErrConfig
+	}
+	if (opts.Framing != "" || opts.AdvertiseFragment) && (opts.ClassicKM2 || opts.FixedAEAD != "" || opts.FixedDataV1) {
+		return ErrConfig
+	}
 	if opts.ClassicKM2 {
-		if opts.FixedAEAD != "" || opts.FixedDataV1 || len(opts.Ciphers) == 0 ||
-			opts.AllowLZOStub || opts.AdvertiseFragment {
+		if opts.FixedAEAD != "" || opts.FixedDataV1 || len(opts.Ciphers) == 0 {
 			return ErrConfig
 		}
 		offer, err := crypt.ClassicDataCiphers(opts.Ciphers)
@@ -210,7 +227,7 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 			fixedAEAD: opts.FixedAEAD, fixedDataV1: opts.FixedDataV1,
 			classicKM2: opts.ClassicKM2, dataCipherFallback: opts.DataCipherFallback,
 			peerOptionCipher: peerOptions.optionCipher, peerOptionCipherState: peerOptions.optionCipherState,
-			allowLZOStub: opts.AllowLZOStub,
+			framing: opts.Framing,
 		}
 		pending := pendingAuth{Interaction: opts.Interaction, retry: opts.AuthRetry}
 		defer pending.close()

@@ -18,6 +18,15 @@ import (
 // MaxEndpoints limits the number of configured remote candidates.
 const MaxEndpoints = 64
 
+// StubFraming selects an uncompressed OpenVPN packet format. The zero
+// value leaves IP packets and keepalives unchanged.
+type StubFraming string
+
+const (
+	StubFramingV1 StubFraming = "stub"
+	StubFramingV2 StubFraming = "stub-v2"
+)
+
 // Endpoint identifies a remote and its expected server identity.
 // Network defaults to udp and accepts tcp, udp4, udp6, tcp4 and tcp6.
 // Port defaults to 1194. An empty ServerName uses the configured Host.
@@ -57,12 +66,19 @@ type Endpoint struct {
 	// push a negotiated cipher. It must be included in the effective classic
 	// offer and match the peer's authenticated key-method option hint.
 	DataCipherFallback string
+	// FragmentSize limits the OpenVPN UDP payload to 256..65507 bytes.
+	// A nonzero value enables DATA_V2 fragmentation independently of any
+	// uncompressed framing. Both peers must select fragmentation.
+	FragmentSize int
+	// StubFraming selects "compress stub" or "compress stub-v2" without
+	// allowing compression. Cannot be combined with UncompressedLZO.
+	StubFraming StubFraming
 	// ExpressVPNFragmentSize enables legacy UDP fragmentation and uncompressed
-	// LZO framing for this endpoint. It bounds the outer OpenVPN UDP payload;
-	// zero selects the standard data channel framing.
+	// LZO framing with the ExpressVPN identity and authentication policy.
+	// Cannot be combined with FragmentSize or StubFraming.
 	ExpressVPNFragmentSize int
-	// UncompressedLZO enables legacy LZO framing without compression or
-	// fragmentation. ExpressVPNFragmentSize already enables this framing.
+	// UncompressedLZO selects "comp-lzo no" without enabling compression.
+	// ExpressVPNFragmentSize already enables this framing.
 	UncompressedLZO bool
 }
 
@@ -225,7 +241,7 @@ func (e *Endpoint) normalize() error {
 	if e.FixedAEADDataV1 && e.FixedAEAD == "" || e.FixedAEAD != "" && e.FixedAEAD != crypt.AES128GCM && e.FixedAEAD != crypt.AES256GCM {
 		return configError("fixed AEAD policy")
 	}
-	if e.ClassicKM2 && (e.FixedAEAD != "" || e.FixedAEADDataV1 || e.ExpressVPNFragmentSize != 0 || e.UncompressedLZO) ||
+	if e.ClassicKM2 && (e.FixedAEAD != "" || e.FixedAEADDataV1) ||
 		e.DataCipherFallback != "" && !e.ClassicKM2 {
 		return configError("classic KM2 policy")
 	}
@@ -246,9 +262,14 @@ func (e *Endpoint) normalize() error {
 	default:
 		return configError("endpoint network")
 	}
-	if size := e.ExpressVPNFragmentSize; size != 0 &&
+	if e.StubFraming != "" && (e.StubFraming != StubFramingV1 && e.StubFraming != StubFramingV2 || e.UncompressedLZO) ||
+		e.ExpressVPNFragmentSize != 0 && (e.FragmentSize != 0 || e.StubFraming != "") ||
+		e.hasFraming() && (e.FixedAEAD != "" || e.ClassicKM2) {
+		return configError("data framing policy")
+	}
+	if size := e.fragmentSize(); size != 0 &&
 		(!strings.HasPrefix(e.Network, "udp") || size < 256 || size > 65507) {
-		return configError("ExpressVPN UDP fragment size")
+		return configError("UDP fragment size")
 	}
 	e.LocalAddress = e.LocalAddress.Unmap()
 	if e.LocalAddress.IsValid() && (e.LocalAddress.IsMulticast() ||
@@ -282,4 +303,15 @@ func (e *Endpoint) normalize() error {
 		return configError("server name")
 	}
 	return nil
+}
+
+func (e Endpoint) fragmentSize() int {
+	if e.ExpressVPNFragmentSize != 0 {
+		return e.ExpressVPNFragmentSize
+	}
+	return e.FragmentSize
+}
+
+func (e Endpoint) hasFraming() bool {
+	return e.fragmentSize() != 0 || e.UncompressedLZO || e.StubFraming != ""
 }

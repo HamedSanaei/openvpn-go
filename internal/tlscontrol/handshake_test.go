@@ -166,12 +166,35 @@ func TestLegacyLZOStubPush(t *testing.T) {
 		{"duplicate", "comp-lzo no,comp-lzo no", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := pushState{allowed: []string{"AES-256-GCM"}, allowLZOStub: tc.enabled}
+			p := pushState{allowed: []string{"AES-256-GCM"}}
+			if tc.enabled {
+				p.framing = LZOStub
+			}
 			ok, err := p.add([]byte(base + tc.options))
 			if ok != tc.accepted || (err == nil) != tc.accepted {
 				t.Fatalf("unexpected compression framing result: %t, %v", ok, err)
 			}
 		})
+	}
+}
+
+func TestStubFramingPushRequiresExactLocalOptIn(t *testing.T) {
+	const base = "PUSH_REPLY,peer-id 13,key-derivation tls-ekm,cipher AES-256-GCM,"
+	for _, mode := range []Framing{"", LZOStub, Stub, StubV2} {
+		for _, directive := range []string{
+			"comp-lzo no", "compress stub", "compress stub-v2", "compress", "compress lzo",
+			"compress lz4", "compress lz4-v2", "compress migrate", "allow-compression asym",
+			"compress stub,compress stub", "compress stub-v2,compress stub-v2", "compress stub-v2,comp-lzo no",
+			"compress stub extra", "fragment 1300",
+		} {
+			p := pushState{allowed: []string{"AES-256-GCM"}, framing: mode}
+			want := mode == LZOStub && directive == "comp-lzo no" ||
+				mode == Stub && directive == "compress stub" || mode == StubV2 && directive == "compress stub-v2"
+			ok, err := p.add([]byte(base + directive))
+			if ok != want || (err == nil) != want {
+				t.Fatalf("mode %q, push %q accepted=%v, err=%v", mode, directive, ok, err)
+			}
+		}
 	}
 }
 
@@ -182,13 +205,19 @@ func TestKeyMethodAdvertisesConfiguredLegacyFraming(t *testing.T) {
 		wantLZO, wantFragment bool
 	}{
 		{"default", Options{}, false, false},
-		{"stub-only", Options{AllowLZOStub: true}, true, false},
-		{"fragmentation", Options{AllowLZOStub: true, AdvertiseFragment: true}, true, true},
+		{"stub-only", Options{Framing: LZOStub}, true, false},
+		{"fragmentation", Options{Framing: LZOStub, AdvertiseFragment: true}, true, true},
+		{"fragment-only", Options{AdvertiseFragment: true}, false, true},
+		{"swap", Options{Framing: Stub}, true, false},
+		{"stub-v2", Options{Framing: StubV2}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var wire bytes.Buffer
 			if err := writeKeyMethodOptions(&wire, "udp", "", []string{"AES-256-GCM"}, Credentials{}, tc.opts, nil); err != nil {
 				t.Fatal(err)
+			}
+			if bytes.Contains(wire.Bytes()[117:], []byte("IV_LZO=")) || bytes.Contains(wire.Bytes()[117:], []byte("IV_LZ4")) {
+				t.Fatal("advertised a compression algorithm")
 			}
 			written := wire.Bytes()[5+48+32+32:]
 			n := int(binary.BigEndian.Uint16(written))

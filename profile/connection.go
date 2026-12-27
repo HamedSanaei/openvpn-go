@@ -277,19 +277,21 @@ func (p *parser) appendEndpoint(e client.Endpoint, loc location, c connection) e
 		}
 	}
 	e.VerifyX509Name = p.identity
-	if p.fragment != 0 {
+	if p.opts.legacy == legacyExpress {
 		e.ExpressVPNFragmentSize = p.fragment
 		if c.protection == nil || c.protection.loc.name != "tls-auth" {
-			if p.opts.legacy == 0 {
-				return p.fragmentLoc.diagnostic(CodeConflict)
-			}
 			return (location{name: "tls-auth"}).diagnostic(CodeRequired)
 		}
-	} else if p.lzoStub.line != 0 {
-		if c.fixedAEAD != "" {
-			return p.lzoStub.diagnostic(CodeConflict)
+	} else {
+		if c.fixedAEAD != "" && p.fragment != 0 {
+			return p.fragmentLoc.diagnostic(CodeConflict)
 		}
-		e.UncompressedLZO = true
+		if c.fixedAEAD != "" && p.framingLoc.line != 0 {
+			return p.framingLoc.diagnostic(CodeConflict)
+		}
+		e.FragmentSize = p.fragment
+		e.StubFraming = p.stubFraming
+		e.UncompressedLZO = p.framingLoc.name == "comp-lzo"
 	}
 	e.LocalAddress, e.LocalPort = c.localAddress, c.localPort
 	e.TunnelMTU = c.mtu

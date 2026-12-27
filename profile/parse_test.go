@@ -764,10 +764,13 @@ func FuzzProfile(f *testing.F) {
 		testProfile + "auth-user-pass\nauth-retry interact\n" + pki,
 		testProfile + "auth-user-pass\nstatic-challenge \"Enter OTP\" 0\n" + pki,
 		testProfile + "auth-user-pass\nauth-retry invalid\n" + pki,
+		testProfile + "fragment 600\ncompress stub\n" + pki,
+		testProfile + "compress stub-v2\n" + pki,
 	} {
 		f.Add([]byte(source))
 	}
 	f.Fuzz(func(t *testing.T, source []byte) {
+		_, _ = InspectWithOptions(bytes.NewReader(source), Options{AllowLegacyUDPFragmentation: true, AllowStubFraming: true})
 		cfg, _, err := Parse(bytes.NewReader(source), Options{})
 		if err != nil {
 			var diagnostic *Diagnostic

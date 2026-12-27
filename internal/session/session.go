@@ -220,17 +220,16 @@ func packetBudget(raw transport.PacketConn, opts Options, udp bool) (int, int, *
 			frameLimit = min(frameLimit, limit)
 		}
 	}
-	mtu := frameLimit - data.Overhead
+	extra := framingOverhead(opts.TLS.Framing)
+	mtu := frameLimit - data.Overhead - extra
 	var fragments *fragmenter
 	if opts.FragmentSize != 0 {
 		limit := min(opts.FragmentSize, frameLimit)
-		if !udp || limit < fragmentHeaderSize+data.Overhead+68+1 {
+		if !udp || opts.FragmentSize < 256 || opts.FragmentSize > 65507 || limit < fragmentHeaderSize+data.Overhead+68+extra {
 			return 0, 0, nil, tlscontrol.ErrNegotiation
 		}
-		fragments = &fragmenter{chunkSize: (limit - fragmentHeaderSize - data.Overhead) &^ 3}
-		mtu = min(opts.MaxPacketSize, fragments.chunkSize*maxFragments-1)
-	} else if opts.TLS.AllowLZOStub {
-		mtu-- // Uncompressed LZO marker.
+		fragments = &fragmenter{chunkSize: (limit - fragmentHeaderSize - data.Overhead) &^ 3, framing: opts.TLS.Framing}
+		mtu = min(opts.MaxPacketSize, fragments.chunkSize*maxFragments-extra)
 	}
 	if opts.TunnelMTU != 0 {
 		mtu = min(mtu, opts.TunnelMTU)
@@ -399,23 +398,19 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 		packets, err = s.fragments.seal(s.channel, plain)
 	} else {
 		payload := plain
-		extra := 0
-		if s.opts.TLS.AllowLZOStub {
-			extra = 1
-			if cap(s.plainBuffer) < len(plain)+1 {
-				s.plainBuffer = make([]byte, len(plain)+1)
+		extra := framingOverhead(s.opts.TLS.Framing)
+		if extra != 0 {
+			if cap(s.plainBuffer) < len(plain)+extra {
+				s.plainBuffer = make([]byte, len(plain)+extra)
 			}
-			framed := s.plainBuffer[:len(plain)+1]
-			framed[0] = uncompressedLZO
-			copy(framed[1:], plain)
-			payload = framed
+			payload = framePacket(s.opts.TLS.Framing, s.plainBuffer, plain)
 		}
 		if s.writeBuffer == nil {
 			s.writeBuffer = make([]byte, 0, s.packetMTU+data.Overhead+extra)
 		}
 		var packet []byte
 		packet, err = s.channel.SealInto(s.writeBuffer, payload)
-		if s.opts.TLS.AllowLZOStub {
+		if extra != 0 {
 			clear(payload)
 		}
 		packets = [][]byte{packet}
@@ -482,8 +477,8 @@ func (s *Session) receive(wrapped []byte) error {
 				s.fragmentOverflowDrops.Add(1)
 			}
 			keepalive = data.IsKeepalive(packet)
-		} else if !keepalive && s.opts.TLS.AllowLZOStub {
-			packet = stripLZO(packet)
+		} else if !keepalive && s.opts.TLS.Framing != "" {
+			packet = unframePacket(s.opts.TLS.Framing, packet)
 			keepalive = data.IsKeepalive(packet)
 		}
 		if keepalive {
