@@ -24,13 +24,13 @@ client  -> {session, failover, hostname, cleanup, control, tlscontrol,
             crypt, data, observability, transport, tunnel}
 server  -> {cleanup, control, tlscontrol, crypt, data, wire,
             observability, transport, tunnel}
-session -> {control, tlscontrol, crypt, data, observability, transport, tunnel}
+session -> {control, tlscontrol, crypt, data, mss, observability, transport, tunnel}
 tlscontrol -> {control, crypt, httpsurl, pemutil, observability, tunnel}
 control -> {wire, transport, pemutil, observability}
 data    -> {crypt, wire}
 crypt   -> golang.org/x/crypto/chacha20poly1305
 wire, transport, tunnel, cleanup, failover, hostname, httpsurl,
-observability, pemutil -> standard library
+mss, observability, pemutil -> standard library
 ```
 
 The [build guard](../../tests/architecture/imports_test.go) runs
