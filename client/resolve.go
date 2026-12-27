@@ -149,8 +149,13 @@ type candidateCursor struct {
 	// peer is the actual address of the last successful native hostname
 	// socket. It is used only for a direct TCP retry after a post-dial
 	// failure; explicit resolver candidates keep host/position.
-	peer netip.Addr
+	peer   netip.Addr
+	repeat bool
 }
+
+// repeatNext retries the same numeric destination on the next dial. It is
+// used for server hints that explicitly require retrying the same address.
+func (c *candidateCursor) repeatNext() { c.repeat = true }
 
 // nativeTCPDelegated reports whether this endpoint uses the default direct
 // TCP dialer with delegated hostname resolution.
@@ -187,15 +192,26 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 		return nil, "", errors.Join(errResolution, err)
 	}
 	// A socket can connect before OpenVPN has replied. Start after the
-	// selected address when retrying with freshly resolved candidates.
+	// selected address when retrying with freshly resolved candidates. An
+	// explicit same-address retry starts at the previous destination.
+	repeat := cursor.repeat
+	cursor.repeat = false
 	start := 0
 	if nativeRetry {
 		if previous := slices.Index(hosts, cursor.peer.String()); previous >= 0 {
-			start = (previous + 1) % len(hosts)
+			if repeat {
+				start = previous
+			} else {
+				start = (previous + 1) % len(hosts)
+			}
 		}
 	} else if cursor.host != "" {
 		if previous := slices.Index(hosts, cursor.host); previous >= 0 {
-			start = (previous + 1) % len(hosts)
+			if repeat {
+				start = previous
+			} else {
+				start = (previous + 1) % len(hosts)
+			}
 		} else {
 			start = min(cursor.position, len(hosts)-1)
 		}

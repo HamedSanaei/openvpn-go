@@ -47,44 +47,81 @@ dependencies.
 
 `client.Config.Authentication.Credentials` obtains fresh credentials
 over a verified TLS connection when the session has no server token.
-It is exclusive with static credentials. Initial setup supports documented
-`AUTH_PENDING` timeouts and `INFO_PRE,CR_TEXT` prompts. The configured
-handshake deadline also bounds interaction by default. A nonzero
+It is exclusive with static credentials. All authentication callbacks run
+only after TLS server identity verification succeeds. Initial setup supports
+documented `AUTH_PENDING` timeouts and `INFO_PRE,CR_TEXT` prompts. The
+configured handshake deadline also bounds interaction by default. A nonzero
 `Authentication.PendingTimeout` gives one verified `AUTH_PENDING`
 message a separate budget capped by the server's request, the configured
 duration and the connection caller's deadline. The cap is five minutes.
 `Authentication.AllowPassivePending` permits waiting for the authenticated
 server's decision without registering local UI callbacks. A challenge or
-web handoff still requires its corresponding callback. The client
-accepts up to four text prompts per handshake and sends bounded, base64-encoded
-`CR_RESPONSE` replies. The application owns user interaction and must
-honor cancellation. Treat prompt and URL text as sensitive peer input.
+web handoff still requires its corresponding callback. The client accepts
+bounded text prompts and sends bounded, base64-encoded `CR_RESPONSE`
+replies. The application owns user interaction and must honor cancellation.
+Treat prompt, challenge state and URL text as sensitive peer input.
+
+`Authentication.StaticChallenge` (or profile directive
+`static-challenge "Enter OTP" 0|1`) asks `Authentication.Challenge` for a
+static response whenever fresh credentials are acquired without a valid
+session token and sends `SCRV1:<base64-password>:<base64-response>` as the
+password field. Prompt length/encoding, echo flag, duplicates and required
+callbacks are validated before dialing; the final encoded field must fit the
+bounded key-method password limit. A server-issued `auth-token` takes
+precedence over credential and challenge callbacks on later rekeys, so a
+valid token does not cause another OTP prompt. Dynamic
+`AUTH_FAILED,CRV1:<flags>:<state>:<base64-username>:<challenge-text>` is
+parsed with bounded UTF-8/base64/field checks and challenge text may contain
+colons. A subsequent verified connection sends
+`CRV1::<state>::<response>` with the decoded username, while retaining the
+challenge state only for that authentication sequence and authenticated peer.
+Challenges are single-use and repeated/stale state identifiers are rejected.
+
+`RetryPolicy.AuthRetry` controls peer `AUTH_FAILED` handling. The zero-value
+`AuthRetryNone` remains terminal. `AuthRetryInteract` permits bounded retries
+using fresh credentials or interactive callbacks; `AuthRetryNoInteract` reuses
+credentials already acquired for that sequence and never starts new
+credential, OTP or web prompts. An authentication sequence has independent
+finite auth-retry and challenge-prompt budgets (up to four), even with
+`UnlimitedAttempts` network retries. Documented temporary failures
+`AUTH_FAILED,TEMP[backoff N,advance no|addr|remote]: ...` honor the server
+minimum backoff without shortening it, reject hints exceeding the configured
+`MaxBackoff`, and use the existing candidate/endpoint order for address or
+remote advancement. TLS identity, certificate, cryptographic policy,
+malformed negotiation, cancellation and transport failures are never classified
+as retryable authentication failures. Attempt reports and events retain only
+redacted codes and delays; peer reasons, prompts, credentials, tokens and
+callback errors never appear in diagnostics or logs.
 
 A server-issued `auth-token` and an optional token username are scoped
-to the session. A username from the initial push is held as token
-metadata until a token is installed. It does not change the username or
-password sent for ordinary credentials. Live refreshes must include a
-token. The installed token takes precedence on rekey. The client treats
-every `AUTH_FAILED`, including an expired token reported as `AUTH_FAILED,SESSION:`, as
-terminal for that operation. An explicit new connection reacquires
-credentials from the callback. Peer text and callback errors are
-omitted from diagnostics, events and logs. [Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#name-control-channel-messages) · [OpenVPN management protocol](https://github.com/OpenVPN/openvpn/blob/master/doc/management-notes.txt)
+to the session. A username from the initial push or dynamic CRV1 username
+change is held as token metadata until a token is installed. Live refreshes
+must include a token, and the installed token takes precedence on rekey.
+Expired tokens (`AUTH_FAILED,SESSION:`) are never resubmitted: without auth
+retry the failure is terminal; with an explicit retry mode a new connection
+reacquires permitted credentials. An explicit new connection reacquires
+credentials according to the configured policy. Peer text and callback
+errors are omitted from diagnostics, events and logs.
+[Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#name-control-channel-messages) · [OpenVPN management protocol](https://github.com/OpenVPN/openvpn/blob/master/doc/management-notes.txt)
 
-Set `Authentication.WebAuth` to opt into one HTTPS `WEB_AUTH` handoff
-during pending authentication. The core waits for the verified VPN
-server's result. It never opens a browser or exchanges SAML assertions.
-`integrations/webauth.New` supports applications with a provider that
-can round-trip application-generated state to a registered HTTPS
-callback. It compares the login and callback HTTPS authorities with
-the default port normalized, matches the exact escaped callback path
-and verifies one-use state within the interaction deadline. Applications supply the
-browser and listener, and own navigation and redirect policy.
+Set `Authentication.WebAuth` to opt into one HTTPS `WEB_AUTH` or standalone
+`INFO_PRE,OPEN_URL` handoff during pending authentication. When enabled, the
+client advertises `IV_SSO=...webauth,openurl...`; it is not advertised for
+other configurations. Both message forms are validated with the shared HTTPS
+URL policy (HTTPS only, no userinfo, bounded length, no controls/backslash/
+fragment), and `integrations/webauth.New` supplies the configured login
+origin, callback path and one-use state policy. The core waits for the
+verified VPN server's result and never launches a browser, fetches a URL or
+exchanges SAML assertions. A successful callback only completes the local
+handoff; the session becomes active only after authenticated server
+confirmation and successful negotiation. Open handoffs are bounded per
+authentication sequence and by the configured pending deadline.
 
 The integration is tested with a mock provider. Provider-specific
 profiles, AWS's CRV1 SAML flow, deferred rekey prompts, proprietary
-loopback endpoints, implicit token extraction, deprecated `OPEN_URL` and
-`WEB_AUTH` proxy or hidden webview modes remain unsupported. Evaluate
-provider-specific protocols with a mock IdP or an authorized lab.
+loopback endpoints, implicit token extraction and `WEB_AUTH` proxy or hidden
+webview modes remain unsupported. Evaluate provider-specific protocols with
+a mock IdP or an authorized lab.
 [OpenVPN web authentication](https://github.com/OpenVPN/openvpn-rfc/blob/master/webauth.md) · [OpenVPN 3 Core](https://openvpn.github.io/openvpn3/)
 
 ## Resolution and shutdown

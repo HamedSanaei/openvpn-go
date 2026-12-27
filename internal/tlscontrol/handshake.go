@@ -51,10 +51,16 @@ type Options struct {
 	AllowLZOStub       bool
 	AdvertiseFragment  bool
 	AdvertiseDNS       bool
+	AdvertiseAuthTemp  bool
 	ServerPollTimeout  time.Duration
+	AuthRetry          *AuthRetryState
 }
 
 func validateClientOptions(opts Options) error {
+	if opts.Interaction.StaticChallenge != nil &&
+		(opts.Interaction.Challenge == nil || !ValidStaticChallengePrompt(opts.Interaction.StaticChallenge.Prompt)) {
+		return ErrConfig
+	}
 	if opts.ClassicKM2 {
 		if opts.FixedAEAD != "" || opts.FixedDataV1 || len(opts.Ciphers) == 0 ||
 			opts.AllowLZOStub || opts.AdvertiseFragment {
@@ -93,7 +99,15 @@ func validatePreviousNegotiation(opts Options, previous Negotiation) error {
 }
 
 func Establish(ctx context.Context, stream *control.Stream, opts Options, previous *Negotiation) (_ *Link, failure error) {
-	defer func() { failure = streamError(stream, failure) }()
+	defer func() {
+		if failure != nil {
+			var authFailure *AuthFailure
+			if errors.As(failure, &authFailure) && authFailure.Challenge != nil && opts.Interaction.Challenge == nil {
+				failure = &AuthFailure{TokenExpired: authFailure.TokenExpired}
+			}
+		}
+		failure = streamError(stream, failure)
+	}()
 	if err := validateClientOptions(opts); err != nil {
 		return nil, err
 	}
@@ -162,7 +176,7 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 		defer classic.Clear()
 	}
 	observability.Enter(ctx, observability.PhaseCredentials)
-	user, err := opts.Auth.forHandshake(ctx, opts.Interaction.Credentials)
+	user, err := opts.Auth.forHandshake(ctx, opts.Interaction, opts.AuthRetry)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +212,7 @@ func Establish(ctx context.Context, stream *control.Stream, opts Options, previo
 			peerOptionCipher: peerOptions.optionCipher, peerOptionCipherState: peerOptions.optionCipherState,
 			allowLZOStub: opts.AllowLZOStub,
 		}
-		pending := pendingAuth{Interaction: opts.Interaction}
+		pending := pendingAuth{Interaction: opts.Interaction, retry: opts.AuthRetry}
 		defer pending.close()
 		if err := readPushWithPending(ctx, conn, reader, &push, &pending, setPhaseDeadline); err != nil {
 			clear(push.token)

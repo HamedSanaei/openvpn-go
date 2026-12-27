@@ -132,27 +132,29 @@ func Parse(r io.Reader, opts Options) (client.Config, []Diagnostic, error) {
 }
 
 type parser struct {
-	opts              importPolicy
-	cfg               client.Config
-	identity          client.X509Name
-	versionLocation   location
-	warnings          []Diagnostic
-	tlsClient         bool
-	pull              bool
-	device            bool
-	noCache           location
-	attemptsPerRemote int
-	attemptsLocation  location
-	compatSeen        map[string]location
-	fragment          int
-	fragmentLoc       location
-	lzoStub           location
-	identityLoc       location
-	cipherListLoc     location
-	fallback          string
-	fallbackLoc       location
-	cipherHint        string
-	legacyCBC         string
+	opts               importPolicy
+	cfg                client.Config
+	identity           client.X509Name
+	versionLocation    location
+	warnings           []Diagnostic
+	tlsClient          bool
+	pull               bool
+	device             bool
+	noCache            location
+	attemptsPerRemote  int
+	attemptsLocation   location
+	compatSeen         map[string]location
+	fragment           int
+	fragmentLoc        location
+	lzoStub            location
+	identityLoc        location
+	cipherListLoc      location
+	fallback           string
+	fallbackLoc        location
+	authRetryLoc       location
+	staticChallengeLoc location
+	cipherHint         string
+	legacyCBC          string
 
 	defaults connection
 	remotes  []remote
@@ -279,7 +281,48 @@ func (p *parser) read(remaining []byte, report *Report) error {
 			return err
 		}
 	}
+	if p.staticChallengeLoc.line != 0 && p.auth == nil {
+		return report.reject(p.staticChallengeLoc.diagnostic(CodeConflict))
+	}
 	return p.checkDNSHooks(report)
+}
+
+func (p *parser) applyStaticChallenge(loc location, args []string) error {
+	if p.staticChallengeLoc.line != 0 || p.opts.Authentication.StaticChallenge != nil {
+		return loc.diagnostic(CodeConflict)
+	}
+	if args[1] != "0" && args[1] != "1" {
+		return loc.diagnostic(CodeValue)
+	}
+	if !tlscontrol.ValidStaticChallengePrompt(args[0]) {
+		return loc.diagnostic(CodeValue)
+	}
+	if p.opts.Authentication.Challenge == nil {
+		return loc.diagnostic(CodeConflict)
+	}
+	p.cfg.Authentication.StaticChallenge = &client.Challenge{Prompt: args[0], Echo: args[1] == "1"}
+	p.staticChallengeLoc = loc
+	return nil
+}
+
+func (p *parser) applyAuthRetry(loc location, args []string) error {
+	if p.authRetryLoc.line != 0 {
+		return loc.diagnostic(CodeConflict)
+	}
+	var mode client.AuthRetryMode
+	switch args[0] {
+	case "none":
+		mode = client.AuthRetryNone
+	case "interact":
+		mode = client.AuthRetryInteract
+	case "nointeract":
+		mode = client.AuthRetryNoInteract
+	default:
+		return loc.diagnostic(CodeValue)
+	}
+	p.cfg.Retry.AuthRetry = mode
+	p.authRetryLoc = loc
+	return nil
 }
 
 func (p *parser) readDirective(line string, number int) (location, error) {
