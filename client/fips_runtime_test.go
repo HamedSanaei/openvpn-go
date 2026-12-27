@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"os"
 	"os/exec"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/internal/crypt"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/transport"
 )
 
@@ -31,6 +33,18 @@ func TestRuntimeCipherOffer(t *testing.T) {
 
 func testRuntimeCipherOffer(t *testing.T, mode string) {
 	t.Helper()
+	for _, policy := range []TLSPolicy{
+		{Group: tls.X25519},
+		{CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384, tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256}},
+	} {
+		if tlscontrol.ValidClientPolicy(policy) != (mode == "off") {
+			t.Fatalf("unexpected TLS policy validation under FIPS %s", mode)
+		}
+	}
+	if !tlscontrol.ValidClientPolicy(TLSPolicy{Group: tls.CurveP256, CertificateProfile: "preferred",
+		CipherSuites: []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}}) {
+		t.Fatalf("approved TLS policy rejected under FIPS %s", mode)
+	}
 	pki := testkit.NewPKI(t)
 	for _, offer := range [][]string{
 		nil, {crypt.AES128GCM}, {crypt.AES192GCM}, {crypt.AES256GCM}, {crypt.ChaCha20Poly1305},

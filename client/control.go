@@ -45,7 +45,13 @@ type TLSConfig struct {
 	MinVersion, MaxVersion uint16
 	// RequireServerUsage requires explicit leaf KU and server-auth EKU.
 	RequireServerUsage bool
+	// Policy adds restrictions to verified TLS. All fields default to zero.
+	Policy TLSPolicy
 }
+
+// TLSPolicy restricts the control channel and certificate chains.
+// See docs/PROFILE.md for the supported OpenVPN policy subset.
+type TLSPolicy = tlscontrol.ClientPolicy
 
 // Credentials enables username/password authentication inside verified TLS.
 type Credentials struct {
@@ -246,6 +252,9 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		}
 		if cfg.TLS.MaxVersion != 0 {
 			settings.MaxVersion = cfg.TLS.MaxVersion
+		}
+		if err := tlscontrol.ApplyClientPolicy(settings, &trust, tlsSettings.Policy, tlsSettings.Certificate); err != nil {
+			return nil, configError("TLS policy")
 		}
 	}
 

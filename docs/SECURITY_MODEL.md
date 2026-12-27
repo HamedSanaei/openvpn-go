@@ -92,7 +92,12 @@ guarantees.
 Use standard Go TLS, X.509, randomness, AES, HMAC and AEAD primitives.
 Introduce ChaCha20-Poly1305 only through a reviewed maintained Go module
 if required by the chosen toolchain. Use TLS 1.2 and 1.3 under Go's secure
-cipher defaults. Control wrappers and AEAD tag/nonce formatting follow the
+cipher defaults. A [client TLS policy](PROFILE.md#tls-restrictions) may
+limit TLS 1.2 to ECDHE AEAD suites, select one exchange group, require
+specific leaf usages or restrict certificate signatures and public keys.
+Revocation and certificate restrictions must pass on the same verified
+server path. TLS 1.3 suite selection remains with Go. Control wrappers and
+AEAD tag/nonce formatting follow the
 [protocol baseline](PROTOCOL_BASELINE.md). Disable compression, non-AEAD
 data ciphers, replays without verification, SHA-1 certificate signatures
 and automatic fallback to legacy key derivation. HMAC-SHA1 for an explicitly

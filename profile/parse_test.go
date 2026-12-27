@@ -192,6 +192,11 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"data-ciphers", "data-ciphers AES-128-GCM:CHACHA20-POLY1305", "data-ciphers AES-128-GCM:AES-128-GCM", false},
 		{"cipher", "cipher AES-256-GCM", "cipher AES-256-CBC", true},
 		{"remote-cert-tls", "remote-cert-tls server", "remote-cert-tls client", false},
+		{"remote-cert-ku", "remote-cert-ku a0 80", "remote-cert-ku 00", false},
+		{"remote-cert-eku", "remote-cert-eku 'TLS Web Server Authentication'", "remote-cert-eku unknown", false},
+		{"tls-groups", "tls-groups secp256r1", "tls-groups X448", false},
+		{"tls-cipher", "tls-cipher ECDHE-ECDSA-AES128-GCM-SHA256", "tls-cipher DEFAULT", false},
+		{"tls-cert-profile", "tls-cert-profile preferred", "tls-cert-profile insecure", false},
 		{"verify-x509-name", "verify-x509-name 'O=Test VPN, CN=vpn.example.test'", "verify-x509-name vpn.example.test suffix", false},
 		{"tls-version-min", "tls-version-min 1.3 or-highest", "tls-version-min 1.1", false},
 		{"tls-version-max", "tls-version-max 1.2", "tls-version-max 1.3 or-highest", false},
@@ -595,7 +600,7 @@ func TestInvalidProfilesAreRedacted(t *testing.T) {
 		{"script-security 2\n", "script-security", CodeUnsupported, 4},
 		{"up sensitive-marker\n", "up", CodeUnsupported, 4},
 		{"tls-verify sensitive-marker\n", "tls-verify", CodeUnsupported, 4},
-		{"remote-cert-ku 80\n", "remote-cert-ku", CodeUnsupported, 4},
+		{"remote-cert-ku sensitive-marker\n", "remote-cert-ku", CodeValue, 4},
 		{"ignore-unknown-option sensitive-marker\n", "ignore-unknown-option", CodeUnsupported, 4},
 		{"sensitive-marker private\n", "", CodeUnsupported, 4},
 		{"compress stub-v2\n", "compress", CodeUnsupported, 4},
@@ -799,6 +804,8 @@ func FuzzProfile(f *testing.F) {
 		testProfile + "auth-user-pass\nauth-retry interact\n" + pki,
 		testProfile + "auth-user-pass\nstatic-challenge \"Enter OTP\" 0\n" + pki,
 		testProfile + "auth-user-pass\nauth-retry invalid\n" + pki,
+		testProfile + "remote-cert-ku 80 88 a0\nremote-cert-eku 1.3.6.1.5.5.7.3.1\ntls-groups secp256r1\n" + pki,
+		testProfile + "tls-cert-profile preferred\ntls-cipher ECDHE-ECDSA-AES128-GCM-SHA256\n" + pki,
 	} {
 		f.Add([]byte(source))
 	}

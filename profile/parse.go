@@ -2,6 +2,7 @@ package profile
 
 import (
 	"bytes"
+	"crypto/tls"
 	"io"
 	"os"
 	"slices"
@@ -286,6 +287,9 @@ func (p *parser) read(remaining []byte, report *Report) error {
 	}
 	if p.staticChallengeLoc.line != 0 && p.auth == nil {
 		return report.reject(p.staticChallengeLoc.diagnostic(CodeConflict))
+	}
+	if p.cfg.TLS.MinVersion == tls.VersionTLS13 && len(p.cfg.TLS.Policy.CipherSuites) != 0 {
+		return report.reject(p.compatSeen["tls-cipher"].diagnostic(CodeConflict))
 	}
 	return p.checkDNSHooks(report)
 }

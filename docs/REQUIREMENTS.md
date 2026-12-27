@@ -15,7 +15,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-003 | Support TCP transport with OpenVPN's 16-bit length-prefixed packet framing. | MUST |
 | FR-004 | Multiplex control and data packets and parse opcode/key-id safely. | MUST |
 | FR-005 | Establish and maintain the TLS control channel. | MUST |
-| FR-006 | Validate certificate chain and server identity by default; support explicit name override and verify-x509-name policy. | MUST |
+| FR-006 | Validate certificate chain and server identity by default. Support explicit name override and verify-x509-name policy. Enforce additional leaf KU/EKU, certificate profile and TLS restrictions without relaxing chain, server purpose, identity or revocation checks. Reject unsupported controls before dialing. | MUST |
 | FR-007 | Support client certificate/private-key authentication. | MUST |
 | FR-008 | Support username/password alongside a client certificate and explicit password-only authentication with verified server identity. | MUST |
 | FR-009 | Support tls-auth, tls-crypt and tls-crypt-v2 in the declared compatibility matrix. | MUST, staged by milestone |

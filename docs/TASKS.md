@@ -123,6 +123,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] [C09](https://github.com/HamedSanaei/openvpn-go/issues/266) Record [legacy exclusions and future request criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09). Audit rejection coverage and extend [profile](../profile/compat_policy_test.go) and [client](../client/control_test.go) tests.
 - [x] [B07](https://github.com/HamedSanaei/openvpn-go/issues/248) Apply ordered client pull filters and route/DNS suppression across authenticated replies. Check profile inspection, precedence, mandatory options and Community server pushes. [Policy](TUNNEL.md#ordered-pull-filters) · [Peer tests](../tests/interop/pull_filter_test.go)
 - [x] [B12](https://github.com/HamedSanaei/openvpn-go/issues/253) Bound the client and server UDP data replay policy. Verify authenticated per-key decisions, control isolation and resource use across concurrent sessions. [Replay tests](../internal/data/replay_test.go) · [UDP loopback](../server/replay_test.go) · [Benchmarks](PERFORMANCE_BENCHMARKS.md#data-replay-windows)
+- [x] [B16](https://github.com/HamedSanaei/openvpn-go/issues/257) Add explicit client KU/EKU, certificate and TLS negotiation restrictions. Check unsupported controls, FIPS, default trust and certificate rejection before credentials. [Supported policy](PROFILE.md#tls-restrictions) · [Peer tests](../tests/interop/tls_policy_test.go)
 
 ## Requirement mapping
 
@@ -136,6 +137,7 @@ recording test evidence for a task.
 | C09 | FR-006, FR-011, FR-023, SEC-001, SEC-006 |
 | B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
 | B12 | FR-010, FR-012, FR-013, SEC-004, NFR-012 |
+| B16 | FR-005, FR-006, FR-014, FR-023, SEC-001, SEC-002, SEC-007, SEC-009 |
 | M1-001–M1-002, M1-010 | NFR-002, NFR-009 |
 | M1-003–M1-005 | FR-017, FR-019, FR-020, NFR-001, NFR-004 |
 | M1-006–M1-009 | FR-002, FR-003, FR-017, SEC-003, SEC-005, SEC-010 |
