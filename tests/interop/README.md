@@ -203,9 +203,11 @@ legacy negotiation before publishing a session. With explicit
 key-method-2 derivation and `DATA_V2` traffic and server-initiated rekey over
 TCP and UDP for negotiated AES-256/128/192. On 2.4.12 it also covers explicit
 non-NCP fallback (matching hint accepted, mismatch rejected, AES-192 matching
-accepted) and the absence of `IV_NCP=2` when the offer omits AES-128-GCM. On
-2.5.11 it verifies a pushed cipher wins over fallback and that non-NCP still
-pushes the cipher. No-common-cipher rejection is checked for both peers.
+accepted), non-NCP fallback-not-first, an NCP-enabled no-`IV_NCP=2` session
+with fallback-not-first and push peer-id without cipher, and the absence of
+`IV_NCP=2` when the offer omits AES-128-GCM. On 2.5.11 it verifies a pushed
+cipher wins over fallback and that non-NCP still pushes the cipher.
+No-common-cipher rejection is checked for both peers.
 
 Run the explicit modern AES-192-GCM TCP/UDP/rekey and native-server
 allow-list qualification with either pinned 2.6.23 or 2.7.9 peer:
