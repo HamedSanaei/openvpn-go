@@ -348,11 +348,6 @@ func (s *Session) ReadPacket(ctx context.Context, dst []byte) (int, error) {
 		if len(packet) > len(dst) {
 			return 0, io.ErrShortBuffer
 		}
-		if s.expiry != nil {
-			s.mu.Lock()
-			s.expiry.activity(time.Now(), len(packet))
-			s.mu.Unlock()
-		}
 		return copy(dst, packet), nil
 	}
 }

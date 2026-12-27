@@ -67,3 +67,13 @@ func (e *sessionExpiry) activity(now time.Time, n int) {
 		w.deadline = now.Add(w.period)
 	}
 }
+
+// RecordDelivery counts inbound activity only after the tunnel adapter accepts
+// the packet. Reading from the session queue does not imply successful delivery.
+func (s *Session) RecordDelivery(n int) {
+	if s.expiry != nil {
+		s.mu.Lock()
+		s.expiry.activity(time.Now(), n)
+		s.mu.Unlock()
+	}
+}

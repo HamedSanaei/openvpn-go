@@ -213,6 +213,7 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 				peer := forwardError("session", cause, true)
 				if code != CodeCanceled && (result.fromSession && forwardPriority(peer) >= forwardPriority(result) ||
 					peerTerminal(code)) {
+					peer.tunnelCleanupFailed = result.tunnelCleanupFailed
 					result = peer
 				}
 			}
@@ -269,7 +270,22 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 	workers.Go(func() {
 		results <- forward(ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
 	})
-	result := <-results
+	status, _ := active.link.(sessionStatus)
+	var done <-chan struct{}
+	if status != nil {
+		done = status.Done()
+	}
+	var result forwardingError
+	select {
+	case result = <-results:
+	case <-done:
+		// Both workers may be blocked on the device. Other shutdown signals
+		// can precede a typed transport failure, so preserve their ordering.
+		if errors.Is(status.Err(), session.ErrSessionExpired) {
+			cancel()
+		}
+		result = <-results
+	}
 	result.beforeStop = ctx.Err() == nil
 	cancel()
 	workers.Wait()
@@ -302,6 +318,7 @@ func forwardPriority(failure forwardingError) int {
 
 func forward(ctx context.Context, dst, src tunnel.PacketConn, packet []byte, readsSession bool, total, generation *observability.Traffic, localDrops *atomic.Uint64) forwardingError {
 	defer clear(packet)
+	incoming, _ := src.(*session.Session)
 	for ctx.Err() == nil {
 		n, err := src.ReadPacket(ctx, packet)
 		if err != nil {
@@ -323,6 +340,9 @@ func forward(ctx context.Context, dst, src tunnel.PacketConn, packet []byte, rea
 				continue
 			}
 			return forwardIOError(ctx, "write packet", err, !readsSession)
+		}
+		if readsSession && incoming != nil {
+			incoming.RecordDelivery(n)
 		}
 		total.Add(n)
 		generation.Add(n)
