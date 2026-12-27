@@ -242,8 +242,8 @@ preserve packet contents. [OpenVPN 2.6 manual](https://openvpn.net/community-doc
 
 A bare directive uses the configured `fragment` payload limit or
 `1492 mtu`. UDP-derived modes subtract 24 bytes for DATA_V2 or 21 for
-DATA_V1, one byte when uncompressed LZO framing is enabled and four
-bytes for legacy fragmentation. They also respect the aligned single
+DATA_V1, one byte for uncompressed LZO or swap stub framing, and four
+bytes for fragmentation. Plain TUN and stub-v2 use no marker byte. They also respect the aligned single
 fragment limit. TCP transport rejects UDP-derived modes. A custom UDP
 transport that conceals the peer family should specify `udp6` for IPv6.
 Allow separately for proxy headers and IP extensions.
