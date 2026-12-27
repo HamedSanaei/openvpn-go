@@ -152,7 +152,24 @@ func legacyCipher(name string) bool {
 	return name == "AES-128-CBC" || name == "AES-256-CBC"
 }
 
+func (p *parser) applyClassicFallback(loc location, args []string) error {
+	if p.fallbackLoc.line != 0 {
+		return loc.diagnostic(CodeConflict)
+	}
+	fallback, err := crypt.ClassicDataCiphers([]string{args[0]})
+	if err != nil || len(fallback) != 1 {
+		return loc.diagnostic(CodeUnsupported)
+	}
+	p.fallback, p.fallbackLoc = fallback[0], loc
+	return nil
+}
+
 func (p *parser) applyCiphers(loc location, value string) error {
+	if loc.name == "data-ciphers" || loc.name == "ncp-ciphers" {
+		if p.cipherListLoc.line != 0 {
+			return loc.diagnostic(CodeConflict)
+		}
+	}
 	if p.opts.legacy == legacyPritunl {
 		if err := p.rememberCompat(loc, loc.name); err != nil {
 			return err
@@ -179,7 +196,7 @@ func (p *parser) applyCiphers(loc location, value string) error {
 		return nil
 	}
 
-	// At most three AEAD and two distinct advisory CBC entries are recognized.
+	// At most four AEAD and two distinct advisory CBC entries are recognized.
 	names := strings.SplitN(value, ":", 6)
 	trimmed := false
 	switch {
@@ -205,11 +222,18 @@ func (p *parser) applyCiphers(loc location, value string) error {
 	if len(names) == 0 {
 		return loc.diagnostic(CodeUnsupported)
 	}
-	ciphers, err := crypt.DataCiphers(names)
+	validate := crypt.DataCiphers
+	if p.opts.ClassicKM2 {
+		validate = crypt.ClassicDataCiphers
+	}
+	ciphers, err := validate(names)
 	if err != nil {
 		return loc.diagnostic(CodeUnsupported)
 	}
 	p.cfg.DataCiphers = ciphers
+	if loc.name == "data-ciphers" || loc.name == "ncp-ciphers" {
+		p.cipherListLoc = loc
+	}
 	if trimmed {
 		p.warn(loc)
 	}

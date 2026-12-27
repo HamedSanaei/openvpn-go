@@ -30,31 +30,35 @@ type Negotiation struct {
 
 type pushState struct {
 	Negotiation
-	allowed         []string
-	fixedAEAD       string
-	fixedDataV1     bool
-	havePeer        bool
-	exporter        bool
-	allowExit       bool
-	haveFlags       bool
-	havePing        bool
-	havePingTimeout bool
-	allowLZOStub    bool
-	haveLZOStub     bool
-	haveRouteMetric bool
-	routeMetric     uint32
-	continued       bool
-	parts           int
-	total           int
-	token           []byte
-	tokenUser       string
-	policy          tunnel.PushPolicy
-	ipv4, ipv4Param netip.Addr
-	routes          []tunnel.Route
-	dns             tunnel.DNSConfig
-	legacyDNS       []netip.AddrPort
-	modernSearch    []string
-	dnsGroups       map[uint8]tunnel.DNSServer
+	allowed               []string
+	fixedAEAD             string
+	fixedDataV1           bool
+	classicKM2            bool
+	dataCipherFallback    string
+	peerOptionCipher      string
+	peerOptionCipherState uint8
+	havePeer              bool
+	exporter              bool
+	allowExit             bool
+	haveFlags             bool
+	havePing              bool
+	havePingTimeout       bool
+	allowLZOStub          bool
+	haveLZOStub           bool
+	haveRouteMetric       bool
+	routeMetric           uint32
+	continued             bool
+	parts                 int
+	total                 int
+	token                 []byte
+	tokenUser             string
+	policy                tunnel.PushPolicy
+	ipv4, ipv4Param       netip.Addr
+	routes                []tunnel.Route
+	dns                   tunnel.DNSConfig
+	legacyDNS             []netip.AddrPort
+	modernSearch          []string
+	dnsGroups             map[uint8]tunnel.DNSServer
 }
 
 func (p *pushState) add(message []byte) (bool, error) {
@@ -91,15 +95,29 @@ func (p *pushState) add(message []byte) (bool, error) {
 		p.continued = true
 		return false, nil
 	}
-	if p.continued != (marker == "1") || p.havePeer == p.fixedDataV1 || p.fixedDataV1 && p.fixedAEAD == "" {
+	if p.continued != (marker == "1") || p.havePeer == p.fixedDataV1 || p.fixedDataV1 && p.fixedAEAD == "" ||
+		p.classicKM2 && p.fixedAEAD != "" {
 		return false, ErrNegotiation
 	}
-	if p.fixedAEAD != "" {
+	switch {
+	case p.fixedAEAD != "":
 		if p.exporter || (p.Cipher != "" && p.Cipher != p.fixedAEAD) {
 			return false, ErrNegotiation
 		}
 		p.Cipher, p.Derivation, p.DataV1 = p.fixedAEAD, crypt.ClassicKM2, p.fixedDataV1
-	} else {
+	case p.classicKM2:
+		if p.exporter || p.fixedDataV1 {
+			return false, ErrNegotiation
+		}
+		if p.Cipher == "" {
+			if p.dataCipherFallback == "" || p.peerOptionCipherState != 1 ||
+				p.peerOptionCipher != p.dataCipherFallback {
+				return false, ErrNegotiation
+			}
+			p.Cipher = p.dataCipherFallback
+		}
+		p.Derivation, p.DataV1 = crypt.ClassicKM2, false
+	default:
 		if !p.exporter || p.Cipher == "" {
 			return false, ErrNegotiation
 		}

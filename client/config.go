@@ -47,6 +47,16 @@ type Endpoint struct {
 	// FixedAEADDataV1 explicitly selects the legacy AEAD DATA_V1 framing
 	// for a fixed AES-GCM endpoint. Never inferred from a peer response.
 	FixedAEADDataV1 bool
+	// ClassicKM2 explicitly authorizes classic key-method-2 data-key
+	// derivation for this endpoint while negotiating an allowed AES-GCM cipher
+	// over verified TLS. The zero value preserves strict modern TLS exporter
+	// negotiation and never retries or downgrades automatically.
+	ClassicKM2 bool
+	// DataCipherFallback is an optional explicit AES-GCM fallback used only
+	// by an authorized ClassicKM2 endpoint when the authenticated peer does not
+	// push a negotiated cipher. It must be included in the effective classic
+	// offer and match the peer's authenticated key-method option hint.
+	DataCipherFallback string
 	// ExpressVPNFragmentSize enables legacy UDP fragmentation and uncompressed
 	// LZO framing for this endpoint. It bounds the outer OpenVPN UDP payload;
 	// zero selects the standard data channel framing.
@@ -113,7 +123,9 @@ type Config struct {
 	// tls-auth digest. A tls-auth Control.Digest takes precedence.
 	AuthDigest string
 	// DataCiphers restricts negotiation to the listed supported AEAD ciphers.
-	// An empty list permits all built-in AEAD ciphers.
+	// An empty list uses the existing default offer
+	// (AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305). AES-192-GCM is available
+	// only when explicitly listed.
 	DataCiphers []string
 
 	// ConnectTimeout limits socket establishment. Zero uses 10 seconds.
@@ -212,6 +224,15 @@ func (e *Endpoint) normalize() error {
 	}
 	if e.FixedAEADDataV1 && e.FixedAEAD == "" || e.FixedAEAD != "" && e.FixedAEAD != crypt.AES128GCM && e.FixedAEAD != crypt.AES256GCM {
 		return configError("fixed AEAD policy")
+	}
+	if e.ClassicKM2 && (e.FixedAEAD != "" || e.FixedAEADDataV1 || e.ExpressVPNFragmentSize != 0 || e.UncompressedLZO) ||
+		e.DataCipherFallback != "" && !e.ClassicKM2 {
+		return configError("classic KM2 policy")
+	}
+	if e.DataCipherFallback != "" {
+		if fallback, err := crypt.ClassicDataCiphers([]string{e.DataCipherFallback}); err != nil || len(fallback) != 1 {
+			return configError("classic KM2 policy")
+		}
 	}
 	if e.Network == "" {
 		e.Network = "udp"

@@ -31,6 +31,7 @@ const (
 	inertDNSHook
 	compatCore
 	legacyFragment
+	classicOnly
 	blocked
 )
 
@@ -41,6 +42,8 @@ func (d directive) enabled(policy importPolicy) bool {
 			d.class == compatCore && policy.AllowLegacyUDPFragmentation
 	case legacyFragment:
 		return policy.AllowLegacyUDPFragmentation
+	case classicOnly:
+		return policy.ClassicKM2
 	default:
 		return d.class != blocked
 	}
@@ -62,7 +65,9 @@ var directives = map[string]directive{
 	"tls-crypt-v2":   {min: 1, max: 1, connection: true, inline: true},
 	"auth":           {min: 1, max: 1},
 	"data-ciphers":   {min: 1, max: 1}, "cipher": {min: 1, max: 1},
-	"remote-cert-tls": {min: 1, max: 1}, "verify-x509-name": {min: 1, max: 2},
+	"ncp-ciphers":           {min: 1, max: 1, class: classicOnly},
+	"data-ciphers-fallback": {min: 1, max: 1, class: classicOnly, apply: (*parser).applyClassicFallback},
+	"remote-cert-tls":       {min: 1, max: 1}, "verify-x509-name": {min: 1, max: 2},
 	"tls-version-min": {min: 1, max: 2}, "tls-version-max": {min: 1, max: 1},
 	"allow-compression": {min: 1, max: 1},
 	"nobind":            {connection: true}, "disable-dco": {},
@@ -101,10 +106,10 @@ var directives = map[string]directive{
 	"allow-pull-fqdn": {class: blocked}, "askpass": {class: blocked}, "auth-gen-token": {class: blocked},
 	"auth-retry": {class: blocked}, "auth-token": {class: blocked}, "auth-user-pass-verify": {class: blocked},
 	"capath": {class: blocked}, "cd": {class: blocked}, "compat-mode": {class: blocked}, "compress": {class: blocked},
-	"config": {class: blocked}, "data-ciphers-fallback": {class: blocked}, "dh": {class: blocked},
+	"config": {class: blocked}, "dh": {class: blocked},
 	"engine": {class: blocked}, "extra-certs": {class: blocked}, "float": {class: blocked},
 	"http-proxy": {class: blocked}, "key-method": {class: blocked},
-	"management": {class: blocked}, "mode": {class: blocked}, "ncp-ciphers": {class: blocked}, "ncp-disable": {class: blocked},
+	"management": {class: blocked}, "mode": {class: blocked}, "ncp-disable": {class: blocked},
 	"no-replay": {class: blocked}, "pkcs12": {class: blocked},
 	"plugin": {class: blocked}, "proto-force": {class: blocked}, "pull-filter": {class: blocked}, "remote-cert-eku": {class: blocked},
 	"remote-cert-ku": {class: blocked}, "remote-random-hostname": {class: blocked}, "route-up": {class: blocked},
@@ -141,10 +146,12 @@ func (p *parser) apply(loc location, args []string) error {
 	case "remote-random":
 		p.cfg.RemoteRandom = true
 	case "compat-fixed-aead", "compat-fixed-aead-v1":
-		if p.opts.legacy != 0 {
+		if p.opts.legacy != 0 || p.opts.ClassicKM2 {
 			return loc.diagnostic(CodeUnsupported)
 		}
 		return p.applyConnection(loc, args)
+	case "ncp-ciphers":
+		return p.applyCiphers(loc, args[0])
 	case "remote", "proto", "port", "rport", "key-direction", "bind", "nobind", "local", "lport",
 		"connect-timeout", "server-poll-timeout", "tun-mtu", "explicit-exit-notify":
 		return p.applyConnection(loc, args)

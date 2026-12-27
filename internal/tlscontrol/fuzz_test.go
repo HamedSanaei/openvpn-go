@@ -2,14 +2,19 @@ package tlscontrol
 
 import (
 	"bytes"
+	"slices"
 	"testing"
 )
 
 func FuzzControlPush(f *testing.F) {
 	const valid = "PUSH_REPLY,peer-id 5,key-derivation tls-ekm,cipher AES-256-GCM"
+	const classic = "PUSH_REPLY,peer-id 5,cipher AES-192-GCM,protocol-flags cc-exit"
+	const classicFallback = "PUSH_REPLY,peer-id 5,ping 3"
 	for _, seed := range []string{
 		"", valid, valid + ",compress lz4", valid + ",ping-exit 1", valid + ",ping-restart 2",
 		"PUSH_REPLY,key-derivation tls-ekm,push-continuation 2\x00PUSH_REPLY,peer-id 5,cipher AES-256-GCM,push-continuation 1",
+		classic, classicFallback,
+		"PUSH_REPLY,peer-id 5,key-derivation tls-ekm,cipher AES-256-GCM",
 	} {
 		f.Add([]byte(seed))
 	}
@@ -17,20 +22,45 @@ func FuzzControlPush(f *testing.F) {
 		if len(input) > 2*maxCommand {
 			return
 		}
-		p := pushState{allowed: []string{"AES-256-GCM"}}
-		defer func() { clear(p.token) }()
+		modern := pushState{allowed: []string{"AES-256-GCM"}}
+		defer func() { clear(modern.token) }()
 		for message := range bytes.SplitSeq(input, []byte{0}) {
-			complete, err := p.add(message)
+			complete, err := modern.add(message)
 			if err != nil {
 				if complete {
 					t.Fatal("failed push was marked complete")
 				}
+				break
+			}
+			if complete {
+				if modern.Cipher != "AES-256-GCM" || !modern.exporter || !modern.havePeer ||
+					modern.PeerID >= 0xffffff || modern.parts > 16 || modern.total > maxCommand {
+					t.Fatal("completed push bypassed negotiation constraints")
+				}
+				break
+			}
+		}
+
+		classicOffers := []string{"AES-256-GCM", "AES-192-GCM", "AES-128-GCM"}
+		classicState := pushState{
+			allowed: classicOffers, classicKM2: true, dataCipherFallback: "AES-256-GCM",
+			peerOptionCipher: "AES-256-GCM", peerOptionCipherState: 1, allowExit: true,
+		}
+		defer func() { clear(classicState.token) }()
+		for message := range bytes.SplitSeq(input, []byte{0}) {
+			complete, err := classicState.add(message)
+			if err != nil {
+				if complete {
+					t.Fatal("failed classic push was marked complete")
+				}
 				return
 			}
 			if complete {
-				if p.Cipher != "AES-256-GCM" || !p.exporter || !p.havePeer ||
-					p.PeerID >= 0xffffff || p.parts > 16 || p.total > maxCommand {
-					t.Fatal("completed push bypassed negotiation constraints")
+				if classicState.Derivation != "classic_km2" || classicState.DataV1 || classicState.exporter ||
+					classicState.Cipher == "" || !slices.Contains(classicOffers, classicState.Cipher) ||
+					!classicState.havePeer || classicState.PeerID >= 0xffffff ||
+					classicState.parts > 16 || classicState.total > maxCommand {
+					t.Fatal("completed classic push bypassed negotiation constraints")
 				}
 				return
 			}

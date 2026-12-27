@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/hamedsanaei/openvpn-go/client"
+	"github.com/hamedsanaei/openvpn-go/internal/crypt"
 	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 )
 
@@ -37,6 +39,12 @@ type Options struct {
 	// AllowCNPrefixFallback uses the certificate common name for name-prefix
 	// verification with a custom CA and required server certificate usage.
 	AllowCNPrefixFallback bool
+	// ClassicKM2 explicitly authorizes legacy classic key-method-2 negotiation
+	// for every endpoint imported from this profile. It is a caller-owned
+	// compatibility and security decision; an untrusted profile cannot enable
+	// it through directives. It permits the authorized legacy alias
+	// ncp-ciphers and an explicit data-ciphers-fallback.
+	ClassicKM2 bool
 	// ServerTrustMode selects an optional out-of-band identity policy.
 	ServerTrustMode ServerTrustMode
 	// ServerName is the exact certificate common name for ServerTrustCommonName.
@@ -140,6 +148,9 @@ type parser struct {
 	fragmentLoc       location
 	lzoStub           location
 	identityLoc       location
+	cipherListLoc     location
+	fallback          string
+	fallbackLoc       location
 	cipherHint        string
 	legacyCBC         string
 
@@ -335,5 +346,33 @@ func (p *parser) finishPolicy(loadMaterial bool) error {
 	if err := p.finishFraming(); err != nil {
 		return err
 	}
+	if err := p.validateClassicPolicy(); err != nil {
+		return err
+	}
 	return p.endpoints(loadMaterial)
+}
+
+func (p *parser) validateClassicPolicy() error {
+	if !p.opts.ClassicKM2 {
+		if p.fallbackLoc.line != 0 {
+			return p.fallbackLoc.diagnostic(CodeConflict)
+		}
+		return nil
+	}
+	if p.fragmentLoc.line != 0 {
+		return p.fragmentLoc.diagnostic(CodeConflict)
+	}
+	if p.lzoStub.line != 0 {
+		return p.lzoStub.diagnostic(CodeConflict)
+	}
+	offer, err := crypt.ClassicDataCiphers(p.cfg.DataCiphers)
+	if err != nil {
+		loc := p.cipherListLoc
+		loc.name = "data-ciphers"
+		return loc.diagnostic(CodeUnsupported)
+	}
+	if p.fallback != "" && !slices.Contains(offer, p.fallback) {
+		return p.fallbackLoc.diagnostic(CodeConflict)
+	}
+	return nil
 }

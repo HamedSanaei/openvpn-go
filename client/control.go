@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -284,6 +285,24 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 			}
 			offer = []string{fixed}
 		}
+		if endpoint.ClassicKM2 {
+			if settings == nil || fips140.Enabled() ||
+				endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO {
+				return nil, configError("classic KM2 policy")
+			}
+			classicOffer, err := crypt.ClassicDataCiphers(cfg.DataCiphers)
+			if err != nil {
+				return nil, configError("classic KM2 policy")
+			}
+			classicOffer, err = crypt.RuntimeDataCiphers(classicOffer, len(cfg.DataCiphers) != 0)
+			if err != nil {
+				return nil, configError("classic KM2 policy")
+			}
+			if endpoint.DataCipherFallback != "" && !slices.Contains(classicOffer, endpoint.DataCipherFallback) {
+				return nil, configError("classic KM2 policy")
+			}
+			offer = classicOffer
+		}
 		if settings == nil {
 			continue
 		}
@@ -299,6 +318,7 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		opts.TLS = tlscontrol.Options{TLS: peer, Digest: wireDigest, Ciphers: offer, PushPolicy: cfg.PushPolicy,
 			Interaction: auth, ExitNotify: (cfg.ExplicitExitNotify || endpoint.ExplicitExitNotify) && strings.HasPrefix(endpoint.Network, "udp"),
 			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD, FixedDataV1: endpoint.FixedAEADDataV1,
+			ClassicKM2: endpoint.ClassicKM2, DataCipherFallback: endpoint.DataCipherFallback,
 			AllowLZOStub: endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO, AdvertiseDNS: cfg.AdvertiseDNS}
 		opts.Protection = protection
 		opts.FragmentSize = endpoint.ExpressVPNFragmentSize
