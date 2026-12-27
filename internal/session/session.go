@@ -173,6 +173,10 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 	if err != nil {
 		return nil, err
 	}
+	// Authentication retry state is scoped to the initial establishment
+	// sequence. Soft-reset rekeys reuse the link token or reacquire fresh
+	// credentials through the normal handshake policy.
+	opts.TLS.AuthRetry = nil
 	observability.Enter(ctx, observability.PhaseDataSetup)
 	if err := applyTunnelMTU(&link.Info, mtu, opts.TunnelMTU); err != nil {
 		return nil, err

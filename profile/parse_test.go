@@ -180,6 +180,8 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"cert", "cert cert.pem", "cert", false},
 		{"key", "key key.pem", "key 'C:\\not-allowed.key'", false},
 		{"auth-user-pass", "auth-user-pass", "auth-user-pass a b", false},
+		{"auth-retry", "auth-retry interact", "auth-retry sometimes", false},
+		{"static-challenge", "auth-user-pass\nstatic-challenge \"Enter OTP\" 0", "auth-user-pass\nstatic-challenge \"Enter OTP\" 2", false},
 		{"key-direction", "tls-auth shared.key\nkey-direction 1", "key-direction 2", false},
 		{"tls-auth", "tls-auth shared.key 0", "tls-auth shared.key bidirectional", false},
 		{"tls-crypt", "tls-crypt shared.key", "tls-crypt shared.key 1", false},
@@ -230,6 +232,12 @@ func TestDirectiveRegistry(t *testing.T) {
 				material = section("ca", pki.CA) + section("key", pki.Client.PrivateKey)
 			case "key":
 				material = section("ca", pki.CA) + section("cert", pki.Client.Certificate)
+			}
+			opts := opts
+			if tc.name == "static-challenge" {
+				opts.Authentication.Challenge = func(context.Context, client.Challenge) (string, error) {
+					return "123456", nil
+				}
 			}
 			cfg, warnings, err := Parse(strings.NewReader(base+tc.good+"\n"+material), opts)
 			if err != nil {
@@ -785,6 +793,9 @@ func FuzzProfile(f *testing.F) {
 		testProfile + "ca ../../../outside", "<connection>\n<connection>", testProfile + "<key>\n",
 		testProfile + "remote \"unterminated", testProfile + "data-ciphers AES-256-CBC",
 		testProfile + section("tls-crypt-v2", wrappedFixture()) + pki,
+		testProfile + "auth-user-pass\nauth-retry interact\n" + pki,
+		testProfile + "auth-user-pass\nstatic-challenge \"Enter OTP\" 0\n" + pki,
+		testProfile + "auth-user-pass\nauth-retry invalid\n" + pki,
 	} {
 		f.Add([]byte(source))
 	}

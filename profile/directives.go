@@ -58,13 +58,14 @@ var directives = map[string]directive{
 	"proto":  {min: 1, max: 1, connection: true}, "port": {min: 1, max: 1, connection: true}, "rport": {min: 1, max: 1, connection: true},
 	"ca": {min: 1, max: 1, inline: true}, "cert": {min: 1, max: 1, inline: true}, "key": {min: 1, max: 1, inline: true},
 	"peer-fingerprint": {min: 1, max: 1, inline: true}, "crl-verify": {min: 1, max: 1, inline: true},
-	"auth-user-pass": {min: 0, max: 1, inline: true},
-	"key-direction":  {min: 1, max: 1, connection: true},
-	"tls-auth":       {min: 1, max: 2, connection: true, inline: true},
-	"tls-crypt":      {min: 1, max: 1, connection: true, inline: true},
-	"tls-crypt-v2":   {min: 1, max: 1, connection: true, inline: true},
-	"auth":           {min: 1, max: 1},
-	"data-ciphers":   {min: 1, max: 1}, "cipher": {min: 1, max: 1},
+	"auth-user-pass":   {min: 0, max: 1, inline: true},
+	"static-challenge": {min: 2, max: 2}, "auth-retry": {min: 1, max: 1},
+	"key-direction": {min: 1, max: 1, connection: true},
+	"tls-auth":      {min: 1, max: 2, connection: true, inline: true},
+	"tls-crypt":     {min: 1, max: 1, connection: true, inline: true},
+	"tls-crypt-v2":  {min: 1, max: 1, connection: true, inline: true},
+	"auth":          {min: 1, max: 1},
+	"data-ciphers":  {min: 1, max: 1}, "cipher": {min: 1, max: 1},
 	"ncp-ciphers":           {min: 1, max: 1, class: classicOnly},
 	"data-ciphers-fallback": {min: 1, max: 1, class: classicOnly, apply: (*parser).applyClassicFallback},
 	"remote-cert-tls":       {min: 1, max: 1}, "verify-x509-name": {min: 1, max: 2},
@@ -105,7 +106,7 @@ var directives = map[string]directive{
 	"fragment":              {min: 1, max: 1, class: legacyFragment, apply: (*parser).applyFraming},
 
 	"allow-pull-fqdn": {class: blocked}, "askpass": {class: blocked}, "auth-gen-token": {class: blocked},
-	"auth-retry": {class: blocked}, "auth-token": {class: blocked}, "auth-user-pass-verify": {class: blocked},
+	"auth-token": {class: blocked}, "auth-user-pass-verify": {class: blocked},
 	"capath": {class: blocked}, "cd": {class: blocked}, "compat-mode": {class: blocked}, "compress": {class: blocked},
 	"config": {class: blocked}, "dh": {class: blocked},
 	"engine": {class: blocked}, "extra-certs": {class: blocked}, "float": {class: blocked},
@@ -156,6 +157,10 @@ func (p *parser) apply(loc location, args []string) error {
 	case "remote", "proto", "port", "rport", "key-direction", "bind", "nobind", "local", "lport",
 		"connect-timeout", "server-poll-timeout", "tun-mtu", "explicit-exit-notify":
 		return p.applyConnection(loc, args)
+	case "static-challenge":
+		return p.applyStaticChallenge(loc, args)
+	case "auth-retry":
+		return p.applyAuthRetry(loc, args)
 	case "auth-user-pass":
 		if len(args) == 0 {
 			return p.setMaterial(&material{loc: loc})

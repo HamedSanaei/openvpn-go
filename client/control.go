@@ -72,12 +72,16 @@ type Authentication struct {
 	// most this duration, up to five minutes and the caller's deadline.
 	// Zero keeps the existing handshake deadline.
 	PendingTimeout time.Duration
+	// StaticChallenge supplies the static-challenge profile prompt and echo
+	// preference. Challenge must also be set; the response is encoded as SCRV1
+	// only when fresh credentials are acquired without a valid session token.
+	StaticChallenge *Challenge
 }
 
 // Interactive reports whether the configuration permits a pending server
 // decision or an interactive authentication exchange.
 func (a Authentication) Interactive() bool {
-	return a.Challenge != nil || a.WebAuth != nil || a.AllowPassivePending
+	return a.Challenge != nil || a.WebAuth != nil || a.AllowPassivePending || a.StaticChallenge != nil
 }
 
 // ControlMode selects the optional outer protection of the TLS control channel.
@@ -179,7 +183,17 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		return nil, configError("auth digest")
 	}
 	var user tlscontrol.Credentials
+	var staticChallenge *tlscontrol.Challenge
+	if cfg.Authentication.StaticChallenge != nil {
+		challenge := *cfg.Authentication.StaticChallenge
+		if !tlscontrol.ValidStaticChallengePrompt(challenge.Prompt) || cfg.Authentication.Challenge == nil ||
+			cfg.Credentials == nil && cfg.Authentication.Credentials == nil {
+			return nil, configError("static challenge")
+		}
+		staticChallenge = &tlscontrol.Challenge{Prompt: challenge.Prompt, Echo: challenge.Echo, Required: challenge.Required}
+	}
 	auth := tlscontrol.Interaction{Challenge: cfg.Authentication.Challenge, WebAuth: cfg.Authentication.WebAuth,
+		StaticChallenge:     staticChallenge,
 		AllowPassivePending: cfg.Authentication.AllowPassivePending, PendingTimeout: cfg.Authentication.PendingTimeout}
 	if auth.PendingTimeout < 0 || auth.PendingTimeout > tlscontrol.MaxPendingTimeout {
 		return nil, configError("pending authentication timeout")
@@ -320,7 +334,8 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 			Interaction: auth, ExitNotify: (cfg.ExplicitExitNotify || endpoint.ExplicitExitNotify) && strings.HasPrefix(endpoint.Network, "udp"),
 			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD, FixedDataV1: endpoint.FixedAEADDataV1,
 			ClassicKM2: endpoint.ClassicKM2, DataCipherFallback: endpoint.DataCipherFallback,
-			AllowLZOStub: endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO, AdvertiseDNS: cfg.AdvertiseDNS}
+			AllowLZOStub: endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO, AdvertiseDNS: cfg.AdvertiseDNS,
+			AdvertiseAuthTemp: cfg.Retry.AuthRetry != AuthRetryNone}
 		opts.Protection = protection
 		opts.FragmentSize = endpoint.ExpressVPNFragmentSize
 		if err := session.ValidatePacketBudget(opts, strings.HasPrefix(endpoint.Network, "udp")); err != nil {
@@ -346,12 +361,17 @@ func (p ControlProtection) prepare(authDigest string) (control.Protection, strin
 	return protection, digest, nil
 }
 
+type authRetryContextKey struct{}
+
 func openHandshake(config session.Options, user tlscontrol.Credentials) handshakeFunc {
 	return func(ctx context.Context, endpoint Endpoint, packets transport.PacketConn) (tunnel.PacketConn, error) {
 		opts := config
 		opts.TLS.Network = endpoint.Network
 		opts.TLS.ServerPollTimeout = endpoint.ServerPollTimeout
 		opts.TLS.Auth = tlscontrol.NewAuthentication(user)
+		if retry, ok := ctx.Value(authRetryContextKey{}).(*tlscontrol.AuthRetryState); ok {
+			opts.TLS.AuthRetry = retry
+		}
 		link, err := session.Open(ctx, packets, opts)
 		if err != nil {
 			return nil, setControlError(err)
@@ -360,10 +380,28 @@ func openHandshake(config session.Options, user tlscontrol.Credentials) handshak
 	}
 }
 
+type authFailureError struct {
+	failure *Error
+	auth    *tlscontrol.AuthFailure
+}
+
+func (e authFailureError) Error() string { return e.failure.Error() }
+func (e authFailureError) Unwrap() error { return e.failure }
+func (e authFailureError) As(target any) bool {
+	if output, ok := target.(**tlscontrol.AuthFailure); ok {
+		*output = e.auth
+		return true
+	}
+	return false
+}
+
 func setControlError(err error) error {
 	failure := &Error{Op: "handshake", Code: packetErrorCode(err, CodeProtocol)}
 	if errors.Is(err, tlscontrol.ErrPeerRestartSame) {
 		return restartSameError{failure}
+	}
+	if authFailure, ok := errors.AsType[*tlscontrol.AuthFailure](err); ok {
+		return authFailureError{failure: failure, auth: authFailure}
 	}
 	return failure
 }

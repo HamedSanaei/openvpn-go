@@ -406,7 +406,7 @@ func (c *Client) liveConnection() *connection {
 					result.err = &Error{Op: "close session", Code: CodeCleanup}
 				}
 			}
-			c.beforeRun = &runHandoff{position: active.position, result: result}
+			c.beforeRun = &runHandoff{position: active.position, candidate: active.candidate, result: result}
 			c.disconnected(active, result.err.Code)
 		}
 		return nil

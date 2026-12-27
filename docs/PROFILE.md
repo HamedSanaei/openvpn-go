@@ -84,6 +84,8 @@ their own lines.
 | `key` | Relative PEM client private key path or `<key>` block. The unencrypted key must match the certificate. Omit it when the caller supplies `profile.Options.Identity`. |
 | `auth-user-pass` | Relative path, `<auth-user-pass>` block, or bare directive with `profile.Options.Credentials` or `profile.Options.Authentication.Credentials`. Material contains exactly the username and password on separate lines. Their surrounding spaces are preserved. In the inline form a line matching `</auth-user-pass>` after trimming spaces or tabs closes the block. Other tag-like values are literal credentials. |
 | `auth-nocache` | With `auth-user-pass`, requires bare `auth-user-pass` and a caller credential callback. The client retains no callback password between handshakes. |
+| `static-challenge` | `prompt echo` (`echo` is `0` or `1`) in the form `static-challenge "Enter OTP" 0`. Requires `auth-user-pass`, a caller `profile.Options.Authentication.Challenge` callback, and a nonempty bounded prompt. Duplicate declarations conflict. The client sends `SCRV1:<base64-password>:<base64-response>` only for fresh credentials without a valid session token; the encoded field is bounded by key-method limits. |
+| `auth-retry` | `none`, `interact` or `nointeract`; default `none` preserves terminal authentication failure. `interact` permits bounded fresh credential/challenge retries; `nointeract` permits bounded retries without new interactive prompts. Combining it with `auth-user-pass` and `auth-nocache` is a conflict. Duplicates conflict. Total local retry limits still apply. |
 | `tls-auth` | Relative Static Key V1 path with optional direction `0` or `1`, or `<tls-auth>` block. |
 | `tls-crypt` | Relative Static Key V1 path or `<tls-crypt>` block. |
 | `tls-crypt-v2` | Relative wrapped client PEM key path or `<tls-crypt-v2>` block. |
@@ -199,12 +201,25 @@ modified triplets. The library never runs the hooks.
 `cipher AES-128-CBC` and `cipher AES-256-CBC` are advisory with
 `AllowCompatHints`. The same CBC entries are skipped with a warning
 in a `data-ciphers` offer that retains a valid AEAD cipher. The data
-channel uses AEAD, and active compression remains prohibited.
+channel uses AEAD, active compression remains prohibited, and the
+[B03 assessment](B03_AES_CBC_ASSESSMENT.md) records the current
+**NO-GO** decision for implementing authenticated AES-CBC.
 
 The vendor-specific `Options` fields are deprecated. Existing callers can
 keep using them with their original restrictions. For new imports, use
 the options above. Supply at most one legacy mode and use generic policy
 options independently of legacy selections.
+
+`static-challenge` is a caller-authorized interactive authentication setting:
+profile text alone cannot enable interaction, and the callback must be supplied
+through `profile.Options.Authentication.Challenge`. It conflicts with
+`compat-fixed-aead-v1` and other non-interactive policies. Server
+`AUTH_FAILED,CRV1` and temporary `AUTH_FAILED,TEMP` messages are runtime
+control messages, not profile directives, and are handled under the configured
+`auth-retry` policy.
+Static and dynamic challenge responses, credentials and tokens are never
+included in diagnostics, Inspector reports or logs. See
+[Connection policies](CONNECTION_POLICIES.md#interactive-authentication-and-federation).
 
 ## Representative exports
 
