@@ -29,9 +29,8 @@ func lifecycleManager(t *testing.T) *Manager {
 	return m
 }
 
-func TestWaitReadyTracksConfiguredGeneration(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+func lifecyclePeer(t *testing.T, ctx context.Context) (*server.Server, client.Config) {
+	t.Helper()
 	pki := testkit.NewPKI(t)
 	cert, err := tls.X509KeyPair(pki.Server.Certificate, pki.Server.PrivateKey)
 	if err != nil {
@@ -52,13 +51,84 @@ func TestWaitReadyTracksConfiguredGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	wire, _ := testkit.PacketPipe(1, transport.DefaultPacketSize)
-	defer wire.Close()
-	defer peer.Close()
+	t.Cleanup(func() { wire.Close() })
+	t.Cleanup(func() { peer.Close() })
 	go peer.Start(ctx, wire)
 	cfg := client.Config{
 		Endpoints: []client.Endpoint{{Network: "tcp4", Host: "127.0.0.1", Port: uint16(listener.Addr().(*net.TCPAddr).Port)}},
 		TLS:       &client.TLSConfig{CA: pki.CA, Certificate: pki.Client.Certificate, PrivateKey: pki.Client.PrivateKey},
 	}
+	return peer, cfg
+}
+
+func TestRestartRejectsTerminalGenerationDuringRollback(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	_, cfg := lifecyclePeer(t, ctx)
+	m := lifecycleManager(t)
+	rollingBack, release := make(chan struct{}), make(chan struct{})
+	var opens atomic.Int32
+	open := func(context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		if opens.Add(1) != 1 {
+			return nil, nil, errManagerTestStop
+		}
+		device, _ := testkit.PacketPipe(1, transport.DefaultPacketSize)
+		return device, func(context.Context, client.TunnelGeneration) (func(), error) {
+			return func() {
+				close(rollingBack)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}, errManagerTestStop
+		}, nil
+	}
+	old, err := m.Start(ctx, "rejected", cfg, open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-rollingBack:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	restarted := make(chan error, 1)
+	go func() {
+		_, err := m.Restart(ctx, old, cfg, open)
+		restarted <- err
+	}()
+	<-old.stopping
+	close(release)
+	err = <-restarted
+	status := old.Status()
+	if failure, ok := errors.AsType[*client.Error](err); !ok || failure.Code != client.CodeTunnel ||
+		status.Code != client.CodeTunnel || status.CanReadmit() || opens.Load() != 1 || m.Usage() != (Usage{}) {
+		t.Fatalf("restart after rejected generation: err=%v, status=%+v, opens=%d", err, status, opens.Load())
+	}
+}
+
+func TestWaitReadyRechecksClientBeforeWatcherCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := client.New(managerTestConfig(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		// The link is already idle, but its asynchronous generation watcher
+		// has not canceled the last acknowledged configuration yet.
+		lease := &Lease{client: c, ready: t.Context(), done: make(chan struct{})}
+		wait, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := lease.WaitReady(wait); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stale readiness on idle client: %v", err)
+		}
+	})
+}
+
+func TestWaitReadyTracksConfiguredGeneration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	peer, cfg := lifecyclePeer(t, ctx)
 	m := lifecycleManager(t)
 	entered, allow := make(chan uint64, 1), make(chan struct{})
 	var rollbacks atomic.Int32

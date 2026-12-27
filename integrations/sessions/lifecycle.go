@@ -16,7 +16,8 @@ func (l *Lease) WaitReady(ctx context.Context) error {
 			return err
 		}
 		l.mu.Lock()
-		if l.ready != nil && l.ready.Err() == nil {
+		// The session can finish before its watcher cancels the generation.
+		if l.ready != nil && l.ready.Err() == nil && l.client.State() == client.StateConnected {
 			l.mu.Unlock()
 			return nil
 		}
