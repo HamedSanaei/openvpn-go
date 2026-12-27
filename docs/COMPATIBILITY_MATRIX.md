@@ -251,6 +251,29 @@ backend of each build and retains both 2.6 peers.
 Epoch framing and DCO remain outside the supported profile.
 [Epoch evaluation](EPOCH_DATA.md) · [Live tests](../tests/interop/data_test.go)
 
+## Client fragmentation and uncompressed framing
+
+The Linux amd64 lab used Go 1.26.11 in private network and mount
+namespaces. It ran
+`^(TestUDPFragmentAndStubOpenVPN|TestExpressVPNManualOpenVPN)$` under
+the race detector against Community 2.6.23 and 2.7.9. Both versions
+passed all eight generic cases and the separate ExpressVPN regression.
+The generic cases used generated PKI, normal IP SAN verification,
+certificate authentication, TLS 1.3, AES-256-GCM and exporter DATA_V2.
+
+| Outer transport | OpenVPN UDP payload limit | Explicit uncompressed modes tested |
+|---|---|---|
+| UDP | 600 bytes | No marker, `comp-lzo no`, `compress stub`, `compress stub-v2` |
+| UDP, TCP | Fragmentation off | `compress stub`, `compress stub-v2` |
+
+Each case exchanged a small datagram and a 1,400-byte UDP payload in
+both directions, then repeated the larger exchange after rekey. The
+configured stub was also pushed by the peer. The ExpressVPN test used
+generated credentials and its existing certificate-prefix and TLS-auth
+policy. These are TUN tests. They do not qualify TAP, compression or
+the optional `fragment max mtu` form.
+[Peer harness](../tests/interop/framing_test.go) · [Local boundary tests](../internal/session/framing_test.go)
+
 ## Proton VPN manual exports
 
 An authorized lab verified all twelve supplied exports over TCP or UDP

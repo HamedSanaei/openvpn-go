@@ -78,7 +78,7 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	options := "V4,dev-type tun,link-mtu " + strconv.Itoa(mtu+55) + ",tun-mtu " + mtuText + ",proto " + proto +
 		",cipher " + optionCipher + ",auth " + digest + ",keysize " + keySize + ",key-method 2,tls-client"
 
-	if cfg.AllowLZOStub {
+	if cfg.Framing == LZOStub || cfg.Framing == Stub {
 		options += ",comp-lzo"
 	}
 	if cfg.AdvertiseFragment {

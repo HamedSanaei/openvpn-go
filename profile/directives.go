@@ -31,6 +31,8 @@ const (
 	compatHint
 	inertDNSHook
 	compatCore
+	legacyLZO
+	stubFraming
 	legacyFragment
 	classicOnly
 	blocked
@@ -38,9 +40,12 @@ const (
 
 func (d directive) enabled(policy importPolicy) bool {
 	switch d.class {
-	case compatHint, inertDNSHook, compatCore:
+	case compatHint, inertDNSHook, compatCore, legacyLZO:
 		return policy.AllowCompatHints && (policy.legacy == 0 || d.legacy&policy.legacy != 0) ||
-			d.class == compatCore && policy.AllowLegacyUDPFragmentation
+			(d.class == compatCore || d.class == legacyLZO) && policy.AllowLegacyUDPFragmentation ||
+			d.class == legacyLZO && policy.AllowStubFraming
+	case stubFraming:
+		return policy.AllowStubFraming
 	case legacyFragment:
 		return policy.AllowLegacyUDPFragmentation
 	case classicOnly:
@@ -104,13 +109,14 @@ var directives = map[string]directive{
 	"script-security":       {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
 	"up":                    {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
 	"down":                  {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
-	"comp-lzo":              {min: 1, max: 1, class: compatCore, legacy: legacyExpress, apply: (*parser).applyFraming},
+	"comp-lzo":              {min: 1, max: 1, class: legacyLZO, legacy: legacyExpress, apply: (*parser).applyFraming},
+	"compress":              {min: 1, max: 1, class: stubFraming, apply: (*parser).applyFraming},
 	"ns-cert-type":          {min: 1, max: 1, class: compatCore, legacy: legacyExpress},
 	"fragment":              {min: 1, max: 1, class: legacyFragment, apply: (*parser).applyFraming},
 
 	"allow-pull-fqdn": {class: blocked}, "askpass": {class: blocked}, "auth-gen-token": {class: blocked},
 	"auth-token": {class: blocked}, "auth-user-pass-verify": {class: blocked},
-	"capath": {class: blocked}, "cd": {class: blocked}, "compat-mode": {class: blocked}, "compress": {class: blocked},
+	"capath": {class: blocked}, "cd": {class: blocked}, "compat-mode": {class: blocked},
 	"config": {class: blocked}, "dh": {class: blocked},
 	"engine": {class: blocked}, "extra-certs": {class: blocked}, "float": {class: blocked},
 	"http-proxy": {class: blocked}, "key-method": {class: blocked},

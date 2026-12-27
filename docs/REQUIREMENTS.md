@@ -44,7 +44,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | SEC-003 | Packet and profile parsers reject malformed, oversized and truncated input safely. | Fuzzing and boundary tests |
 | SEC-004 | Control and data replay windows reject duplicates and stale packet IDs. | Property and replay tests |
 | SEC-005 | Queues, buffers, retries and parser nesting have explicit limits. | Load and adversarial tests |
-| SEC-006 | No compression or weak legacy data cipher is silently enabled. | Profile validation tests |
+| SEC-006 | No compression or weak legacy data cipher is silently enabled. For explicitly authorized client DATA_V2 framing, accept only uncompressed IP packets and keepalives. Reject compression and changes to the selected framing. | Profile, push and data framing tests |
 | SEC-007 | Cryptographic primitives come from Go standard libraries or reviewed maintained packages. | Dependency and code review |
 | SEC-008 | Secret material is not retained longer than needed; best-effort zeroization limitations are documented. | Design review |
 | SEC-009 | Endpoint failover does not bypass certificate identity validation. | Multi-endpoint TLS tests |
@@ -70,7 +70,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 - TAP, bridging and L2 Ethernet.
 - Obsolete key method 1 unless a verified deployment requires it and a compatibility case is approved.
 - Static-key VPN, TLS 1.0/1.1, selectable MD5 authentication and certificate verification bypasses.
-- Data compression and non-AEAD data ciphers. Explicit compatibility settings may handle uncompressed framing and advisory cipher hints. [C09 exclusions and criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09)
+- Data compression and non-AEAD data ciphers. Explicit compatibility settings may handle [uncompressed framing and bounded UDP fragmentation](adr/0010-expressvpn-udp-framing.md) and advisory cipher hints. [C09 exclusions and criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09)
 - Scripts, plugins and arbitrary external command execution from profiles.
 - Route/DNS mutation and privileged OS configuration.
 - Management interface emulation.

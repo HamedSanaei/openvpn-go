@@ -280,14 +280,21 @@ func validProtonName(name string) bool {
 }
 
 func (p *parser) applyFraming(loc location, args []string) error {
-	if loc.name == "comp-lzo" {
-		if args[0] != "no" {
+	if loc.name != "fragment" {
+		if loc.name == "comp-lzo" && args[0] != "no" {
 			return p.invalidHint(loc)
 		}
-		if p.lzoStub.line != 0 {
+		if p.framingLoc.line != 0 {
 			return loc.diagnostic(CodeConflict)
 		}
-		p.lzoStub = loc
+		if loc.name == "compress" {
+			mode := client.StubFraming(args[0])
+			if mode != client.StubFramingV1 && mode != client.StubFramingV2 {
+				return loc.diagnostic(CodeUnsupported)
+			}
+			p.stubFraming = mode
+		}
+		p.framingLoc = loc
 		return nil
 	}
 	n, ok := uintValue(args[0], 16)
@@ -310,7 +317,7 @@ func (p *parser) finishFraming() error {
 			{"remote-cert-tls", p.cfg.TLS.RequireServerUsage},
 			{"verify-x509-name", p.identity.Mode == client.X509NamePrefix},
 			{"fragment", p.fragment != 0},
-			{"comp-lzo", p.lzoStub.line != 0},
+			{"comp-lzo", p.framingLoc.name == "comp-lzo"},
 			{"auth-user-pass", p.auth != nil},
 			{"cert", p.cert != nil},
 			{"key", p.key != nil},
@@ -320,16 +327,6 @@ func (p *parser) finishFraming() error {
 			}
 		}
 		p.identity.Mode = client.X509CommonNamePrefix
-		return nil
-	}
-	if p.fragment == 0 {
-		return nil
-	}
-	// The client framing policy requires a verified CN prefix as well as
-	// mutual TLS and out-of-band credentials.
-	if p.lzoStub.line == 0 || p.identity.Mode != client.X509CommonNamePrefix ||
-		p.cert == nil || p.key == nil || p.auth == nil || p.auth.inline || p.auth.path != "" {
-		return p.fragmentLoc.diagnostic(CodeConflict)
 	}
 	return nil
 }

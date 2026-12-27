@@ -164,8 +164,26 @@ opts := profile.Options{
 | `AllowPasswordOnly` | Authorizes profiles with `auth-user-pass` that omit both client certificate and key. |
 | `AllowCompatHints` | Ignores curated export hints and permits `ns-cert-type server` and uncompressed `comp-lzo no` framing. Accepts `reneg-sec` up to 2592000 seconds and caps values above 604800 seconds (7 days) with an `ignored_directive` warning. |
 | `AllowCNPrefixFallback` | For `verify-x509-name ... name-prefix`, checks the leaf common-name prefix with a custom CA and required server certificate usage. |
-| `AllowLegacyUDPFragmentation` | Permits `fragment 256..65507` with explicit `comp-lzo no`, UDP, `tls-auth`, client certificate and key, a verified CN prefix, and bare `auth-user-pass` with caller credentials. |
+| `AllowLegacyUDPFragmentation` | Permits global `fragment 256..65507` for UDP remotes, with or without `comp-lzo no`. Ordinary TLS identity and credential checks still apply. |
+| `AllowStubFraming` | Permits exactly one of `compress stub`, `compress stub-v2` and `comp-lzo no` on UDP or TCP. Never authorizes compression. |
 | `ClassicKM2` | Explicitly authorizes classic key-method-2 AES-GCM endpoints for every imported remote, the legacy `ncp-ciphers` alias and `data-ciphers-fallback`. Profile text cannot enable it. It conflicts with provider modes, fixed-AEAD directives and legacy framing, and is rejected in FIPS mode when the client is constructed. |
+
+### UDP fragmentation and uncompressed framing
+
+Both capabilities default to off and require an explicit profile directive.
+For example, a profile containing `fragment 1200` and `compress stub-v2`
+requires both options above. Configure both peers consistently. The size
+limits the OpenVPN UDP payload, excluding IP and UDP headers. The optional
+`mtu` suffix, mixed TCP/UDP endpoints with `fragment`, bare `compress`,
+`migrate`, active compression and fixed-AEAD or classic KM2 combinations
+are rejected. A push may repeat the exact configured uncompressed mode
+once. It cannot enable or change framing.
+
+Direct callers set `client.Endpoint.FragmentSize` and independently choose
+`StubFraming` (`client.StubFramingV1` or `client.StubFramingV2`) or
+`UncompressedLZO`. The deprecated ExpressVPN import retains its separate
+certificate, authentication and framing requirements.
+[Bounds and wire formats](adr/0010-expressvpn-udp-framing.md#generic-client-framing)
 
 ### Classic key-method-2 imports
 
@@ -173,7 +191,7 @@ opts := profile.Options{
 peers. It preserves the strict default: without it, `ncp-ciphers` and
 `data-ciphers-fallback` remain policy-disabled. It cannot be combined with
 Proton, ExpressVPN, Access Server or Pritunl import modes, `compat-fixed-aead`
-or `compat-fixed-aead-v1`, `fragment`, `comp-lzo`, or the ExpressVPN framing
+or `compat-fixed-aead-v1`, `fragment`, `comp-lzo`, `compress`, or the ExpressVPN framing
 policy. `InspectWithOptions` uses the same policy as `Parse` and reports
 invalid cipher lists, duplicate declarations, excluded fallbacks and conflicts
 at their directive lines.

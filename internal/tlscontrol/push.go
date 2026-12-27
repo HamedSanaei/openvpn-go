@@ -43,8 +43,8 @@ type pushState struct {
 	haveFlags             bool
 	havePing              bool
 	havePingTimeout       bool
-	allowLZOStub          bool
-	haveLZOStub           bool
+	framing               Framing
+	haveFraming           bool
 	haveRouteMetric       bool
 	routeMetric           uint32
 	continued             bool
@@ -139,7 +139,7 @@ func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) er
 	// Transport hints still undergo validation and have no local effects.
 	if filter == tunnel.PushIgnore {
 		switch name {
-		case "cipher", "peer-id", "key-derivation", "protocol-flags", "comp-lzo", "auth-token", "auth-token-user":
+		case "cipher", "peer-id", "key-derivation", "protocol-flags", "comp-lzo", "compress", "auth-token", "auth-token-user":
 			return ErrNegotiation
 		}
 	}
@@ -194,11 +194,13 @@ func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) er
 		if _, err := strconv.ParseUint(string(arg), 10, 31); err != nil {
 			return ErrNegotiation
 		}
-	case "comp-lzo":
-		if !p.allowLZOStub || p.haveLZOStub || string(arg) != "no" {
+	case "comp-lzo", "compress":
+		match := name == "comp-lzo" && p.framing == LZOStub && string(arg) == "no" ||
+			name == "compress" && (p.framing == Stub || p.framing == StubV2) && string(arg) == string(p.framing)
+		if !match || p.haveFraming {
 			return ErrNegotiation
 		}
-		p.haveLZOStub = true
+		p.haveFraming = true
 	case "auth-token":
 		if len(p.token) != 0 || len(arg) == 0 || !validKeyString(string(arg)) {
 			return ErrNegotiation

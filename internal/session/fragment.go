@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/data"
+	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
@@ -13,11 +14,8 @@ const (
 	maxFragments       = 32
 	fragmentTTL        = 10 * time.Second
 	maxPendingPackets  = 32
-	uncompressedLZO    = 0xfa
 )
 
-// fragmenter handles the legacy UDP fragment records inside authenticated
-// DATA_V2 packets. The only supported compression marker is uncompressed.
 type fragmentOutcome uint8
 
 const (
@@ -27,8 +25,10 @@ const (
 	fragmentOverflow
 )
 
+// fragmenter handles legacy UDP records inside authenticated DATA_V2.
 type fragmenter struct {
 	chunkSize int
+	framing   tlscontrol.Framing
 	sequence  uint8
 	pending   map[fragmentKey]*fragmentSet
 	expired   uint64
@@ -49,14 +49,16 @@ type fragmentSet struct {
 }
 
 func (f *fragmenter) seal(ch *data.Channel, packet []byte) ([][]byte, error) {
+	extra := framingOverhead(f.framing)
 	if f.chunkSize <= 0 || f.chunkSize%4 != 0 || f.chunkSize > 65507-fragmentHeaderSize-data.Overhead ||
-		len(packet) >= f.chunkSize*maxFragments {
+		len(packet) == 0 || len(packet) > f.chunkSize*maxFragments-extra {
 		return nil, tunnel.ErrMTUExceeded
 	}
-	// Reuse one scratch buffer. Seal owns the resulting ciphertext.
-	body := append(make([]byte, 0, len(packet)+1), uncompressedLZO)
-	body = append(body, packet...)
-	defer clear(body)
+	body := packet
+	if extra != 0 {
+		body = framePacket(f.framing, make([]byte, 0, len(packet)+extra), packet)
+		defer clear(body)
+	}
 	frame := make([]byte, fragmentHeaderSize+min(len(body), f.chunkSize))
 	defer clear(frame)
 	if len(body) <= f.chunkSize {
@@ -85,13 +87,14 @@ func (f *fragmenter) seal(ch *data.Channel, packet []byte) ([][]byte, error) {
 }
 
 func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now time.Time) ([]byte, fragmentOutcome) {
-	if len(plaintext) <= fragmentHeaderSize {
+	limit := mtu + framingOverhead(f.framing)
+	if len(wrapped) < 8 || len(plaintext) <= fragmentHeaderSize || len(plaintext)-fragmentHeaderSize > limit {
 		clear(plaintext)
 		return nil, fragmentRejected
 	}
 	header := binary.BigEndian.Uint32(plaintext)
 	if header == 0 {
-		packet := stripLZO(plaintext[fragmentHeaderSize:])
+		packet := unframePacket(f.framing, plaintext[fragmentHeaderSize:])
 		if packet == nil {
 			return nil, fragmentRejected
 		}
@@ -116,7 +119,7 @@ func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now 
 		}
 	}
 	start := stride * index
-	if stride%4 != 0 || start+len(payload) > mtu+1 || kind == 1 && start+len(payload) >= mtu+1 {
+	if stride%4 != 0 || start+len(payload) > limit || kind == 1 && start+len(payload) >= limit {
 		return nil, fragmentRejected
 	}
 	pid := binary.BigEndian.Uint32(wrapped[4:8])
@@ -139,7 +142,7 @@ func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now 
 				return nil, fragmentOverflow
 			}
 		}
-		set = &fragmentSet{bytes: make([]byte, mtu+1), expires: now.Add(fragmentTTL), stride: stride}
+		set = &fragmentSet{bytes: make([]byte, limit), expires: now.Add(fragmentTTL), stride: stride}
 		if f.pending == nil {
 			f.pending = make(map[fragmentKey]*fragmentSet)
 		}
@@ -147,7 +150,7 @@ func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now 
 	}
 	end := start + len(payload)
 	bit := uint32(1) << index
-	if stride != set.stride || set.received&bit != 0 ||
+	if stride != set.stride || end > len(set.bytes) || set.received&bit != 0 ||
 		(set.total != 0 && (end > set.total || kind == 2)) ||
 		(kind == 2 && set.received>>index != 0) {
 		f.drop(key)
@@ -162,19 +165,11 @@ func (f *fragmenter) open(wrapped, plaintext []byte, epoch uint64, mtu int, now 
 		return nil, fragmentIncomplete
 	}
 	delete(f.pending, key)
-	packet := stripLZO(set.bytes[:set.total])
+	packet := unframePacket(f.framing, set.bytes[:set.total])
 	if packet == nil {
 		return nil, fragmentRejected
 	}
 	return packet, fragmentDelivered
-}
-
-func stripLZO(packet []byte) []byte {
-	if len(packet) == 0 || packet[0] != uncompressedLZO {
-		clear(packet)
-		return nil
-	}
-	return packet[1:]
 }
 
 func (f *fragmenter) expire(now time.Time) {

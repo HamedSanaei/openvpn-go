@@ -200,9 +200,12 @@ for ordinary IPv6; TCP retains the 65,535-byte frame limit. These are
 absolute ceilings, not path MTU guarantees. Custom packet transports
 retain their configured limit unless they expose a smaller positive
 `PacketSizeLimit() int`. The legacy UDP fragment path budgets each
-encrypted fragment separately, including its four-byte fragment header and
-the uncompressed LZO marker, and bounds the reassembled packet by the
-configured packet limit and 32-fragment capacity. A configured IPv6 tunnel
+encrypted fragment separately, including its four-byte fragment header.
+The inner limit is bounded by the configured packet limit and 32 aligned
+fragment payloads. Subtract one byte per whole packet from the available
+wire capacity for `comp-lzo no` or `compress stub`, including when
+fragmentation is disabled. Valid TUN packets incur no `stub-v2` overhead.
+A configured IPv6 tunnel
 requires a ceiling of at least 1280. `ControlInfo.Tunnel.MTU` and
 `ControlInfo.MaxTunnelPacketSize` both report the same effective inner
 ceiling. Packets above that ceiling are dropped by forwarding. Oversized

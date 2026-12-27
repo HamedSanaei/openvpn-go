@@ -284,8 +284,8 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 				cfg.Credentials == nil && auth.Credentials == nil) {
 			return nil, configError("ExpressVPN data framing policy")
 		}
-		if endpoint.UncompressedLZO && (settings == nil || endpoint.FixedAEAD != "") {
-			return nil, configError("uncompressed LZO framing policy")
+		if endpoint.hasFraming() && settings == nil {
+			return nil, configError("data framing policy")
 		}
 		offer := ciphers
 		if fixed := endpoint.FixedAEAD; fixed != "" {
@@ -302,8 +302,7 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 			offer = []string{fixed}
 		}
 		if endpoint.ClassicKM2 {
-			if settings == nil || fips140.Enabled() ||
-				endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO {
+			if settings == nil || fips140.Enabled() {
 				return nil, configError("classic KM2 policy")
 			}
 			classicOffer, err := crypt.ClassicDataCiphers(cfg.DataCiphers)
@@ -335,10 +334,13 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 			Interaction: auth, ExitNotify: (cfg.ExplicitExitNotify || endpoint.ExplicitExitNotify) && strings.HasPrefix(endpoint.Network, "udp"),
 			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD, FixedDataV1: endpoint.FixedAEADDataV1,
 			ClassicKM2: endpoint.ClassicKM2, DataCipherFallback: endpoint.DataCipherFallback,
-			AllowLZOStub: endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO, AdvertiseDNS: cfg.AdvertiseDNS,
+			Framing: tlscontrol.Framing(endpoint.StubFraming), AdvertiseDNS: cfg.AdvertiseDNS,
 			AdvertiseAuthTemp: cfg.Retry.AuthRetry != AuthRetryNone}
+		if endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO {
+			opts.TLS.Framing = tlscontrol.LZOStub
+		}
 		opts.Protection = protection
-		opts.FragmentSize = endpoint.ExpressVPNFragmentSize
+		opts.FragmentSize = endpoint.fragmentSize()
 		if err := session.ValidatePacketBudget(opts, strings.HasPrefix(endpoint.Network, "udp")); err != nil {
 			return nil, configError("data frame size")
 		}

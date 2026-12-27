@@ -125,6 +125,9 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] [B08](https://github.com/HamedSanaei/openvpn-go/issues/249) Retain dual-stack assignments, exclusions, redirects and DNS leak prevention requests in the authenticated tunnel snapshot. Check bounded push parsing and adapter rejection before forwarding. [Adapter contract](TUNNEL.md#routing-and-dns-policy) · [Peer tests](../tests/interop/tunnel_metadata_test.go)
 - [x] [B12](https://github.com/HamedSanaei/openvpn-go/issues/253) Bound the client and server UDP data replay policy. Verify authenticated per-key decisions, control isolation and resource use across concurrent sessions. [Replay tests](../internal/data/replay_test.go) · [UDP loopback](../server/replay_test.go) · [Benchmarks](PERFORMANCE_BENCHMARKS.md#data-replay-windows)
 
+- [x] [#251](https://github.com/HamedSanaei/openvpn-go/issues/251) Support explicitly configured, bounded UDP fragmentation independently of provider, identity and uncompressed framing. [Reordering, expiry, overflow, replay and key change tests](../internal/session/framing_test.go)
+- [x] [#252](https://github.com/HamedSanaei/openvpn-go/issues/252) Allow explicit uncompressed stub framing and reject compressed records. [Real-peer traffic with and without fragmentation](COMPATIBILITY_MATRIX.md#client-fragmentation-and-uncompressed-framing)
+
 ## Requirement mapping
 
 The IDs below refer to the [requirements](REQUIREMENTS.md) and their
@@ -134,6 +137,7 @@ recording test evidence for a task.
 | Tasks | Requirement IDs |
 |---|---|
 | A01 | NFR-001, NFR-002, NFR-004, NFR-015, FR-011–FR-013, SEC-004 |
+| #251–#252 | FR-011–FR-014, FR-016, FR-023, SEC-004–SEC-006, NFR-012 |
 | C09 | FR-006, FR-011, FR-023, SEC-001, SEC-006 |
 | B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
 | B08 | FR-020, FR-023, FR-024, SEC-002, SEC-003, SEC-005, NFR-004 |
