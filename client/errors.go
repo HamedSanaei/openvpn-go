@@ -25,6 +25,7 @@ const (
 	CodeTimeout        ErrorCode = "operation timed out"
 	CodeTunnel         ErrorCode = "tunnel failure"
 	CodePeerRestart    ErrorCode = "peer requested a restart"
+	CodeSessionExpired ErrorCode = "session policy expired"
 	CodePeerStopped    ErrorCode = "peer stopped the session"
 	CodeCleanup        ErrorCode = "session cleanup failed"
 )

@@ -73,6 +73,9 @@ type DropStats struct {
 }
 
 type Options struct {
+	SessionTimeout   time.Duration
+	InactiveTimeout  time.Duration
+	InactiveBytes    uint64
 	ReplayPolicy     data.ReplayPolicy
 	TLS              tlscontrol.Options
 	Protection       control.Protection
@@ -120,6 +123,7 @@ type Session struct {
 	link                     *tlscontrol.Link
 	info                     tlscontrol.Negotiation
 	keyID                    uint8
+	expiry                   *sessionExpiry
 	lastSent                 time.Time
 	lastRecv                 time.Time
 	rekeys                   *rekeyHistory
@@ -202,6 +206,7 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 		inbound: make(chan []byte, cap(mux.Data())), writeGate: make(chan struct{}, 1), rotate: make(chan struct{}, 1),
 		channel: ch, link: link, packetMTU: mtu, fragments: fragments, info: link.Info, lastSent: now, lastRecv: now,
 	}
+	s.expiry = newSessionExpiry(now, &opts, &link.Info)
 	s.rate.observe(now, ch.KeyUsage(), opts.HandshakeLimit)
 	mux.Expect(stream, data.NextKeyID(ch.KeyID()))
 	opened = true
@@ -343,6 +348,11 @@ func (s *Session) ReadPacket(ctx context.Context, dst []byte) (int, error) {
 		if len(packet) > len(dst) {
 			return 0, io.ErrShortBuffer
 		}
+		if s.expiry != nil {
+			s.mu.Lock()
+			s.expiry.activity(time.Now(), len(packet))
+			s.mu.Unlock()
+		}
 		return copy(dst, packet), nil
 	}
 }
@@ -443,6 +453,9 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 	}
 	s.mu.Lock()
 	s.lastSent = time.Now()
+	if !onlyIdle && s.expiry != nil {
+		s.expiry.activity(s.lastSent, len(plain))
+	}
 	s.mu.Unlock()
 	return nil
 }

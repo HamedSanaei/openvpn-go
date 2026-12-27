@@ -82,6 +82,7 @@ var directives = map[string]directive{
 	"compat-fixed-aead":    {min: 1, max: 1, connection: true}, "compat-fixed-aead-v1": {min: 1, max: 1, connection: true},
 	"connect-retry": {min: 1, max: 2}, "connect-retry-max": {min: 1, max: 1},
 	"hand-window": {min: 1, max: 1}, "reneg-sec": {min: 1, max: 1},
+	"session-timeout": {min: 1, max: 1}, "inactive": {min: 1, max: 2}, "ping-timer-rem": {},
 	"reneg-bytes": {min: 1, max: 1}, "reneg-pkts": {min: 1, max: 1}, "reneg-packets": {min: 1, max: 1},
 	"auth-nocache": {}, "resolv-retry": {min: 1, max: 1},
 	// These advisory directives have historically also been accepted in strict mode.
@@ -261,6 +262,29 @@ func (p *parser) apply(loc location, args []string) error {
 			return loc.diagnostic(CodeValue)
 		}
 		p.cfg.HandshakeTimeout = value
+	case "ping-timer-rem":
+		// The client starts ping timers only after connecting to a remote.
+		return p.rememberCompat(loc, loc.name)
+	case "session-timeout", "inactive":
+		if err := p.rememberCompat(loc, loc.name); err != nil {
+			return err
+		}
+		n, ok := uintValue(args[0], 32)
+		if !ok {
+			return loc.diagnostic(CodeValue)
+		}
+		if loc.name == "session-timeout" {
+			p.cfg.SessionTimeout = time.Duration(n) * time.Second
+			return nil
+		}
+		p.cfg.InactiveTimeout = time.Duration(n) * time.Second
+		if len(args) == 2 {
+			value, ok := uintValue(args[1], 64)
+			if !ok || n == 0 && value != 0 {
+				return loc.diagnostic(CodeValue)
+			}
+			p.cfg.InactiveBytes = value
+		}
 	case "reneg-bytes", "reneg-pkts", "reneg-packets":
 		value, ok := uintValue(args[0], 64)
 		if !ok {

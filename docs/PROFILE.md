@@ -114,6 +114,9 @@ their own lines.
 | `server-poll-timeout` | Per-remote deadline in seconds, 1–300, covering dialing and the initial OpenVPN control response. The handshake and authentication use their existing deadlines after that response. |
 | `connect-retry` | Initial and optional maximum retry delay ceilings in seconds, 1–300. Defaults to 1 and 300 seconds. An omitted maximum uses 300 seconds. Uses the client retry policy's jitter. |
 | `connect-retry-max` | Number of visits per remote in rotating order. The total per sequence must be at most 1024. Omission allows retries until canceled or a terminal failure occurs. |
+| `session-timeout` | End the established session after the given number of seconds, including time spent rekeying. |
+| `inactive` | Seconds and optional minimum combined inbound and outbound tunnel bytes. A zero byte count means any user packet restarts the timer. |
+| `ping-timer-rem` | The client already waits for a remote before starting its ping timers. No argument. |
 | `hand-window` | Initial TLS/control deadline and rekey deadline in seconds, 1–300. |
 | `reneg-sec` | Client timer-driven rekey interval in seconds, 1–86400. Zero disables the timer. The key usage limit and peer resets still trigger rekey. |
 | `reneg-bytes` | Request an earlier rekey after this many bytes of data-channel plaintext in a key generation. |

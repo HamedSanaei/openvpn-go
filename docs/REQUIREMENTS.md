@@ -26,7 +26,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-014 | Parse OVPN profiles, including inline and external CA/cert/key/auth material. | MUST |
 | FR-015 | Support multiple remote entries, remote-random, connection blocks and per-remote proto/port. | MUST |
 | FR-016 | Preserve per-endpoint TLS identity and transport settings during failover. | MUST |
-| FR-017 | Provide bounded connect/handshake timeouts, context cancellation and graceful Close. Session leases must support cancellable readiness waits and join the previous lease before restart. | MUST |
+| FR-017 | Provide bounded connect/handshake timeouts, context cancellation and graceful Close. Client session and inactivity limits must survive key rotation and expire without reconnect. Session leases must support cancellable readiness waits and join the previous lease before restart. | MUST |
 | FR-018 | Provide reconnect policy with bounded/unbounded attempt configuration and exponential backoff with jitter. | MUST |
 | FR-019 | Expose an injectable packet transport for proxy/custom transport integration. | MUST |
 | FR-020 | Expose a packet-oriented API for an external TUN or Xray adapter. | MUST |

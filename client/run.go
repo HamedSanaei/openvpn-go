@@ -282,7 +282,7 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 }
 
 func peerTerminal(code ErrorCode) bool {
-	return code == CodeAuthentication || code == CodePeerStopped
+	return code == CodeAuthentication || code == CodePeerStopped || code == CodeSessionExpired
 }
 
 func forwardPriority(failure forwardingError) int {
@@ -366,6 +366,8 @@ func packetErrorCode(err error, fallback ErrorCode) ErrorCode {
 		return CodeCertificate
 	case errors.Is(err, tlscontrol.ErrPeerRestart), errors.Is(err, tlscontrol.ErrPeerRestartSame):
 		return CodePeerRestart
+	case errors.Is(err, session.ErrSessionExpired):
+		return CodeSessionExpired
 	case errors.Is(err, tlscontrol.ErrPeerStopped):
 		return CodePeerStopped
 	case errors.Is(err, control.ErrProtection):

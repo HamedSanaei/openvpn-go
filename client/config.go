@@ -146,6 +146,13 @@ type Config struct {
 	// Timer-driven TCP rekeys wait for the preceding data-key handoff
 	// within a bounded window.
 	RekeyInterval time.Duration
+	// SessionTimeout ends a connection even across rekeys. InactiveTimeout
+	// requires at least InactiveBytes combined tunnel bytes per interval
+	// (zero bytes means any packet). Whole seconds, zero disables the
+	// corresponding local limit. Peer limits can only end a session earlier.
+	SessionTimeout  time.Duration
+	InactiveTimeout time.Duration
+	InactiveBytes   uint64
 	// RekeyBytes and RekeyPackets request an earlier rekey after this much
 	// data-channel plaintext or this many data packets, summed across both
 	// directions of one generation. Each zero disables only that trigger.
@@ -165,6 +172,14 @@ type Config struct {
 }
 
 func (cfg Config) validated() (Config, error) {
+	for _, d := range []time.Duration{cfg.SessionTimeout, cfg.InactiveTimeout} {
+		if d < 0 || d%time.Second != 0 || d/time.Second > 1<<32-1 {
+			return Config{}, configError("session timeout")
+		}
+	}
+	if cfg.InactiveTimeout == 0 && cfg.InactiveBytes != 0 {
+		return Config{}, configError("inactive bytes")
+	}
 	if !data.ValidReplayPolicy(cfg.ReplayPolicy) {
 		return Config{}, configError("data replay policy")
 	}

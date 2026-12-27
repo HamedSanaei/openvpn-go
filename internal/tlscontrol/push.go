@@ -20,12 +20,15 @@ type Negotiation struct {
 	TLSVersion uint16
 	Derivation crypt.Derivation
 
-	PingInterval time.Duration
-	PingTimeout  time.Duration
-	PingExit     bool
-	ExitNotify   bool
-	Tunnel       tunnel.Configuration
-	PacketMTU    int
+	SessionTimeout  time.Duration
+	InactiveTimeout time.Duration
+	InactiveBytes   uint64
+	PingInterval    time.Duration
+	PingTimeout     time.Duration
+	PingExit        bool
+	ExitNotify      bool
+	Tunnel          tunnel.Configuration
+	PacketMTU       int
 }
 
 type pushState struct {
@@ -43,6 +46,8 @@ type pushState struct {
 	haveFlags             bool
 	havePing              bool
 	havePingTimeout       bool
+	haveInactive          bool
+	haveSessionTimeout    bool
 	allowLZOStub          bool
 	haveLZOStub           bool
 	haveRouteMetric       bool
@@ -212,6 +217,33 @@ func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) er
 			return err
 		}
 		p.tokenUser = user
+	case "session-timeout", "inactive":
+		seconds, threshold, hasBytes := bytes.Cut(arg, []byte{' '})
+		n, err := strconv.ParseUint(string(seconds), 10, 32)
+		if err != nil || hasBytes && name != "inactive" {
+			return ErrNegotiation
+		}
+		var minimum uint64
+		if hasBytes {
+			minimum, err = strconv.ParseUint(string(threshold), 10, 64)
+			if err != nil || n == 0 && minimum != 0 {
+				return ErrNegotiation
+			}
+		}
+		if filter == tunnel.PushIgnore {
+			return nil
+		}
+		if name == "inactive" {
+			if p.haveInactive {
+				return ErrNegotiation
+			}
+			p.haveInactive, p.InactiveTimeout, p.InactiveBytes = true, time.Duration(n)*time.Second, minimum
+		} else {
+			if p.haveSessionTimeout {
+				return ErrNegotiation
+			}
+			p.haveSessionTimeout, p.SessionTimeout = true, time.Duration(n)*time.Second
+		}
 	case "ping", "ping-restart", "ping-exit":
 		seconds, err := strconv.ParseUint(string(arg), 10, 16)
 		if err != nil {

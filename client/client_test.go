@@ -46,6 +46,10 @@ func TestConfigValidationAndCopy(t *testing.T) {
 		{Endpoints: []Endpoint{testEndpoint}, MaxPacketSize: transport.MaxPacketSize + 1},
 		{Endpoints: []Endpoint{testEndpoint}, ConnectTimeout: 3 * time.Minute},
 		{Endpoints: []Endpoint{testEndpoint}, HandshakeTimeout: -time.Second},
+		{Endpoints: []Endpoint{testEndpoint}, SessionTimeout: time.Millisecond},
+		{Endpoints: []Endpoint{testEndpoint}, SessionTimeout: (1 << 32) * time.Second},
+		{Endpoints: []Endpoint{testEndpoint}, InactiveTimeout: -time.Second},
+		{Endpoints: []Endpoint{testEndpoint}, InactiveBytes: 42},
 	} {
 		_, err := New(cfg)
 		assertCode(t, err, CodeConfig)
