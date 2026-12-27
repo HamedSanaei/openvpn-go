@@ -14,8 +14,9 @@
 // for AES-GCM ciphers, requires DATA_V2 with a peer ID, rejects exporter push
 // flags, and never retries or downgrades automatically. Its offer defaults to
 // AES-256-GCM:AES-128-GCM, permits explicit AES-192-GCM, and never enables
-// ChaCha20-Poly1305. Endpoint.DataCipherFallback is used only when an
-// authorized classic peer pushes no cipher and must match the authenticated
-// key-method-2 cipher option. New rejects contradictory combinations before
-// any dial.
+// ChaCha20-Poly1305. Endpoint.DataCipherFallback is advertised as the classic
+// key-method-2 cipher hint when configured and is selected only when an
+// authorized classic peer pushes no cipher and the authenticated key-method-2
+// cipher option matches. New rejects contradictory combinations before any
+// dial.
 package client

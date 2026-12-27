@@ -89,9 +89,9 @@ their own lines.
 | `tls-crypt-v2` | Relative wrapped client PEM key path or `<tls-crypt-v2>` block. |
 | `key-direction` | `0` or `1` for `tls-auth`. Omission allows bidirectional mode. Explicit directions on `tls-auth` and `key-direction` must agree within the same scope. Either form in a connection block takes precedence over an explicit inherited direction. |
 | `auth` | `SHA1`, `SHA256`, `SHA384` or `SHA512`, case-insensitive. Selects the OpenVPN auth digest, including the HMAC for `tls-auth`. The default is `SHA1`. |
-| `data-ciphers` | Ordered, colon-separated subset of `AES-256-GCM`, `AES-192-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`, with each cipher listed at most once. Omission offers the existing default `AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305`; `AES-192-GCM` is available only when listed explicitly. A repeated `data-ciphers` or `ncp-ciphers` declaration conflicts. Under `Options.ClassicKM2`, ChaCha20-Poly1305 is rejected and omission offers `AES-256-GCM:AES-128-GCM`. |
-| `ncp-ciphers` | Legacy alias for `data-ciphers`, enabled only by `Options.ClassicKM2`. Same ordering, uniqueness and classic AEAD rules; it cannot be repeated or combined with another cipher-list directive. |
-| `data-ciphers-fallback` | Single `AES-256-GCM`, `AES-192-GCM` or `AES-128-GCM` cipher, enabled only by `Options.ClassicKM2`. It must be present in the effective classic offer and duplicates conflict. It is never selected automatically when a valid cipher is pushed. |
+| `data-ciphers` | Ordered, colon-separated subset of `AES-256-GCM`, `AES-192-GCM`, `AES-128-GCM` and `CHACHA20-POLY1305`, with each cipher listed at most once. Omission offers the existing default `AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305`; `AES-192-GCM` is available only when listed explicitly. Under `Options.ClassicKM2`, ChaCha20-Poly1305 is rejected, omission offers `AES-256-GCM:AES-128-GCM`, and a repeated `data-ciphers` or `ncp-ciphers` declaration conflicts. Outside classic mode, repeated modern `data-ciphers` declarations retain last-valid-assignment behavior. |
+| `ncp-ciphers` | Legacy alias for `data-ciphers`, enabled only by `Options.ClassicKM2`. Same ordering, uniqueness and classic AEAD rules; within classic mode it cannot be repeated or combined with another cipher-list directive. |
+| `data-ciphers-fallback` | Single `AES-256-GCM`, `AES-192-GCM` or `AES-128-GCM` cipher, enabled only by `Options.ClassicKM2`. It must be present in the effective classic offer and duplicates conflict. When configured, it is advertised as the classic key-method-2 cipher option hint without changing the ordered `IV_CIPHERS` offer. It is selected only when an authenticated classic peer pushes no cipher and the peer's key-method-2 option hint matches; a valid pushed cipher always wins and unsupported or duplicate pushed ciphers never fall back. |
 | `cipher` | A single supported AEAD produces an `ignored_directive` warning. Configure the negotiated offer with `data-ciphers`. |
 | `compat-fixed-aead` | Explicit fixed `AES-128-GCM` or `AES-256-GCM` for one remote. Selects the concise server key-method-2 reply, classic derivation and DATA_V2 for that endpoint. Requires a client certificate and plain outer control with verified TLS. Conflicts with `Options.ClassicKM2`. |
 | `remote-cert-tls` | `server`. Requires the Digital Signature bit in leaf Key Usage and TLS server Extended Key Usage. |
@@ -168,12 +168,15 @@ at their directive lines.
 
 The effective classic offer defaults to `AES-256-GCM:AES-128-GCM`, accepts an
 explicit `AES-192-GCM` entry, and rejects ChaCha20-Poly1305, CBC and duplicate
-entries. A `data-ciphers-fallback` value must be present in that offer. The
-client sends it only when an authenticated classic peer pushes no cipher and
-the peer's bounded key-method-2 `cipher` option matches; a valid pushed cipher
-always wins and unsupported or duplicate pushed ciphers never fall back.
-Modern `data-ciphers` profiles remain unchanged and may list `AES-192-GCM`
-explicitly.
+entries. A `data-ciphers-fallback` value must be present in that offer. When
+configured, the client advertises it as the classic key-method-2 cipher option
+hint alongside the unchanged ordered `IV_CIPHERS` offer. After authentication,
+it selects that fallback only when the peer pushes no cipher and the peer's
+bounded key-method-2 `cipher` option matches; a valid pushed cipher always wins
+and unsupported or duplicate pushed ciphers never fall back. Repeated
+`data-ciphers` or `ncp-ciphers` declarations conflict only under explicit
+classic mode; modern `data-ciphers` profiles remain unchanged, keep the prior
+last-valid-assignment behavior, and may list `AES-192-GCM` explicitly.
 
 Compatibility hints include `fast-io`, `mute`, `push-peer-info`,
 `mssfix`, `sndbuf`, `rcvbuf`, `route-delay`, `route-method exe`,

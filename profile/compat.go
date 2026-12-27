@@ -165,7 +165,7 @@ func (p *parser) applyClassicFallback(loc location, args []string) error {
 }
 
 func (p *parser) applyCiphers(loc location, value string) error {
-	if loc.name == "data-ciphers" || loc.name == "ncp-ciphers" {
+	if p.opts.ClassicKM2 && (loc.name == "data-ciphers" || loc.name == "ncp-ciphers") {
 		if p.cipherListLoc.line != 0 {
 			return loc.diagnostic(CodeConflict)
 		}

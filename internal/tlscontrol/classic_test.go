@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -25,7 +26,11 @@ func TestKeyMethodOptionsCipherKeysizeAndPeerCapabilities(t *testing.T) {
 		{crypt.ChaCha20Poly1305, "256"},
 	} {
 		t.Run("keysize/"+tc.cipher, func(t *testing.T) {
-			for _, classic := range []bool{false, true} {
+			modes := []bool{false, true}
+			if tc.cipher == crypt.ChaCha20Poly1305 {
+				modes = []bool{false}
+			}
+			for _, classic := range modes {
 				var wire bytes.Buffer
 				var material crypt.ClassicMaterial
 				opts := Options{ClassicKM2: classic}
@@ -58,47 +63,72 @@ func TestKeyMethodOptionsCipherKeysizeAndPeerCapabilities(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name     string
-		opts     Options
-		ciphers  []string
-		wantPeer string
-		noPeer   string
+		name         string
+		opts         Options
+		ciphers      []string
+		wantPeer     string
+		noPeer       string
+		optionCipher string
+		optionBits   string
 	}{
 		{"modern-default", Options{}, []string{crypt.AES256GCM, crypt.AES128GCM},
-			"IV_PROTO=10\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\n", "IV_NCP=2"},
+			"IV_PROTO=10\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\n", "IV_NCP=2", crypt.AES256GCM, "256"},
 		{"modern-dns", Options{AdvertiseDNS: true, PushPolicy: tunnel.PushPolicy{DNS: tunnel.PushAccept}},
 			[]string{crypt.AES256GCM, crypt.AES128GCM},
-			"IV_PROTO=2122\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\n", "IV_NCP=2"},
+			"IV_PROTO=2122\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\n", "IV_NCP=2", crypt.AES256GCM, "256"},
+		{"modern-fixed-aead", Options{FixedAEAD: crypt.AES128GCM},
+			[]string{crypt.AES128GCM},
+			"IV_PROTO=2\nIV_CIPHERS=AES-128-GCM\n", "IV_NCP=2", crypt.AES128GCM, "128"},
+		{"modern-fixed-data-v1", Options{FixedAEAD: crypt.AES256GCM, FixedDataV1: true},
+			[]string{crypt.AES256GCM},
+			"IV_PROTO=0\nIV_CIPHERS=AES-256-GCM\n", "IV_NCP=2", crypt.AES256GCM, "256"},
 		{"classic-default", Options{ClassicKM2: true}, []string{crypt.AES256GCM, crypt.AES128GCM},
-			"IV_PROTO=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_NCP=2\n", ""},
+			"IV_PROTO=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_NCP=2\n", "", crypt.AES256GCM, "256"},
 		{"classic-reversed", Options{ClassicKM2: true}, []string{crypt.AES128GCM, crypt.AES256GCM},
-			"IV_PROTO=2\nIV_CIPHERS=AES-128-GCM:AES-256-GCM\nIV_NCP=2\n", ""},
+			"IV_PROTO=2\nIV_CIPHERS=AES-128-GCM:AES-256-GCM\nIV_NCP=2\n", "", crypt.AES128GCM, "128"},
 		{"classic-aes192-with-both", Options{ClassicKM2: true}, []string{crypt.AES192GCM, crypt.AES256GCM, crypt.AES128GCM},
-			"IV_PROTO=2\nIV_CIPHERS=AES-192-GCM:AES-256-GCM:AES-128-GCM\nIV_NCP=2\n", ""},
+			"IV_PROTO=2\nIV_CIPHERS=AES-192-GCM:AES-256-GCM:AES-128-GCM\nIV_NCP=2\n", "", crypt.AES192GCM, "192"},
 		{"classic-aes192-without-128", Options{ClassicKM2: true}, []string{crypt.AES192GCM, crypt.AES256GCM},
-			"IV_PROTO=2\nIV_CIPHERS=AES-192-GCM:AES-256-GCM\n", "IV_NCP=2"},
+			"IV_PROTO=2\nIV_CIPHERS=AES-192-GCM:AES-256-GCM\n", "IV_NCP=2", crypt.AES192GCM, "192"},
 		{"classic-aes192-only", Options{ClassicKM2: true}, []string{crypt.AES192GCM},
-			"IV_PROTO=2\nIV_CIPHERS=AES-192-GCM\n", "IV_NCP=2"},
+			"IV_PROTO=2\nIV_CIPHERS=AES-192-GCM\n", "IV_NCP=2", crypt.AES192GCM, "192"},
+		{"classic-fallback-not-first", Options{ClassicKM2: true, DataCipherFallback: crypt.AES256GCM},
+			[]string{crypt.AES192GCM, crypt.AES256GCM},
+			"IV_PROTO=2\nIV_CIPHERS=AES-192-GCM:AES-256-GCM\n", "IV_NCP=2", crypt.AES256GCM, "256"},
+		{"classic-fallback-not-first-aes192", Options{ClassicKM2: true, DataCipherFallback: crypt.AES192GCM},
+			[]string{crypt.AES256GCM, crypt.AES192GCM},
+			"IV_PROTO=2\nIV_CIPHERS=AES-256-GCM:AES-192-GCM\n", "IV_NCP=2", crypt.AES192GCM, "192"},
+		{"classic-fallback-aes128-with-both-aes256-aes128", Options{ClassicKM2: true, DataCipherFallback: crypt.AES128GCM},
+			[]string{crypt.AES256GCM, crypt.AES128GCM},
+			"IV_PROTO=2\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_NCP=2\n", "", crypt.AES128GCM, "128"},
 		{"classic-dns-and-exit", Options{ClassicKM2: true, AdvertiseDNS: true,
 			PushPolicy: tunnel.PushPolicy{DNS: tunnel.PushAccept}, ExitNotify: true, Interaction: Interaction{AllowPassivePending: true}},
 			[]string{crypt.AES256GCM, crypt.AES128GCM},
-			"IV_PROTO=146\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_NCP=2\n", "tls-ekm"},
+			"IV_PROTO=146\nIV_CIPHERS=AES-256-GCM:AES-128-GCM\nIV_NCP=2\n", "tls-ekm", crypt.AES256GCM, "256"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			original := slices.Clone(tc.ciphers)
 			var wire bytes.Buffer
 			if err := writeKeyMethodOptions(&wire, "tcp", "", tc.ciphers, Credentials{}, tc.opts, nil); err != nil {
 				t.Fatal(err)
 			}
+			if !slices.Equal(tc.ciphers, original) {
+				t.Fatalf("caller cipher offer was mutated: got %v; want %v", tc.ciphers, original)
+			}
 			fields := keyMethodOutputFields(t, wire.Bytes())
-			peer := fields[3]
+			options, peer := fields[0], fields[3]
+			if !strings.Contains(options, ",cipher "+tc.optionCipher+",") ||
+				!strings.Contains(options, ",keysize "+tc.optionBits+",") {
+				t.Fatalf("options = %q; want cipher %s and keysize %s", options, tc.optionCipher, tc.optionBits)
+			}
 			if !strings.HasSuffix(peer, tc.wantPeer) {
 				t.Fatalf("peer info = %q; want suffix %q", peer, tc.wantPeer)
 			}
 			if tc.noPeer != "" && strings.Contains(peer, tc.noPeer) {
 				t.Fatalf("peer info = %q unexpectedly contains %q", peer, tc.noPeer)
 			}
-			if tc.opts.ClassicKM2 && strings.Contains(fields[0], "comp-lzo") {
-				t.Fatalf("classic options unexpectedly advertise compression: %q", fields[0])
+			if tc.opts.ClassicKM2 && strings.Contains(options, "comp-lzo") {
+				t.Fatalf("classic options unexpectedly advertise compression: %q", options)
 			}
 		})
 	}
@@ -128,6 +158,8 @@ func TestValidateClientClassicOptions(t *testing.T) {
 		{"classic-no-offer", Options{ClassicKM2: true}, false},
 		{"classic-chacha-only", Options{Ciphers: []string{crypt.ChaCha20Poly1305}, ClassicKM2: true}, false},
 		{"classic-chacha-mixed", Options{Ciphers: []string{crypt.AES256GCM, crypt.ChaCha20Poly1305}, ClassicKM2: true}, false},
+		{"classic-lzo-stub", Options{Ciphers: []string{crypt.AES256GCM}, ClassicKM2: true, AllowLZOStub: true}, false},
+		{"classic-fragment", Options{Ciphers: []string{crypt.AES256GCM}, ClassicKM2: true, AdvertiseFragment: true}, false},
 		{"classic-unsupported", Options{Ciphers: []string{"AES-256-CBC"}, ClassicKM2: true}, false},
 		{"classic-duplicate", Options{Ciphers: []string{crypt.AES256GCM, crypt.AES256GCM}, ClassicKM2: true}, false},
 		{"fallback-without-classic", Options{Ciphers: []string{crypt.AES256GCM}, DataCipherFallback: crypt.AES256GCM}, false},

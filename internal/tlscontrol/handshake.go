@@ -56,7 +56,8 @@ type Options struct {
 
 func validateClientOptions(opts Options) error {
 	if opts.ClassicKM2 {
-		if opts.FixedAEAD != "" || opts.FixedDataV1 || len(opts.Ciphers) == 0 {
+		if opts.FixedAEAD != "" || opts.FixedDataV1 || len(opts.Ciphers) == 0 ||
+			opts.AllowLZOStub || opts.AdvertiseFragment {
 			return ErrConfig
 		}
 		offer, err := crypt.ClassicDataCiphers(opts.Ciphers)

@@ -235,8 +235,10 @@ exporter, set `Endpoint.ClassicKM2` explicitly. Classic mode offers
 `AES-256-GCM:AES-128-GCM` by default, permits explicit `AES-192-GCM`, never
 offers ChaCha20-Poly1305, requires DATA_V2 with a peer ID, and does not retry or
 downgrade automatically. `Endpoint.DataCipherFallback` is an optional explicit
-fallback for a classic peer that pushes no cipher; it must be in the offer and
-match the authenticated key-method-2 cipher hint. Contradictory options
+fallback for a classic peer that pushes no cipher; it must be in the offer, is
+advertised as the classic key-method-2 cipher hint when configured, and is
+selected only when the authenticated key-method-2 cipher hint matches.
+Contradictory options
 (fixed-AEAD or legacy framing conflicts, excluded/unsupported/ChaCha fallback,
 or FIPS mode) are rejected before dialing.
 

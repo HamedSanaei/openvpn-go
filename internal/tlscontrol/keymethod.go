@@ -60,7 +60,11 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	if len(ciphers) == 0 {
 		return ErrNegotiation
 	}
-	keyBits, ok := crypt.CipherKeyBits(ciphers[0])
+	optionCipher := ciphers[0]
+	if cfg.ClassicKM2 && cfg.DataCipherFallback != "" {
+		optionCipher = cfg.DataCipherFallback
+	}
+	keyBits, ok := crypt.CipherKeyBits(optionCipher)
 	if !ok {
 		return ErrNegotiation
 	}
@@ -71,7 +75,7 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	}
 	mtuText := strconv.Itoa(mtu)
 	options := "V4,dev-type tun,link-mtu " + strconv.Itoa(mtu+55) + ",tun-mtu " + mtuText + ",proto " + proto +
-		",cipher " + ciphers[0] + ",auth " + digest + ",keysize " + keySize + ",key-method 2,tls-client"
+		",cipher " + optionCipher + ",auth " + digest + ",keysize " + keySize + ",key-method 2,tls-client"
 
 	if cfg.AllowLZOStub {
 		options += ",comp-lzo"

@@ -39,9 +39,6 @@ func TestAES192GCMIndependentVectorAndKeyLayout(t *testing.T) {
 	if err != nil || !bytes.Equal(opened, plain) {
 		t.Fatalf("AES-192-GCM open = %x, %v", opened, err)
 	}
-	if _, err := keys.Send.AEAD.Open(nil, nonce, sealed, aad); err != nil {
-		t.Fatalf("AES-192-GCM open = %x, %v", opened, err)
-	}
 	badAAD := bytes.Clone(aad)
 	badAAD[0] ^= 1
 	if _, err := keys.Send.AEAD.Open(nil, nonce, sealed, badAAD); err == nil {
@@ -56,7 +53,6 @@ func TestAES192GCMIndependentVectorAndKeyLayout(t *testing.T) {
 	}
 	var wrong [ExporterSize]byte
 	copy(wrong[:], material[:])
-	wrong[0] ^= 1
 	wrong[23] ^= 1
 	changed, err := fromMaterial(AES192GCM, wrong[:])
 	if err != nil {

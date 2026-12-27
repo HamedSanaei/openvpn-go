@@ -200,8 +200,14 @@ func TestServerExplicitAES192NegotiationRekeyAndDefaultRejection(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("AES-192 session did not complete a rekey")
 			}
-			if current, ok := rc.client.ControlInfo(); !ok || current.DataCipher != crypt.AES192GCM ||
-				current.KeyDerivation != client.KeyDerivationTLSExporter || current.KeyID == rc.info.KeyID {
+			var current client.ControlInfo
+			var ok bool
+			waitForTestCondition(t, 5*time.Second, "AES-192 client rekey policy update", func() bool {
+				current, ok = rc.client.ControlInfo()
+				return ok && current.KeyID != rc.info.KeyID
+			})
+			if current.DataCipher != crypt.AES192GCM ||
+				current.KeyDerivation != client.KeyDerivationTLSExporter {
 				t.Fatalf("AES-192 control info after rekey = %+v, %v", current, ok)
 			}
 			checkBidirectional(t, rc, serverApp, "aes192-after-rekey")

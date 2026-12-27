@@ -64,6 +64,64 @@ func TestStrictProfileExplicitAES192(t *testing.T) {
 	}
 }
 
+func TestModernDuplicateCipherListLastValidWins(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	mat := inlinePKI(pki)
+	const offers = "data-ciphers AES-256-GCM\ndata-ciphers AES-192-GCM:AES-128-GCM\n"
+	for _, tc := range []struct {
+		name string
+		opts Options
+	}{
+		{"strict", Options{}},
+		{"generic-policy", Options{AllowCompatHints: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := testProfile + offers + mat
+			cfg, warnings, err := Parse(strings.NewReader(source), tc.opts)
+			if err != nil || len(warnings) != 0 {
+				t.Fatalf("Parse = %v, warnings %v", err, warnings)
+			}
+			if !slices.Equal(cfg.DataCiphers, []string{crypt.AES192GCM, crypt.AES128GCM}) ||
+				len(cfg.Endpoints) != 1 || cfg.Endpoints[0].ClassicKM2 || cfg.Endpoints[0].DataCipherFallback != "" {
+				t.Fatalf("modern duplicate profile = ciphers %v endpoint %+v", cfg.DataCiphers, cfg.Endpoints)
+			}
+			c, err := client.New(cfg)
+			if err != nil {
+				t.Fatalf("client.New = %v", err)
+			}
+			c.Close()
+			report, err := InspectWithOptions(strings.NewReader(source), tc.opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, line := range []int{4, 5} {
+				if !slices.Contains(report.Entries, CapabilityEntry{Line: line, Directive: "data-ciphers", Capability: Supported}) {
+					t.Fatalf("Inspect missing supported data-ciphers at line %d: %+v", line, report.Entries)
+				}
+			}
+		})
+	}
+
+	// Every repeated assignment is still validated at its own line.
+	source := testProfile + "data-ciphers AES-256-GCM\ndata-ciphers AES-256-CBC\n" + mat
+	_, _, parseErr := Parse(strings.NewReader(source), Options{})
+	var diag *Diagnostic
+	if !errors.As(parseErr, &diag) || diag.Code != CodeUnsupported ||
+		diag.Directive != "data-ciphers" || diag.Line != 5 {
+		t.Fatalf("invalid repeated modern offer = %v; want unsupported data-ciphers at line 5", parseErr)
+	}
+	report, inspectErr := InspectWithOptions(strings.NewReader(source), Options{})
+	if inspectErr != nil {
+		t.Fatal(inspectErr)
+	}
+	if !slices.ContainsFunc(report.Entries, func(entry CapabilityEntry) bool {
+		return entry.Line == 5 && entry.Directive == "data-ciphers" &&
+			entry.Capability == PolicyDisabled && entry.Code == CodeUnsupported
+	}) {
+		t.Fatalf("Inspect did not report invalid repeated offer: %+v", report.Entries)
+	}
+}
+
 func TestClassicProfileImportPolicy(t *testing.T) {
 	pki := testkit.NewPKI(t)
 	mat := inlinePKI(pki)

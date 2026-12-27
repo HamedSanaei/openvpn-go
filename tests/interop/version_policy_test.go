@@ -175,6 +175,37 @@ func TestLegacyCommunityAEADPolicy(t *testing.T) {
 		})
 	}
 
+	// A 2.4 server with NCP enabled omits the cipher instead of pushing it
+	// when the client offers no AES-128-GCM (no IV_NCP=2). The advertised
+	// key-method-2 options hint must still match the configured fallback and
+	// server cipher, or 2.4 poor-man's NCP adopts the first offered cipher.
+	if version == "2.4.12" {
+		t.Run("tcp/ncp_enabled_no_iv_ncp_fallback_not_first", func(t *testing.T) {
+			port, echo, logPath := startLegacyDataPeer(t, f, version, "tcp",
+				"AES-256-GCM", "AES-256-GCM:AES-192-GCM")
+			cfg := f.config(pki, "tcp", "tls", port, false)
+			cfg.Endpoints[0].ClassicKM2 = true
+			cfg.Endpoints[0].DataCipherFallback = "AES-256-GCM"
+			cfg.DataCiphers = []string{"AES-192-GCM", "AES-256-GCM"}
+			verifyLegacyClassicSession(t, cfg, echo, "AES-256-GCM", "2.4 NCP no IV_NCP fallback")
+			raw, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			logText := string(raw)
+			push := serverPush(logText)
+			if !strings.Contains(push, ",peer-id ") || strings.Contains(push, ",cipher ") {
+				t.Fatalf("2.4 NCP no-IV_NCP fixture push = %q; want peer-id without cipher", push)
+			}
+			if !strings.Contains(logText, "Control Channel: TLSv1.2") {
+				t.Fatal("2.4 NCP fixture did not establish the expected TLS 1.2 control channel")
+			}
+			if strings.Contains(logText, "'cipher' is used inconsistently") {
+				t.Fatal("2.4 NCP fixture observed an inconsistent advertised cipher hint")
+			}
+		})
+	}
+
 	// A non-NCP 2.4 server omits cipher from PUSH_REPLY. The explicit fallback
 	// must match the authenticated key-method option hint and survive rekey.
 	if version == "2.4.12" {
@@ -186,6 +217,8 @@ func TestLegacyCommunityAEADPolicy(t *testing.T) {
 		}{
 			{"tcp/non_ncp_fallback_valid", "AES-256-GCM:AES-128-GCM", "AES-256-GCM", "AES-256-GCM", "AES-256-GCM", nil, false, true},
 			{"udp/non_ncp_fallback_valid", "AES-256-GCM:AES-128-GCM", "AES-256-GCM", "AES-256-GCM", "AES-256-GCM", nil, false, true},
+			{"tcp/non_ncp_fallback_not_first", "AES-256-GCM:AES-192-GCM", "AES-256-GCM", "AES-256-GCM", "AES-256-GCM",
+				[]string{"AES-192-GCM", "AES-256-GCM"}, false, true},
 			{"tcp/non_ncp_fallback_wrong", "AES-256-GCM:AES-128-GCM", "AES-256-GCM", "AES-128-GCM", "", nil, true, true},
 			{"tcp/non_ncp_fallback_aes192", "AES-192-GCM:AES-256-GCM", "AES-192-GCM", "AES-192-GCM", "AES-192-GCM",
 				[]string{"AES-192-GCM", "AES-256-GCM"}, false, true},
@@ -231,8 +264,13 @@ func TestLegacyCommunityAEADPolicy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if strings.Contains(serverPush(string(raw)), ",cipher ") {
-					t.Fatalf("2.4 server unexpectedly pushed cipher: %s", serverPush(string(raw)))
+				logText := string(raw)
+				push := serverPush(logText)
+				if !strings.Contains(push, ",peer-id ") || strings.Contains(push, ",cipher ") {
+					t.Fatalf("2.4 non-NCP fixture push = %q; want peer-id without cipher", push)
+				}
+				if strings.Contains(logText, "'cipher' is used inconsistently") {
+					t.Fatal("2.4 non-NCP fixture observed an inconsistent advertised cipher hint")
 				}
 			})
 		}
@@ -335,6 +373,11 @@ func verifyLegacyClassicSession(t *testing.T, cfg client.Config, echo *net.UDPCo
 		!info.TunnelIP.Is4() || info.TunnelIP.String() != "10.49.0.2" || info.PeerID == 0xffffff {
 		t.Fatalf("initial classic negotiation = %+v (ok=%v)", info, ok)
 	}
+	initialAttempts := c.AttemptReports(0)
+	if len(initialAttempts) != 1 || initialAttempts[0].Stage != client.StageConnected ||
+		initialAttempts[0].Generation != 1 || c.Stats().Reconnects != 0 {
+		t.Fatalf("unexpected initial connection reports = %+v", initialAttempts)
+	}
 	roundtrip(t, app, echo, info.TunnelIP.AsSlice(), []byte("classic before rekey "+tag))
 	initialID := info.KeyID
 	wantID := (initialID % 7) + 1
@@ -347,6 +390,13 @@ func verifyLegacyClassicSession(t *testing.T, cfg client.Config, echo *net.UDPCo
 	}
 	if reports := c.RekeyReports(); len(reports) == 0 || reports[len(reports)-1].Code != "" {
 		t.Fatalf("missing successful classic rekey report: %+v", reports)
+	}
+	attempts := c.AttemptReports(0)
+	stats := c.Stats()
+	if len(attempts) != 1 || stats.Connections != 1 || stats.Reconnects != 0 ||
+		len(c.CompletedGenerationReports(0)) != 0 {
+		t.Fatalf("classic rekey reconnected: attempts=%+v stats=%+v generations=%+v",
+			attempts, stats, c.CompletedGenerationReports(0))
 	}
 	roundtrip(t, app, echo, after.TunnelIP.AsSlice(), []byte("classic after rekey "+tag))
 }
