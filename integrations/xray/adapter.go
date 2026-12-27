@@ -67,8 +67,10 @@ func New(cfg client.Config, device tunnel.PacketConn, addresses Addresses) (*Ada
 }
 
 // NewFixed uses fixed host addresses with optional adapter settings.
+// Live route and DNS updates require opts.Configure even with fixed addresses.
 func NewFixed(cfg client.Config, device tunnel.PacketConn, addresses Addresses, opts Options) (*Adapter, error) {
-	if !addresses.valid() || addresses.IPv6.IsValid() && opts.MSSMTU != 0 && opts.MSSMTU < 1280 {
+	if !addresses.valid() || addresses.IPv6.IsValid() && opts.MSSMTU != 0 && opts.MSSMTU < 1280 ||
+		cfg.PushUpdate && opts.Configure == nil {
 		return nil, ErrTunnelConfig
 	}
 	return newAdapter(cfg, device, &addresses, opts)

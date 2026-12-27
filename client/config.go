@@ -125,6 +125,9 @@ type Config struct {
 	// AdvertiseDNS opts into the OpenVPN 2.6 and 2.7 DNS metadata capabilities with
 	// PushAccept and RouteNoPull disabled. The application applies the metadata.
 	AdvertiseDNS bool
+	// PushUpdate enables live route and DNS changes over verified TLS.
+	// Requires modern negotiation and a non-nil RunConfigured callback.
+	PushUpdate bool
 
 	// TLS supplies the trust anchors and client identity policy for Connect.
 	TLS *TLSConfig

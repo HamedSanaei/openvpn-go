@@ -27,20 +27,32 @@ func (c *Client) Run(ctx context.Context, device tunnel.PacketConn) error {
 	return c.RunConfigured(ctx, device, nil)
 }
 
-// TunnelGeneration identifies one authenticated connection. Rekeying within
-// that connection keeps the same generation number.
+// TunnelReason identifies the source of a tunnel configuration.
+type TunnelReason uint8
+
+const (
+	TunnelInitial TunnelReason = iota
+	TunnelReconnect
+	TunnelPushUpdate
+)
+
+// TunnelGeneration identifies one adapter configuration. Number advances on
+// live updates and reconnects. Connection matches the connection reports and
+// advances only on reconnect. A soft rekey changes neither identifier.
 type TunnelGeneration struct {
-	Number   uint64
-	Endpoint Endpoint
-	Control  ControlInfo
+	Number     uint64
+	Connection uint64
+	Reason     TunnelReason
+	Endpoint   Endpoint
+	Control    ControlInfo
 }
 
 // TunnelConfigurer prepares caller-owned tunnel state for one generation.
 // Returning nil error acknowledges the configuration and permits forwarding.
 // A returned rollback is called exactly once after forwarding stops or if
 // the setup fails. It must restore any changes made even on partial failure.
-// The context ends on disconnect or stop. Both callbacks must return
-// promptly and must not call Client.Close synchronously.
+// The context ends on live replacement, disconnect or stop. Both callbacks
+// must return promptly and must not call Client.Close synchronously.
 // A setup error can report uncertain teardown independently of its cause by
 // implementing TunnelCleanupFailed() bool. The client reports that state as
 // ErrTunnelCleanup and blocks reuse of the client. Reconcile the host
@@ -52,12 +64,16 @@ type TunnelConfigurer func(context.Context, TunnelGeneration) (rollback func(), 
 var ErrTunnelCleanup = errors.New("tunnel configuration cleanup failed")
 
 // RunConfigured calls configure before any forwarding on each authenticated
-// connection. A rejection stops Run. RunConfigured borrows the packet device.
+// connection and each live update. With PushUpdate enabled, a non-nil
+// configure is required. A rejection stops Run. The packet device is borrowed.
 // If a session ended after Connect and before forwarding started, recovery
 // uses that session's recorded failure and the configured retry policy.
 func (c *Client) RunConfigured(ctx context.Context, device tunnel.PacketConn, configure TunnelConfigurer) error {
 	if device == nil {
 		return configError("tunnel")
+	}
+	if c.config.PushUpdate && configure == nil {
+		return configError("tunnel configurator")
 	}
 	c.mu.Lock()
 	active := c.liveConnection()
@@ -138,9 +154,40 @@ func (c *Client) recoverSession(ctx context.Context, position int, candidate can
 	return c.establish(ctx, next, true, result.err.Code, nil, candidateCursor{})
 }
 
-func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn, active *connection, configure TunnelConfigurer, inbound, outbound []byte) (result forwardingError) {
+func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn, active *connection, configure TunnelConfigurer, inbound, outbound []byte) forwardingError {
 	if configure == nil {
 		return c.forwardSession(ctx, device, active, inbound, outbound)
+	}
+	if c.config.PushUpdate {
+		if source, ok := active.link.(interface {
+			TunnelUpdates() <-chan tunnel.Configuration
+		}); ok {
+			active.updates = source.TunnelUpdates()
+		}
+		if active.updates == nil {
+			return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeProtocol}}
+		}
+	}
+	var update *tunnel.Configuration
+	for {
+		result := c.forwardConfigured(ctx, device, active, configure, inbound, outbound, update)
+		if result.update == nil {
+			return result
+		}
+		// Both packet workers and the old rollback have completed.
+		update = result.update
+	}
+}
+
+func (c *Client) forwardConfigured(ctx context.Context, device tunnel.PacketConn, active *connection, configure TunnelConfigurer, inbound, outbound []byte, update *tunnel.Configuration) (result forwardingError) {
+	// A previously staged update can outlive the session during rollback.
+	if update != nil {
+		c.mu.Lock()
+		live := c.liveConnection() == active
+		c.mu.Unlock()
+		if !live || ctx.Err() != nil {
+			return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeNetwork}, fromSession: true}
+		}
 	}
 	info, ok := controlInfo(active)
 	if !ok {
@@ -168,24 +215,42 @@ func (c *Client) forwardGeneration(ctx context.Context, device tunnel.PacketConn
 			rollback()
 		}
 	}()
+	reason := TunnelInitial
+	if update != nil {
+		c.tunnelUpdates++
+		reason = TunnelPushUpdate
+		info.Tunnel = *update
+	} else if active.generation > 1 {
+		reason = TunnelReconnect
+	}
 	generation := TunnelGeneration{
-		Number: active.generation, Endpoint: c.config.Endpoints[active.index], Control: info,
+		Number: active.generation + c.tunnelUpdates, Connection: active.generation, Reason: reason,
+		Endpoint: c.config.Endpoints[active.index], Control: info,
 	}
 	var err error
 	if generationCtx.Err() == nil {
 		rollback, err = configure(generationCtx, generation)
 	}
-	if outcome, ok := errors.AsType[interface {
+	outcome, ok := errors.AsType[interface {
 		error
 		TunnelCleanupFailed() bool
-	}](err); ok && outcome.TunnelCleanupFailed() {
-		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeTunnel}, tunnelCleanupFailed: true}
-	}
-	if err != nil && !errors.Is(err, generationCtx.Err()) {
-		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeTunnel}}
+	}](err)
+	cleanupFailed := ok && outcome.TunnelCleanupFailed()
+	if cleanupFailed || err != nil && !errors.Is(err, generationCtx.Err()) {
+		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeTunnel},
+			tunnelRejected: true, tunnelCleanupFailed: cleanupFailed}
 	}
 	if generationCtx.Err() != nil {
 		return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeNetwork}, fromSession: true}
+	}
+	if update != nil {
+		c.mu.Lock()
+		if c.liveConnection() != active || generationCtx.Err() != nil {
+			c.mu.Unlock()
+			return forwardingError{err: &Error{Op: "configure tunnel", Code: CodeNetwork}, fromSession: true}
+		}
+		active.acknowledged = update
+		c.mu.Unlock()
 	}
 	// Loss cancels the configurator and its DNS sockets immediately.
 	// Packet forwarding observes the session's own error so a canceled
@@ -207,11 +272,12 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 		cleanupFailed = failedCleanup(active.link.Close())
 		// A session can cancel I/O to release a blocked writer before the
 		// writer sees the typed shutdown cause. Close joins session cleanup.
+		// A peer decision during rollback must never restart a rejected setup.
 		if link, ok := active.link.(sessionStatus); ok {
 			if cause := link.Err(); cause != nil {
 				code := packetErrorCode(cause, CodeNetwork)
 				peer := forwardError("session", cause, true)
-				if code != CodeCanceled && (result.fromSession && forwardPriority(peer) >= forwardPriority(result) ||
+				if (!result.tunnelRejected || code == CodeSessionExpired) && code != CodeCanceled && (result.fromSession && forwardPriority(peer) >= forwardPriority(result) ||
 					peerTerminal(code)) {
 					peer.tunnelCleanupFailed = result.tunnelCleanupFailed
 					result = peer
@@ -252,23 +318,41 @@ func (c *Client) endSession(ctx context.Context, active *connection, result forw
 }
 
 type forwardingError struct {
+	update              *tunnel.Configuration
 	err                 *Error
 	beforeStop          bool
 	authFailure         *tlscontrol.AuthFailure
 	fromSession         bool
 	sameEndpoint        bool
+	tunnelRejected      bool
 	tunnelCleanupFailed bool
 }
 
 func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, active *connection, inbound, outbound []byte) forwardingError {
+	// A server may have sent updates while setup or rollback was pending.
+	// Do not start forwarding on a superseded configuration.
+	select {
+	case next := <-active.updates:
+		return forwardingError{update: &next}
+	default:
+	}
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Stop packet intake and device I/O on a live update. A session write
+	// already in progress must finish its TCP frame under the session's
+	// write deadline. Parent cancellation still interrupts the whole run.
+	readCtx, stopReads := ctx, cancel
+	if active.updates != nil {
+		readCtx, stopReads = context.WithCancel(ctx)
+		defer stopReads()
+	}
 	results := make(chan forwardingError, 2)
 	var workers sync.WaitGroup
 	workers.Go(func() {
-		results <- forward(ctx, device, active.link, inbound, true, &c.recv, &active.recv, &c.packetDrops)
+		results <- forward(readCtx, readCtx, device, active.link, inbound, true, &c.recv, &active.recv, &c.packetDrops)
 	})
 	workers.Go(func() {
-		results <- forward(ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
+		results <- forward(readCtx, ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
 	})
 	status, _ := active.link.(sessionStatus)
 	var done <-chan struct{}
@@ -276,6 +360,7 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 		done = status.Done()
 	}
 	var result forwardingError
+	var update *tunnel.Configuration
 	select {
 	case result = <-results:
 	case <-done:
@@ -285,14 +370,23 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 			cancel()
 		}
 		result = <-results
+	case next := <-active.updates:
+		update = &next
+		stopReads()
+		result = <-results
 	}
 	result.beforeStop = ctx.Err() == nil
-	cancel()
+	if update == nil || result.err.Code != CodeCanceled {
+		cancel()
+	}
 	workers.Wait()
 	other := <-results
 	if forwardPriority(other) > forwardPriority(result) {
 		other.beforeStop = result.beforeStop
 		return other
+	}
+	if update != nil && result.err.Code == CodeCanceled && ctx.Err() == nil {
+		return forwardingError{update: update}
 	}
 	return result
 }
@@ -316,7 +410,7 @@ func forwardPriority(failure forwardingError) int {
 	}
 }
 
-func forward(ctx context.Context, dst, src tunnel.PacketConn, packet []byte, readsSession bool, total, generation *observability.Traffic, localDrops *atomic.Uint64) forwardingError {
+func forward(ctx, writeCtx context.Context, dst, src tunnel.PacketConn, packet []byte, readsSession bool, total, generation *observability.Traffic, localDrops *atomic.Uint64) forwardingError {
 	defer clear(packet)
 	incoming, _ := src.(*session.Session)
 	for ctx.Err() == nil {
@@ -334,12 +428,12 @@ func forward(ctx context.Context, dst, src tunnel.PacketConn, packet []byte, rea
 		if err := ctx.Err(); err != nil {
 			return forwardError("forward", err, readsSession)
 		}
-		if err := dst.WritePacket(ctx, packet[:n]); err != nil {
+		if err := dst.WritePacket(writeCtx, packet[:n]); err != nil {
 			if tunnel.IsMTUExceeded(err) || !readsSession && errors.Is(err, tunnel.ErrInvalidPacket) {
 				localDrops.Add(1)
 				continue
 			}
-			return forwardIOError(ctx, "write packet", err, !readsSession)
+			return forwardIOError(writeCtx, "write packet", err, !readsSession)
 		}
 		if readsSession && incoming != nil {
 			incoming.RecordDelivery(n)

@@ -71,6 +71,11 @@ guarantees.
   `route-nopull`, byte limits or mandatory protocol and security checks.
   Prefixes are literal text. Applications requiring an address allow-list
   must check the canonical tunnel snapshot before forwarding packets.
+- [Live route and DNS updates](TUNNEL.md#live-route-and-dns-updates)
+  require explicit client opt-in and the active authenticated TLS reader.
+  Apply the same policy to removals and replacements. Treat each snapshot
+  as a new adapter generation and keep the host leak policy active across
+  rollback. Updates cannot change keys, identity, framing or packet limits.
 - Under route `PushAccept`, one `redirect-gateway` or `redirect-private` request may be empty or
   contain one occurrence of each supported flag. The recognized flags are
   `local`, `autolocal`, `def1`, `bypass-dhcp`, `bypass-dns`,

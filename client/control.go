@@ -164,6 +164,10 @@ func controlInfo(active *connection) (ControlInfo, bool) {
 		return ControlInfo{}, false
 	}
 	info, keyID := link.Info()
+	if active.acknowledged != nil {
+		// Soft resets replace key metadata independently of adapter state.
+		info.Tunnel = *active.acknowledged
+	}
 	format := DataFormatV2
 	if info.DataV1 {
 		format = DataFormatV1
@@ -275,6 +279,9 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		limits.AcquireHandshake = cfg.HandshakeLimiter.acquire
 	}
 	for i, endpoint := range cfg.Endpoints {
+		if cfg.PushUpdate && (endpoint.FixedAEAD != "" || endpoint.ClassicKM2) {
+			return nil, configError("push update")
+		}
 		protection, wireDigest := common, digest
 		mode := cfg.Control.Mode
 		if len(cfg.EndpointControls) != 0 {
@@ -345,7 +352,7 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD,
 			ClassicKM2: endpoint.ClassicKM2, DataCipherFallback: endpoint.DataCipherFallback,
 			AdvertiseDNS:      cfg.AdvertiseDNS,
-			AdvertiseAuthTemp: cfg.Retry.AuthRetry != AuthRetryNone}
+			AdvertiseAuthTemp: cfg.Retry.AuthRetry != AuthRetryNone, PushUpdate: cfg.PushUpdate}
 		opts.Protection = protection
 		endpoint.setDataFraming(&opts)
 		if err := session.ValidatePacketBudget(opts, strings.HasPrefix(endpoint.Network, "udp")); err != nil {

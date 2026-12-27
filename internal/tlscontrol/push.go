@@ -29,6 +29,7 @@ type Negotiation struct {
 	ExitNotify      bool
 	Tunnel          tunnel.Configuration
 	PacketMTU       int
+	updates         *pushUpdates
 }
 
 type pushState struct {

@@ -269,6 +269,12 @@ func (s *Session) Info() (tlscontrol.Negotiation, uint8) {
 
 func (s *Session) Done() <-chan struct{} { return s.done }
 
+// TunnelUpdates is scoped to this authenticated connection, including rekeys.
+func (s *Session) TunnelUpdates() <-chan tunnel.Configuration {
+	info, _ := s.Info()
+	return info.TunnelUpdates()
+}
+
 func (s *Session) QueueStats() (observability.QueueStats, observability.QueueStats) {
 	return s.mux.DataQueueStats(), s.inboundQueue.Stats()
 }

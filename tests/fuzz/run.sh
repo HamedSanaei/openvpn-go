@@ -12,7 +12,7 @@ run() {
 }
 
 case "$target" in
-    all|FuzzProfile|FuzzTCPFrame|FuzzControlPacket|FuzzProtectedControl|FuzzDataPacket|FuzzControlPush|FuzzFragmentFraming) ;;
+    all|FuzzProfile|FuzzTCPFrame|FuzzControlPacket|FuzzProtectedControl|FuzzDataPacket|FuzzControlPush|FuzzFragmentFraming|FuzzPushUpdate) ;;
     *) echo "Unknown fuzz target" >&2; exit 2 ;;
 esac
 
@@ -23,3 +23,4 @@ run ./internal/control FuzzProtectedControl
 run ./internal/data FuzzDataPacket
 run ./internal/tlscontrol FuzzControlPush
 run ./internal/session FuzzFragmentFraming
+run ./internal/tlscontrol FuzzPushUpdate

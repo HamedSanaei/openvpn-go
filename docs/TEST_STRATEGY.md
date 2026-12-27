@@ -32,6 +32,7 @@ work to these requirements.
 | FR-021 | M5 | Observe connection, retry and shutdown using the public state and stats. Verify active endpoint accuracy, concurrent snapshots and absence of secrets and arbitrary-cardinality fields. |
 | FR-022 | M7 | Against the pinned target integration revision, pass traffic through the adapter and test reconnect, cancellation and shutdown. Verify the adapter imports only the public core API. |
 | FR-023 | M4, B07 | Table-test every registry directive with valid values and malformed variants. Unknown or unsupported security options fail before dialing. Unsupported benign options report a stable code and location without echoing sensitive values. Check ordered push filters, continuation and class precedence against generated replies and route/DNS handling against Community peers. |
+| FR-025 | B06 | Send independently constructed authenticated updates before and after rekey. Check capability gating, bounded replacements and removals, invalid operations, stale authority, policy, rollback, concurrent close and isolation of route and DNS generations. |
 
 ## Security acceptance
 

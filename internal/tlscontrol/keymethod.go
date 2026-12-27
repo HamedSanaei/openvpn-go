@@ -27,6 +27,7 @@ const (
 	protoExitNotify  = 1 << 7
 	protoAuthTemp    = 1 << 8
 	protoDNS27       = 1 << 11
+	protoPushUpdate  = 1 << 12
 )
 
 func writeKeyMethod(w io.Writer, network, digest string, ciphers []string, user Credentials) error {
@@ -95,6 +96,9 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	}
 	if cfg.FixedAEAD == "" && !cfg.ClassicKM2 {
 		flags |= protoTLSExporter
+		if cfg.PushUpdate {
+			flags |= protoPushUpdate
+		}
 		if cfg.AdvertiseDNS && cfg.PushPolicy.DNS == tunnel.PushAccept && !cfg.PushPolicy.RouteNoPull {
 			flags |= protoDNS26 | protoDNS27
 		}

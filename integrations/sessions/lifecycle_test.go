@@ -61,6 +61,29 @@ func lifecyclePeer(t *testing.T, ctx context.Context) (*server.Server, client.Co
 	return peer, cfg
 }
 
+func TestPushUpdateLeaseRequiresConfigurerBeforeDial(t *testing.T) {
+	m := lifecycleManager(t)
+	cfg := managerTestConfig(t)
+	cfg.PushUpdate = true
+	cfg.Retry.MaxAttempts = 1
+	var dials, closes atomic.Int32
+	cfg.Dialer = testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+		dials.Add(1)
+		return nil, net.ErrClosed
+	})
+	lease, err := m.Start(t.Context(), "missing-configurer", cfg, func(context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		raw, _ := testkit.PacketPipe(1, 64)
+		return trackedDevice{raw, &closes}, nil, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failure, ok := errors.AsType[*client.Error](lease.WaitReady(t.Context())); !ok || failure.Code != client.CodeConfig ||
+		dials.Load() != 0 || closes.Load() != 1 || m.Usage() != (Usage{}) {
+		t.Fatalf("missing configurator: %+v, dials=%d, closes=%d", lease.Status(), dials.Load(), closes.Load())
+	}
+}
+
 func TestRestartRejectsTerminalGenerationDuringRollback(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()

@@ -55,6 +55,7 @@ type Usage struct {
 }
 
 // DeviceFactory opens a distinct tunnel and scoped configurator for one lease.
+// The configurator is required when client.Config.PushUpdate is enabled.
 // The manager owns each returned device, including on a partial failure.
 type DeviceFactory func(context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error)
 
@@ -182,9 +183,9 @@ func (m *Manager) StartWithResources(ctx context.Context, id string, config clie
 	lease.mu.Lock()
 	lease.client = c
 	lease.mu.Unlock()
-	go func() {
+	go func(pushUpdate bool) {
 		defer m.workers.Done()
-		result, cleanup := lease.run(ctx, c, open)
+		result, cleanup := lease.run(ctx, c, open, pushUpdate)
 		if err := c.Close(); err != nil {
 			cleanup.ClientFailed = true
 			if result == "" {
@@ -192,11 +193,11 @@ func (m *Manager) StartWithResources(ctx context.Context, id string, config clie
 			}
 		}
 		m.finish(lease, c, result, cleanup)
-	}()
+	}(config.PushUpdate)
 	return lease, nil
 }
 
-func (l *Lease) run(ctx context.Context, c *client.Client, open DeviceFactory) (result client.ErrorCode, status CleanupStatus) {
+func (l *Lease) run(ctx context.Context, c *client.Client, open DeviceFactory, pushUpdate bool) (result client.ErrorCode, status CleanupStatus) {
 	if err := ctx.Err(); err != nil {
 		return code(err), status
 	}
@@ -216,6 +217,10 @@ func (l *Lease) run(ctx context.Context, c *client.Client, open DeviceFactory) (
 	}
 	if err != nil || device == nil {
 		return client.CodeTunnel, status
+	}
+	// The readiness observer cannot acknowledge host changes on its own.
+	if pushUpdate && configure == nil {
+		return client.CodeConfig, status
 	}
 	if err := c.Connect(ctx); err != nil {
 		return code(err), status

@@ -35,6 +35,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-022 | Provide an isolated 3x-ui/Xray integration adapter after the core API stabilizes. | MUST for integration milestone |
 | FR-023 | Provide explicit parser warnings/errors for unsupported directives. Apply ordered `pull-filter` rules and `route-nopull` only to authenticated pushes. Never silently ignore security-sensitive options or weaken mandatory negotiation. | MUST |
 | FR-024 | Preserve authenticated dual-stack assignments, VPN routes, pre-VPN gateway exclusions, redirects and DNS leak prevention requests as bounded, detached metadata. Reject ambiguous settings. Leave host policy and rollback to the embedding adapter. | MUST |
+| FR-025 | Opt in to authenticated client route and DNS updates. Validate a bounded, complete replacement snapshot under the initial push policy. Stop forwarding, retire old adapter state and require acknowledgement before resuming. Preserve data keys and packet limits. | SHOULD |
 
 ## Security requirements
 

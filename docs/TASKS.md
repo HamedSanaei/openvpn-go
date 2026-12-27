@@ -124,6 +124,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] [A05](https://github.com/HamedSanaei/openvpn-go/issues/234) Bound server pre-authentication work with finite pending/session/rate budgets, outer control protection (`tls-auth`, `tls-crypt`, `tls-crypt-v2`) and stateless UDP HMAC cookies (`CookieAuto`/`CookieForced`). [Protection tests](../internal/control/server_protection_test.go) · [Admission tests](../server/admission_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A06](https://github.com/HamedSanaei/openvpn-go/issues/235) Implement multi-client session lifecycle with stable internal/peer IDs, independent per-session queues, keepalive and soft-reset rekey (including key-ID rollover), stale session cleanup and transient listener error handling. [Multi-client tests](../server/multiclient_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [C01](https://github.com/HamedSanaei/openvpn-go/issues/258) Compare bounded batching with single-packet delivery under equal authenticated workloads. Record the [decision to retain the current API](PERFORMANCE_BENCHMARKS.md#tunnel-delivery-c01).
+- [x] [B06](https://github.com/HamedSanaei/openvpn-go/issues/247) Support opt-in authenticated client route and DNS updates under the [wire draft §8.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-8.4). Verify adapter rollback, stale generation isolation and rekey ordering. [Policy](TUNNEL.md#live-route-and-dns-updates) · [Constructed TLS peer](../tests/interop/push_update_test.go)
 - [x] [C09](https://github.com/HamedSanaei/openvpn-go/issues/266) Record [legacy exclusions and future request criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09). Audit rejection coverage and extend [profile](../profile/compat_policy_test.go) and [client](../client/control_test.go) tests.
 - [x] [B07](https://github.com/HamedSanaei/openvpn-go/issues/248) Apply ordered client pull filters and route/DNS suppression across authenticated replies. Check profile inspection, precedence, mandatory options and Community server pushes. [Policy](TUNNEL.md#ordered-pull-filters) · [Peer tests](../tests/interop/pull_filter_test.go)
 - [x] [B08](https://github.com/HamedSanaei/openvpn-go/issues/249) Retain dual-stack assignments, exclusions, redirects and DNS leak prevention requests in the authenticated tunnel snapshot. Check bounded push parsing and adapter rejection before forwarding. [Adapter contract](TUNNEL.md#routing-and-dns-policy) · [Peer tests](../tests/interop/tunnel_metadata_test.go)
@@ -145,6 +146,7 @@ recording test evidence for a task.
 | #251–#252 | FR-011–FR-014, FR-016, FR-023, SEC-004–SEC-006, NFR-012 |
 | B09 | FR-014, FR-016, FR-020a, FR-023 |
 | C01 | FR-020, NFR-001, NFR-005, SEC-005, SEC-008, SEC-010 |
+| B06 | FR-013, FR-017, FR-020, FR-023, FR-025, SEC-002, SEC-003, SEC-005, SEC-006 |
 | C09 | FR-006, FR-011, FR-023, SEC-001, SEC-006 |
 | B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
 | B08 | FR-020, FR-023, FR-024, SEC-002, SEC-003, SEC-005, NFR-004 |

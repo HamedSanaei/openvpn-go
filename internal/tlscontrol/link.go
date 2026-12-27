@@ -42,6 +42,8 @@ func (l *Link) ReadUntilClosed() error {
 		case "INFO", "INFO_PRE", "ECHO":
 		case "PUSH_REPLY":
 			err = l.auth.update(options, l.pushPolicy)
+		case "PUSH_UPDATE":
+			err = l.Info.updates.stage(l.Info.Tunnel, options, l.pushPolicy)
 		default:
 			err = unexpectedCommand(message)
 		}
