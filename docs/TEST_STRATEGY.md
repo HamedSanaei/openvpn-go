@@ -25,7 +25,7 @@ work to these requirements.
 | FR-014 | M4 | Load generated CA, certificate, key and auth material inline, via a confined resolver and via caller-supplied credentials where applicable. Compare effective configuration and reject malformed or inaccessible material with redacted diagnostics. |
 | FR-015 | M4, M5 | Parse top-level remotes with final defaults and connection blocks with positional inheritance. Assert effective protocol, address family and port, declared order, rejection of mixed forms, and deterministic shuffling that retains all candidates. |
 | FR-016 | M5 | Fail a UDP transport and connect to a TCP endpoint with a different expected identity. Capture each dial choice and observed SNI. Wrong names or CAs are terminal and never relax identity on a later attempt. |
-| FR-017 | M1, M5 | Block fake dial, handshake, read and write operations. Trigger deadline, cancellation, and repeated concurrent Close. Assert bounded completion and a single release of owned resources. |
+| FR-017 | M1, M5 | Block fake dial, handshake, read and write operations. Trigger deadline, cancellation, and repeated concurrent Close. Assert bounded completion and a single release of owned resources. Verify [managed readiness and restart](../integrations/sessions/lifecycle_test.go) across generation changes, startup failures, retry, cleanup and shutdown. |
 | FR-018 | M5 | Use fake time and entropy to verify exponential delays, jitter bounds, finite exhaustion, successful reset of retry state and cancellation under explicit unlimited retries. Identity and auth failures consume no additional attempts. |
 | FR-019 | M1, M5 | Connect through a caller-provided fake transport without using the default network dialer. Verify packet boundaries, failure propagation, cancellation and ownership on partial failure/retry. |
 | FR-020 | M1, M3 | Compile an external consumer of the public packet API. Exchange complete IP packets through a fake tunnel. Verify size limits, backpressure, ownership and Close behavior. |
@@ -64,8 +64,26 @@ work to these requirements.
 | NFR-010 | M6, M7 | Reconcile all published claims against observed server version, transport, TLS/authentication, cipher and packet format records. Claim only cases with reproducible passing evidence. |
 | NFR-015 | A01–A06 | Check the production import graph before building. Reject forbidden edges in synthetic graphs. Verify client and server packet directions against independent vectors and rerun the client interoperability matrix. For A02–A06, run constructor, close, admission, TLS/auth/duplicate/rekey-identity negative, key-method/push bounds, IPv4/IPv6 pool/topology/exhaustion/rollback, outer control protection (`tls-auth`/`tls-crypt`/`tls-crypt-v2`) and stateless cookie flood, concurrent multi-client, key-ID rollover, stale session, transient error and goroutine cleanup tests under the race detector; run `TestNativeServerOpenVPN*` with pinned Community reference clients on Linux. |
 
+## Transport and session liveness
+
+[Issue #261](https://github.com/HamedSanaei/openvpn-go/issues/261) covers
+FR-003, FR-005, FR-010, FR-013, FR-017, SEC-010 and NFR-015. The following
+tests use generated inputs and in-memory or loopback peers.
+
+| Failure | Existing coverage | Additional check |
+|---|---|---|
+| TCP framing | [`TestTCPFragmentedFramesAndShortDestination`, `TestTCPInvalidFrameClosesStream`, `TestTCPMaximumFrameAndShortWrites`, `TestTCPPartialWriteCancellationCloses`](../transport/tcp_test.go) | [`TestTCPTruncatedDiscard` and `TestTCPInterruptedFrameWrite`](../transport/tcp_abort_test.go) close the stream on EOF while discarding a frame, a partial write with an error, or zero progress. |
+| Transient errors and stale sessions | [`TestTCPListenerTransientErrorsDoNotInterruptSessions`, `TestStaleSessionExpirationReleasesIdentityAndPool`, `TestMultiClientGoroutineCleanup`](../server/multiclient_test.go) and [`TestUDPDispatcherSurvivesTransientReadErrors`](../server/admission_test.go) | Existing tests cover recovery, terminal errors, identity and address reuse, and worker cleanup. |
+| ACK and handshake failure | [`TestDrainWaitsForAllWrittenControlRecords`](../internal/control/reliable_test.go) and [`TestConnectionDeadlines`](../client/client_test.go) | [`TestRefusedResetACKStopsBeforeTLS` and `TestHandshakeInterruptedAfterTLS`](../internal/session/liveness_test.go) distinguish a refused write at reset from a deadline, cancellation or link failure during key method 2. |
+| Callbacks and shutdown | [`TestSessionFinalAccountingFreezesStaleRouteEnqueue`](../server/accounting_test.go) and [`TestLifecycleCancellationAndSingleStart`](../server/lifecycle_test.go) | [`TestWithheldPushACKRollsBackAdmissionInOrder`](../internal/session/liveness_test.go) verifies authentication, admission and a single rollback on timeout. [`TestConcurrentStartCloseSharesCleanup`](../server/close_barrier_test.go) holds listener cleanup open while competing callers run. |
+| Blocked keepalive | [`TestBoundedAuthenticatedReceiveQueues`](../internal/session/receive_rekey_regression_test.go) | [`TestStalledKeepaliveReceivesAndCancels`](../internal/session/liveness_test.go) fills the receive queue during a stalled write, checks the drop count and payload, and verifies Close joins the writer. |
+| Retired control and data | [`TestAuthenticatedControlAuthorityAtRetirement`](../internal/tlscontrol/link_test.go) and [`TestRekeyOverlapExpiryAndRollover`](../internal/data/channel_test.go) | [`TestRekeyRetiresControlBeforeDataOverlapEnds`](../internal/session/liveness_test.go) performs a peer-initiated rekey. The previous stream refuses writes. A fresh old-key frame works during overlap, then another unseen old-key frame cannot deliver data or refresh liveness. Replacement traffic succeeds. |
+
 ## Execution and evidence
 
+- [Server admission, routing and accounting regressions](evidence/server-regressions-259-260.md)
+  map the deterministic race tests and isolated Community clients to issues
+  #259 and #260.
 - M1 supplies a deterministic packet transport and manual clock. Use
   generated test roots, credentials and isolated loopback or documentation
   addresses. Store reproduction instructions and provenance for fixtures.

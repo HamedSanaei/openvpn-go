@@ -10,6 +10,7 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/internal/control"
 	"github.com/hamedsanaei/openvpn-go/internal/crypt"
+	"github.com/hamedsanaei/openvpn-go/internal/data"
 	"github.com/hamedsanaei/openvpn-go/internal/hostname"
 	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
@@ -17,6 +18,11 @@ import (
 
 // MaxEndpoints limits the number of configured remote candidates.
 const MaxEndpoints = 64
+
+// ReplayPolicy limits UDP data reordering. Packets accepts 1..64 and
+// MaxAge accepts 1..15 whole seconds. Zero fields independently default to
+// 64 packets and 15 seconds. One packet requires strictly increasing IDs.
+type ReplayPolicy = data.ReplayPolicy
 
 // Endpoint identifies a remote and its expected server identity.
 // Network defaults to udp and accepts tcp, udp4, udp6, tcp4 and tcp6.
@@ -127,6 +133,9 @@ type Config struct {
 	// (AES-256-GCM, AES-128-GCM, CHACHA20-POLY1305). AES-192-GCM is available
 	// only when explicitly listed.
 	DataCiphers []string
+	// ReplayPolicy applies to UDP data on every endpoint. TCP always
+	// requires increasing IDs. Protected control replay is independent.
+	ReplayPolicy ReplayPolicy
 
 	// ConnectTimeout limits socket establishment. Zero uses 10 seconds.
 	ConnectTimeout time.Duration
@@ -137,6 +146,12 @@ type Config struct {
 	// Timer-driven TCP rekeys wait for the preceding data-key handoff
 	// within a bounded window.
 	RekeyInterval time.Duration
+	// RekeyBytes and RekeyPackets request an earlier rekey after this much
+	// data-channel plaintext or this many data packets, summed across both
+	// directions of one generation. Each zero disables only that trigger.
+	// Mandatory key usage limits and rekey reserves always apply.
+	RekeyBytes   uint64
+	RekeyPackets uint64
 	// DisableTimedRekey disables only timer-driven client rekeys. Peer
 	// requests and data-channel key usage limits still require rekeying.
 	DisableTimedRekey bool
@@ -150,6 +165,9 @@ type Config struct {
 }
 
 func (cfg Config) validated() (Config, error) {
+	if !data.ValidReplayPolicy(cfg.ReplayPolicy) {
+		return Config{}, configError("data replay policy")
+	}
 	if cfg.HandshakeLimiter != nil && cfg.HandshakeLimiter.max == 0 {
 		return Config{}, configError("handshake admission limits")
 	}

@@ -508,7 +508,8 @@ func TestSessionFinalAccountingFreezesStaleRouteEnqueue(t *testing.T) {
 			}
 			checkBidirectional(t, old, serverApp, "stale-final-before")
 			live := waitSessionSnapshot(t, srv, oldSnapshot.ID, "old live accounting before disconnect", func(s SessionSnapshot) bool {
-				return s.RXPackets == 1 && s.TXPackets == 1
+				return s.RXPackets == 1 && s.TXPackets == 1 &&
+					s.RXBytes == uint64(20+len("up:stale-final-before")) && s.TXBytes == uint64(20+len("down:stale-final-before"))
 			})
 			if !srv.DisconnectSession(live.ID) {
 				t.Fatal("DisconnectSession rejected old session")
@@ -601,7 +602,13 @@ func TestSessionFinalAccountingFreezesStaleRouteEnqueue(t *testing.T) {
 			}
 			dropCancel()
 			checkBidirectional(t, fresh, serverApp, "fresh-owner-after-reuse")
-			if current := sessionSnapshotByID(t, srv, freshSnapshot.ID); current.RXPackets != 1 || current.TXPackets != 1 {
+			// The peer can read its reply before the server's transport
+			// write returns and publishes TX. Wait for both publications,
+			// then check the exact counts so extra deliveries still fail.
+			current := waitSessionSnapshot(t, srv, freshSnapshot.ID, "fresh owner RX/TX publication", func(s SessionSnapshot) bool {
+				return s.RXPackets >= 1 && s.TXPackets >= 1
+			})
+			if current.RXPackets != 1 || current.TXPackets != 1 {
 				t.Fatalf("fresh owner accounting = %+v, want RX/TX 1", current)
 			}
 			if afterOld := sessionSnapshotLocked(oldSession); afterOld != final {

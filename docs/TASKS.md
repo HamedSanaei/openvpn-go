@@ -59,6 +59,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M3-008 Rekey from either endpoint and bound previous-key overlap and TCP transmit handoff. [Session lifecycle](../internal/session/rekey.go)
 - [x] M3-009 Cover tampering, truncation, replay, key limits and rollover. [Data tests](../internal/data/channel_test.go)
 - [x] M3-010 Pass bidirectional traffic and rekey tests against OpenVPN 2.6.23. [Interop evidence](COMPATIBILITY_MATRIX.md#evidence-records)
+- [x] [#255](https://github.com/HamedSanaei/openvpn-go/issues/255) Add optional per-generation byte and packet rekey thresholds to both roles and client profiles under FR-013. [Admission, cancellation and rollover](../server/rekey_usage_test.go) · [Thresholds and allocation benchmark](../internal/data/rekey_threshold_test.go) · [Reference-peer continuity](FEATURE_LEDGER.md)
 
 ## M4 — Profile parser
 
@@ -85,6 +86,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M5-008 Implement custom dialer and proxy transport adapter contract. [Proxy adapter tests](../transport/proxy_test.go)
 - [x] M5-009 Join forwarding and retry workers on shutdown. [Shutdown and cancellation tests](../client/retry_test.go)
 - [x] M5-010 Add structured redacted events and stats. [Observability](LIFECYCLE.md#events-and-statistics)
+- [x] [M5-011](https://github.com/HamedSanaei/openvpn-go/issues/254) Wait for tunnel readiness and restart a managed lease safely under cancellation, retry and concurrent shutdown. [Contract](INTEGRATIONS.md#session-leases-and-reports) · [Tests](../integrations/sessions/lifecycle_test.go)
 
 ## M6 — Hardening and release evidence
 
@@ -118,8 +120,10 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] [A04](https://github.com/HamedSanaei/openvpn-go/issues/233) Implement bounded in-memory IPv4/IPv6 address pools, subnet/net30/p2p topologies, configurable gateways, dual-stack forwarding and exhaustion/rollback handling. [Pool tests](../server/pool_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A05](https://github.com/HamedSanaei/openvpn-go/issues/234) Bound server pre-authentication work with finite pending/session/rate budgets, outer control protection (`tls-auth`, `tls-crypt`, `tls-crypt-v2`) and stateless UDP HMAC cookies (`CookieAuto`/`CookieForced`). [Protection tests](../internal/control/server_protection_test.go) · [Admission tests](../server/admission_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A06](https://github.com/HamedSanaei/openvpn-go/issues/235) Implement multi-client session lifecycle with stable internal/peer IDs, independent per-session queues, keepalive and soft-reset rekey (including key-ID rollover), stale session cleanup and transient listener error handling. [Multi-client tests](../server/multiclient_test.go) · [Interop harness](../tests/interop/server_test.go)
+- [x] [C09](https://github.com/HamedSanaei/openvpn-go/issues/266) Record [legacy exclusions and future request criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09). Audit rejection coverage and extend [profile](../profile/compat_policy_test.go) and [client](../client/control_test.go) tests.
 - [x] [B07](https://github.com/HamedSanaei/openvpn-go/issues/248) Apply ordered client pull filters and route/DNS suppression across authenticated replies. Check profile inspection, precedence, mandatory options and Community server pushes. [Policy](TUNNEL.md#ordered-pull-filters) · [Peer tests](../tests/interop/pull_filter_test.go)
 - [x] [B08](https://github.com/HamedSanaei/openvpn-go/issues/249) Retain dual-stack assignments, exclusions, redirects and DNS leak prevention requests in the authenticated tunnel snapshot. Check bounded push parsing and adapter rejection before forwarding. [Adapter contract](TUNNEL.md#routing-and-dns-policy) · [Peer tests](../tests/interop/tunnel_metadata_test.go)
+- [x] [B12](https://github.com/HamedSanaei/openvpn-go/issues/253) Bound the client and server UDP data replay policy. Verify authenticated per-key decisions, control isolation and resource use across concurrent sessions. [Replay tests](../internal/data/replay_test.go) · [UDP loopback](../server/replay_test.go) · [Benchmarks](PERFORMANCE_BENCHMARKS.md#data-replay-windows)
 
 ## Requirement mapping
 
@@ -130,8 +134,10 @@ recording test evidence for a task.
 | Tasks | Requirement IDs |
 |---|---|
 | A01 | NFR-001, NFR-002, NFR-004, NFR-015, FR-011–FR-013, SEC-004 |
+| C09 | FR-006, FR-011, FR-023, SEC-001, SEC-006 |
 | B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
 | B08 | FR-020, FR-023, FR-024, SEC-002, SEC-003, SEC-005, NFR-004 |
+| B12 | FR-010, FR-012, FR-013, SEC-004, NFR-012 |
 | M1-001–M1-002, M1-010 | NFR-002, NFR-009 |
 | M1-003–M1-005 | FR-017, FR-019, FR-020, NFR-001, NFR-004 |
 | M1-006–M1-009 | FR-002, FR-003, FR-017, SEC-003, SEC-005, SEC-010 |
@@ -145,6 +151,7 @@ recording test evidence for a task.
 | M4-005–M4-010 | FR-006, FR-008, FR-009, FR-014, FR-023, SEC-001, SEC-003, SEC-005, SEC-006 |
 | M5-001–M5-004 | FR-015, FR-016, FR-018, SEC-009 |
 | M5-005–M5-010 | FR-017–FR-021, SEC-002, SEC-005, SEC-010, NFR-006 |
+| M5-011 | FR-017, FR-018, FR-020, SEC-002, SEC-010, NFR-001, NFR-006 |
 | M6-001–M6-006 | SEC-003, SEC-005, SEC-010, NFR-002, NFR-003, NFR-005, NFR-006, NFR-009 |
 | M6-007–M6-010 | SEC-007, NFR-008–NFR-010 |
 | M7-001–M7-005 | FR-019, FR-020, FR-022, SEC-009, SEC-010, NFR-001, NFR-004 |
