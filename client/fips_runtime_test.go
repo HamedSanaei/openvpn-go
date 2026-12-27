@@ -33,8 +33,9 @@ func testRuntimeCipherOffer(t *testing.T, mode string) {
 	t.Helper()
 	pki := testkit.NewPKI(t)
 	for _, offer := range [][]string{
-		nil, {crypt.AES128GCM}, {crypt.AES256GCM}, {crypt.ChaCha20Poly1305},
+		nil, {crypt.AES128GCM}, {crypt.AES192GCM}, {crypt.AES256GCM}, {crypt.ChaCha20Poly1305},
 		{crypt.ChaCha20Poly1305, crypt.AES256GCM},
+		{crypt.AES256GCM, crypt.AES192GCM, crypt.AES128GCM, crypt.ChaCha20Poly1305},
 	} {
 		cfg := Config{
 			Endpoints:   []Endpoint{{Host: "vpn.example.test"}},

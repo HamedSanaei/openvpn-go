@@ -54,7 +54,7 @@ func TestClassicKM2OpenSSLVector(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		size int
-	}{{AES128GCM, 16}, {AES256GCM, 32}} {
+	}{{AES128GCM, 16}, {AES192GCM, 24}, {AES256GCM, 32}} {
 		keys, err := ClassicDataKeys(tc.name, &m, local, peer)
 		if err != nil {
 			t.Fatal(err)
@@ -81,6 +81,36 @@ func TestClassicKM2OpenSSLVector(t *testing.T) {
 	m.Clear()
 	if m != (ClassicMaterial{}) {
 		t.Fatal("classic entropy was not cleared")
+	}
+}
+
+func TestClassicDataKeysRejectUnsupportedInputs(t *testing.T) {
+	if fips140.Enabled() {
+		t.Skip("legacy derivation is disabled in FIPS mode")
+	}
+	var material ClassicMaterial
+	for i := range material.Premaster {
+		material.Premaster[i] = byte(i + 1)
+	}
+	var local, peer [8]byte
+	local[0], peer[0] = 1, 2
+	for _, name := range []string{"", ChaCha20Poly1305, "AES-192-CBC", "AES-192-GCM "} {
+		if _, err := ClassicDataKeys(name, &material, local, peer); err == nil {
+			t.Fatalf("ClassicDataKeys(%q) accepted an unsupported cipher", name)
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		material    *ClassicMaterial
+		local, peer [8]byte
+	}{
+		{"nil material", nil, local, peer},
+		{"zero local", &material, [8]byte{}, peer},
+		{"zero peer", &material, local, [8]byte{}},
+	} {
+		if _, err := ClassicDataKeys(AES192GCM, tc.material, tc.local, tc.peer); err == nil {
+			t.Fatalf("%s accepted", tc.name)
+		}
 	}
 }
 

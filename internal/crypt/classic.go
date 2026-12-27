@@ -21,7 +21,7 @@ func (m *ClassicMaterial) Clear() { *m = ClassicMaterial{} }
 // selected AES-GCM endpoints. It is independent of the negotiated TLS version.
 func ClassicDataKeys(name string, m *ClassicMaterial, clientID, serverID [8]byte) (DataKeys, error) {
 	if m == nil || clientID == ([8]byte{}) || serverID == ([8]byte{}) ||
-		fips140.Enabled() || (name != AES128GCM && name != AES256GCM) {
+		fips140.Enabled() || (name != AES128GCM && name != AES192GCM && name != AES256GCM) {
 		return DataKeys{}, ErrDataKeys
 	}
 	var keys [ExporterSize]byte

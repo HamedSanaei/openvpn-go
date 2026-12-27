@@ -57,6 +57,7 @@ def main():
         material = exporter()
         for name, cipher, width in [
             ("AES-128-GCM", AESGCM, 16),
+            ("AES-192-GCM", AESGCM, 24),
             ("AES-256-GCM", AESGCM, 32),
             ("CHACHA20-POLY1305", ChaCha20Poly1305, 32),
         ]:

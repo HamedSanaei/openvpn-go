@@ -70,7 +70,7 @@ func ipv4Packet(source, destination string, payload []byte) []byte {
 func TestBasicTCPAndUDPForwarding(t *testing.T) {
 	for _, network := range []string{"tcp", "udp"} {
 		for _, tlsVersion := range []string{"1.2", "1.3"} {
-			for _, cipher := range []string{"AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305"} {
+			for _, cipher := range []string{"AES-256-GCM", "AES-128-GCM", "AES-192-GCM", "CHACHA20-POLY1305"} {
 				t.Run(network+"/TLS"+tlsVersion+"/"+cipher, func(t *testing.T) {
 					testBasicForwarding(t, network, tlsVersion, cipher)
 				})
@@ -83,6 +83,9 @@ func testBasicForwarding(t *testing.T, network, tlsVersion, cipher string) {
 	t.Helper()
 	pki := testPKI(t)
 	cfg := testServerConfig(t, pki)
+	if cipher == "AES-192-GCM" {
+		cfg.DataCiphers = []string{cipher}
+	}
 	var server *Server
 	var port uint16
 	if network == "tcp" {

@@ -58,6 +58,9 @@ type ServerOptions struct {
 	PingTimeout  time.Duration
 	AuthMode     ServerAuthMode
 	Authenticate ServerAuthenticator
+	// Ciphers is an optional ordered server data-cipher allow-list. Empty
+	// preserves the default supported offer; AES-192-GCM must be explicit.
+	Ciphers []string
 	// CheckSession optionally revalidates caller-owned account policy after
 	// rekey authentication and identity continuity verification, before new
 	// keys are installed. Its error text is never exposed to the peer.
@@ -217,7 +220,7 @@ func EstablishServer(ctx context.Context, stream *control.Stream, opts ServerOpt
 	defer cleanup()
 
 	observability.Enter(ctx, observability.PhaseKeyMethodRead)
-	request, err := readServerKeyRequestForCipher(ctx, reader, "")
+	request, err := readServerKeyRequestForCipher(ctx, reader, "", opts.Ciphers)
 	if err != nil {
 		return nil, ctxError(ctx, err)
 	}
@@ -317,7 +320,7 @@ func EstablishServerRekey(ctx context.Context, stream *control.Stream, opts Serv
 	defer cleanup()
 
 	observability.Enter(ctx, observability.PhaseKeyMethodRead)
-	request, err := readServerKeyRequestForCipher(ctx, reader, previous.Cipher)
+	request, err := readServerKeyRequestForCipher(ctx, reader, previous.Cipher, opts.Ciphers)
 	if err != nil {
 		return nil, ctxError(ctx, err)
 	}
@@ -424,6 +427,15 @@ func validateServerAuthAndTLS(opts ServerOptions) error {
 func validateServerOptions(opts ServerOptions) error {
 	if err := validateServerAuthAndTLS(opts); err != nil {
 		return err
+	}
+	if len(opts.Ciphers) != 0 {
+		ciphers, err := crypt.DataCiphers(opts.Ciphers)
+		if err != nil {
+			return ErrConfig
+		}
+		if _, err := crypt.RuntimeDataCiphers(ciphers, true); err != nil {
+			return ErrConfig
+		}
 	}
 	if opts.PingInterval <= 0 || opts.PingTimeout <= 0 ||
 		opts.PingInterval%time.Second != 0 || opts.PingTimeout%time.Second != 0 ||
@@ -563,10 +575,10 @@ func (r *serverKeyRequest) clear() {
 }
 
 func readServerKeyRequest(ctx context.Context, r *bufio.Reader) (serverKeyRequest, error) {
-	return readServerKeyRequestForCipher(ctx, r, "")
+	return readServerKeyRequestForCipher(ctx, r, "", nil)
 }
 
-func readServerKeyRequestForCipher(ctx context.Context, r *bufio.Reader, requiredCipher string) (serverKeyRequest, error) {
+func readServerKeyRequestForCipher(ctx context.Context, r *bufio.Reader, requiredCipher string, allowedCiphers []string) (serverKeyRequest, error) {
 	var result serverKeyRequest
 	var header [serverKeyHeaderSize]byte
 	defer clear(header[:])
@@ -632,7 +644,7 @@ func readServerKeyRequestForCipher(ctx context.Context, r *bufio.Reader, require
 				result.clear()
 				return result, ErrNegotiation
 			}
-			cipher, err := selectServerCipherFor(value, requiredCipher)
+			cipher, err := selectServerCipherFor(value, requiredCipher, allowedCiphers)
 			if err != nil {
 				result.clear()
 				return result, err
@@ -649,10 +661,10 @@ func readServerKeyRequestForCipher(ctx context.Context, r *bufio.Reader, require
 }
 
 func selectServerCipher(peerInfo []byte) (string, error) {
-	return selectServerCipherFor(peerInfo, "")
+	return selectServerCipherFor(peerInfo, "", nil)
 }
 
-func selectServerCipherFor(peerInfo []byte, requiredCipher string) (string, error) {
+func selectServerCipherFor(peerInfo []byte, requiredCipher string, allowedCiphers []string) (string, error) {
 	var haveProto, haveCiphers bool
 	var flags uint64
 	clientCiphers := make(map[string]bool)
@@ -692,11 +704,11 @@ func selectServerCipherFor(peerInfo []byte, requiredCipher string) (string, erro
 	if !haveProto || !haveCiphers || flags&required != required {
 		return "", ErrNegotiation
 	}
-	supported, err := crypt.DataCiphers(nil)
+	supported, err := crypt.DataCiphers(allowedCiphers)
 	if err != nil {
 		return "", ErrNegotiation
 	}
-	runtime, err := crypt.RuntimeDataCiphers(supported, false)
+	runtime, err := crypt.RuntimeDataCiphers(supported, len(allowedCiphers) != 0)
 	if err != nil {
 		return "", ErrNegotiation
 	}
@@ -731,10 +743,11 @@ func writeServerKeyMethod(w io.Writer, opts ServerOptions, cipher string) error 
 	if strings.HasPrefix(opts.Network, "tcp") {
 		proto = "TCPv4_SERVER"
 	}
-	keySize := "256"
-	if cipher == crypt.AES128GCM {
-		keySize = "128"
+	keyBits, ok := crypt.CipherKeyBits(cipher)
+	if !ok {
+		return ErrNegotiation
 	}
+	keySize := strconv.Itoa(keyBits)
 	options := "V4,dev-type tun,link-mtu " + strconv.Itoa(mtu+55) +
 		",tun-mtu " + strconv.Itoa(mtu) + ",proto " + proto +
 		",cipher " + cipher + ",auth SHA1,keysize " + keySize +
