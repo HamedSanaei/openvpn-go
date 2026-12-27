@@ -122,6 +122,60 @@ Windows latency metrics were quantized by the host timer and are not used as
 tail-latency evidence. Re-run benchmarks on the target Linux runner before
 comparing revisions.
 
+### Tunnel delivery (C01)
+
+For [#258](https://github.com/HamedSanaei/openvpn-go/issues/258),
+**keep [`tunnel.PacketConn`](../tunnel/tunnel.go) unchanged**. The
+[Linux UDP experiment](TRANSPORT_OPTIMIZATION.md) amortized socket calls
+over preassembled datagrams at a cost to tail latency. At the IP boundary
+the [Linux TUN adapter](../integrations/tun/tun_linux.go) still needs a
+separate write per packet. The client consumes one authenticated queue.
+The server routes each packet to a session and serializes writes from
+different sessions. Holding the server write gate across a batch would
+also need evidence of fairness under backpressure.
+
+[BenchmarkTunnelDelivery](../internal/session/tunnel_delivery_test.go)
+seals, authenticates and delivers the same 32 synthetic IPv4 packets
+(64/256/1400/1400 bytes repeated eight times, 24,960 bytes per operation)
+using AES-256-GCM and UDP replay checks. A synchronous in-memory sink
+checks every byte and the order. Delivery starts after each packet or
+after all 32 are ready. The baseline calls `Session.ReadPacket` with
+one reusable buffer. The test-only paths borrow one or up to eight
+queued payloads, avoiding the copy. Only the first receive can wait.
+Each sink call borrows its slice until return. The reader clears every
+dequeued payload on return, including an unwritten suffix after failure.
+
+Median ns per 32 packets across five 500 ms samples on an i5-13450HX,
+Go 1.26.11, amd64, `CGO_ENABLED=0`, `-cpu=1` on a shared development host.
+
+| System | Packets ready | Single | Borrow 1 | Borrow up to 8 |
+|---|---:|---:|---:|---:|
+| Linux (WSL) | 1 | 25,787 | 25,418 | 22,890 |
+| Linux (WSL) | 32 | 22,880 | 22,299 | 22,966 |
+| Windows | 1 | 24,160 | 26,466 | 26,005 |
+| Windows | 32 | 23,659 | 25,435 | 23,296 |
+
+With 32 ready, borrowing eight took 0.4% longer on Linux and 1.5% less
+time on Windows than the baseline. A shorter five-sample Linux run
+(250 ms each) showed 21,615 vs 25,794 ns for the same comparison.
+The gain did not repeat. With only one packet ready, neither borrowing
+path can batch. All Windows cases used 32 allocations and 27,648 B/op.
+The experiment excludes device I/O, scheduling between peers and adapter
+latency. Revisit when a real adapter can amortize work and a
+[controlled comparison](#controlled-comparison-protocol) demonstrates
+sustained benefit with acceptable p99, cancellation and control progress.
+
+```sh
+CGO_ENABLED=0 go test ./internal/session -run '^$' \
+  -bench '^BenchmarkTunnelDelivery$' -benchtime=500ms -count=5 -cpu=1 -benchmem
+go test -race ./internal/session -run '^TestTunnelDelivery'
+```
+
+The tests cover a partial batch around an invalid authenticated payload,
+an empty read and a one-packet sink that blocks the second write.
+Cancellation must release the reader, preserve the accepted prefix,
+clear all eight dequeued buffers and leave the ninth packet untouched.
+
 ## Controlled comparison protocol
 
 Record every field below for a baseline and candidate pair. A comparison is
