@@ -103,6 +103,7 @@ func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, canc
 	if err != nil {
 		return nil, err
 	}
+	channel.SetRekeyThresholds(s.rekeyBytes, s.rekeyPackets)
 	mux.Expect(stream, data.NextKeyID(channel.KeyID()))
 	if err := s.activateSession(ctx, session, raw, mux, link, channel, link.Info); err != nil {
 		return nil, err

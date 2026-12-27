@@ -28,6 +28,8 @@ type generation struct {
 	id      uint8
 	epoch   uint64
 	sent    uint32
+	opened  uint32 // successfully authenticated packets, excluding gaps in replay.high
+	bytes   uint64 // AEAD plaintext, both directions
 	replay  replay
 	expires time.Time
 }
@@ -42,6 +44,8 @@ type Channel struct {
 	retiring              *generation
 	nonce                 [12]byte
 	previousTransmitUntil time.Time
+	rekeyBytes            uint64
+	rekeyPackets          uint64
 }
 
 func NewChannel(peerID uint32, udp bool, keys crypt.DataKeys) (*Channel, error) {
@@ -58,6 +62,17 @@ func NewChannelForFormat(peerID uint32, udp bool, keys crypt.DataKeys, dataV1 bo
 func NextKeyID(id uint8) uint8 { return id%7 + 1 }
 
 func (c *Channel) KeyID() uint8 { return c.current.id }
+
+// SetRekeyThresholds configures optional local triggers for every generation.
+// They never change the cipher's per-direction limits or reserved headroom.
+func (c *Channel) SetRekeyThresholds(bytes, packets uint64) {
+	c.rekeyBytes, c.rekeyPackets = bytes, packets
+}
+
+func (c *Channel) thresholdReached(g *generation) bool {
+	return c.rekeyBytes != 0 && g.bytes >= c.rekeyBytes ||
+		c.rekeyPackets != 0 && uint64(g.sent)+uint64(g.opened) >= c.rekeyPackets
+}
 
 func (c *Channel) RekeyDue() bool {
 	return c.RekeyDueWithHeadroom(rekeyHeadroom, rekeyHeadroom)
@@ -78,7 +93,8 @@ func (c *Channel) KeyUsage() KeyUsage {
 func (c *Channel) RekeyDueWithHeadroom(send, receive uint32) bool {
 	g := c.current
 	return g.keys.PacketLimit-g.sent <= max(rekeyHeadroom, send) ||
-		g.keys.PacketLimit-g.replay.high <= max(rekeyHeadroom, receive)
+		g.keys.PacketLimit-g.replay.high <= max(rekeyHeadroom, receive) ||
+		c.thresholdReached(g)
 }
 
 func (c *Channel) Promote(id uint8, keys crypt.DataKeys, expires time.Time) error {
@@ -131,7 +147,7 @@ func (c *Channel) SealInto(dst, payload []byte) ([]byte, error) {
 	if !c.previousTransmitUntil.IsZero() {
 		now := time.Now()
 		if old := c.retiring; old != nil && now.Before(c.previousTransmitUntil) &&
-			now.Before(old.expires) && old.sent < old.keys.PacketLimit {
+			now.Before(old.expires) && old.sent < old.keys.PacketLimit && !c.thresholdReached(old) {
 			g = old
 		} else {
 			c.previousTransmitUntil = time.Time{}
@@ -158,6 +174,7 @@ func (c *Channel) SealInto(dst, payload []byte) ([]byte, error) {
 	binary.BigEndian.PutUint32(packet[pidOffset:], g.sent)
 	c.setNonce(g.sent, g.keys.Send.ImplicitIV)
 	packet = g.keys.Send.AEAD.Seal(packet, c.nonce[:], payload, packet[aadOffset:prefix])
+	g.bytes += uint64(len(payload))
 	// Go's AEAD appends its tag. OpenVPN transmits it before ciphertext.
 	var tag [tagSize]byte
 	copy(tag[:], packet[len(packet)-tagSize:])
@@ -245,6 +262,8 @@ func (c *Channel) open(packet []byte, now time.Time, owned bool) ([]byte, uint64
 		return nil, 0, ErrPacket
 	}
 	g.replay.commit(pid, c.udp, now)
+	g.opened++
+	g.bytes += uint64(len(plain))
 	if g == c.current && !c.previousTransmitUntil.IsZero() {
 		c.previousTransmitUntil = time.Time{}
 	}

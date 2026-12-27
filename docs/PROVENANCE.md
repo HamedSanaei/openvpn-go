@@ -6,6 +6,7 @@ references beside the affected requirement or behavior.
 
 | Item | Origin and version | License or use | Evidence |
 |---|---|---|---|
+| Optional rekey thresholds (FR-013, #255) | [OpenVPN 2.6 manual, Data Channel Renegotiation](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) | Public semantics of `reneg-bytes` and `reneg-pkts`. The `reneg-packets` alias and precise counter policy are project choices. Independently authored tests reuse synthetic PKI and generated packets. | [Feature ledger](FEATURE_LEDGER.md) · [Peer checks](../tests/interop/data_test.go) |
 | Initial scaffold and project documents | Project-authored at commit `5b4dafc1a80198e6dca4f5eee57834ee19a4de7a` | MIT | Initial Git commit and [LICENSE](../LICENSE) |
 | M0 specifications and policy | Independently authored for this project, 2026-11-26 | MIT | [M0 decision](adr/0006-m0-governance-and-scope.md) and [baseline](PROTOCOL_BASELINE.md) |
 | Protocol references | OpenVPN's public wire draft, 2.6 manual and official generated protocol documentation | Technical references for wire facts | [Wire draft](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) · [Manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Protocol documentation](https://build.openvpn.net/doxygen/network_protocol.html) |

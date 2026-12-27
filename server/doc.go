@@ -289,6 +289,12 @@ type Config struct {
 	// session. Zero uses 1 hour; a negative duration disables timed server
 	// rekeys (peer-initiated and key-usage rekeys remain active).
 	RekeyInterval time.Duration
+	// RekeyBytes and RekeyPackets request an earlier rekey after this much
+	// data-channel plaintext or this many data packets, summed across both
+	// directions of one generation per session. Each zero disables only
+	// that trigger. Mandatory key usage limits always apply.
+	RekeyBytes   uint64
+	RekeyPackets uint64
 	// SessionQueueSize bounds per-session inbound/outbound packet queues.
 	// Zero uses 32 packets (capped at 128).
 	SessionQueueSize int

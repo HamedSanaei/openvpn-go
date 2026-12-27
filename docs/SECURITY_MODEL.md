@@ -103,7 +103,18 @@ allocation cap are both enforced independently.
 | AEAD use | Schedule a rekey with headroom before the earlier of the cipher's usage limit and the packet counter limit. For AES-GCM, use an initial per-direction hard ceiling of 2^24 sent packets per key, or a lower documented cipher-specific limit. |
 | Data queues and endpoints | Bounded queues, per-attempt timeouts and capped exponential backoff with jitter. Direct API callers can opt into unlimited retry. Imported profiles default to unlimited retry. Cancellation and terminal failures end either sequence. |
 
-The usage-triggered rekey samples the two directions every 250 ms.
+Both client and server accept optional `RekeyBytes` and `RekeyPackets`
+thresholds per session and key generation. These combine the two directions
+and count sealed packets and successfully opened packets once each, including
+keepalives and individual fragments. Bytes measure the AEAD plaintext.
+Missing packet IDs, failed authentication and replay drops add nothing.
+Promotion starts fresh counters even when a key ID repeats. Late packets
+stay charged to their retiring generation. A threshold requests the existing
+soft reset and leaves forwarding available during admission and exchange.
+Zero disables only the corresponding request. A large setting cannot delay
+the mandatory reserves or increase either hard limit.
+
+The client's rate-based rekey samples the two directions every 250 ms.
 The send reserve covers the handshake and admission deadline plus
 500 ms of scheduling margin. The receive reserve adds a 65-second
 allowance for peers that delay activation of their transmit key.

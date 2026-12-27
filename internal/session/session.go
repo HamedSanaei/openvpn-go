@@ -77,6 +77,8 @@ type Options struct {
 	Protection       control.Protection
 	MaxPacketSize    int
 	RekeyInterval    time.Duration
+	RekeyBytes       uint64
+	RekeyPackets     uint64
 	HandshakeLimit   time.Duration
 	TunnelMTU        int
 	FragmentSize     int
@@ -187,6 +189,7 @@ func Open(ctx context.Context, raw transport.PacketConn, opts Options) (*Session
 	if err != nil {
 		return nil, err
 	}
+	ch.SetRekeyThresholds(opts.RekeyBytes, opts.RekeyPackets)
 	lifetime, cancel := context.WithCancel(context.Background())
 	now := time.Now()
 	s := &Session{
