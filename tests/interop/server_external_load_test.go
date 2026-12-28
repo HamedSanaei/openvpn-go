@@ -47,10 +47,18 @@ func (p *finalWindowProgress) observe(peer netip.Addr, now time.Time) {
 	p.peers[peer] = span
 }
 
-func (p *finalWindowProgress) complete(peers []server.SessionSnapshot, duration time.Duration) bool {
+// The driver reserves one timeout before the end of a window, and
+// a preceding batch may take one timeout plus its pacing delay.
+func minimumDriverSpan(s loadSettings) time.Duration {
+	return s.duration - 2*loadBatchTimeout - s.pause
+}
+
+func (p *finalWindowProgress) complete(peers []server.SessionSnapshot, required time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	required := duration - min(time.Second, duration/4)
+	if required <= 0 {
+		return false
+	}
 	for _, peer := range peers {
 		span := p.peers[peer.IPv4]
 		if span[1].Sub(span[0]) < required {
@@ -65,6 +73,10 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	endpoint, err := netip.ParseAddrPort(os.Getenv("OPENVPN_SERVER_LOAD_LISTEN"))
 	if err != nil || !endpoint.Addr().Is4() || endpoint.Port() == 0 || !(endpoint.Addr().IsPrivate() || endpoint.Addr().IsLoopback()) {
 		t.Fatal("set OPENVPN_SERVER_LOAD_LISTEN to an isolated lab IPv4 address and port")
+	}
+	required := minimumDriverSpan(settings)
+	if required <= 0 {
+		t.Fatal("server window must exceed two batch timeouts plus OPENVPN_LOAD_PAUSE_US")
 	}
 	planned := settings.warmup + settings.duration*time.Duration(settings.windows)
 	pki := testkit.NewPKIForDuration(t, planned+2*time.Hour)
@@ -170,7 +182,7 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	slices.SortFunc(closed, func(a, b server.SessionSnapshot) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
-	if !progress.complete(closed, settings.duration) {
+	if !progress.complete(closed, required) {
 		t.Fatal("insufficient per-peer traffic in final driver window")
 	}
 	emit(closed, true)

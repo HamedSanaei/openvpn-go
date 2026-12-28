@@ -105,12 +105,34 @@ func TestServerLoadEarlyDriverExit(t *testing.T) {
 		progress.observe(peer.IPv4, now)
 	}
 	progress.observe(peers[0].IPv4, now.Add(3*time.Second))
-	if progress.complete(peers, 3*time.Second) {
+	if progress.complete(peers, minimumDriverSpan(loadSettings{duration: 3 * time.Second})) {
 		t.Fatal("delayed session close hid an early exit")
 	}
 	progress.observe(peers[1].IPv4, now.Add(2900*time.Millisecond))
-	if !progress.complete(peers, 3*time.Second) {
+	if !progress.complete(peers, minimumDriverSpan(loadSettings{duration: 3 * time.Second})) {
 		t.Fatal("full window rejected")
+	}
+}
+
+func TestServerLoadPacedFinalWindow(t *testing.T) {
+	peer := server.SessionSnapshot{IPv4: netip.MustParseAddr("10.49.0.2")}
+	now := time.Unix(100, 0)
+	for _, tc := range []struct {
+		duration, pause, span time.Duration
+		want                  bool
+	}{
+		{time.Second, 20 * time.Millisecond, 720 * time.Millisecond, true},
+		{3 * time.Second, time.Second, 2 * time.Second, true},
+		{3 * time.Second, time.Second, time.Second, false},
+		{time.Second, time.Second, 0, false},
+	} {
+		progress := finalWindowProgress{peers: make(map[netip.Addr][2]time.Time)}
+		progress.observe(peer.IPv4, now)
+		progress.observe(peer.IPv4, now.Add(tc.span))
+		minimum := minimumDriverSpan(loadSettings{duration: tc.duration, pause: tc.pause})
+		if progress.complete([]server.SessionSnapshot{peer}, minimum) != tc.want {
+			t.Errorf("span for %+v: minimum %v", tc, minimum)
+		}
 	}
 }
 

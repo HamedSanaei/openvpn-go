@@ -102,7 +102,7 @@ is allowed for testing the two processes locally.
 ```sh
 OPENVPN_SERVER_LOAD=serve OPENVPN_SERVER_LOAD_LISTEN="$LAB_IP:1194" \
 OPENVPN_LOAD_SESSIONS=2 OPENVPN_LOAD_WINDOWS=3 OPENVPN_LOAD_SECONDS=60 \
-OPENVPN_LOAD_WARMUP=10 OPENVPN_LOAD_REKEY=30 OPENVPN_LOAD_JSON="$out/server.jsonl" \
+OPENVPN_LOAD_WARMUP=10 OPENVPN_LOAD_REKEY=30 OPENVPN_LOAD_PAUSE_US=1000 OPENVPN_LOAD_JSON="$out/server.jsonl" \
   "$out/interop.test" -test.v -test.run '^TestServerLoad$' -test.timeout=12m
 ```
 
@@ -141,8 +141,9 @@ The separate-host recipe covers Go clients. Community runs above share a host.
   on every peer when measurement spans at least two configured intervals.
   The server-only test checks aggregate forwarding through final snapshots.
   Each peer must send final-window traffic spanning the configured interval
-  less a tolerance of one second or a quarter of the interval, whichever
-  is smaller. The server cannot attest to driver receipt. Require a matching
+  less two 250 ms batch deadlines and the driver's pacing delay. Use the same
+  pause on both hosts. The separate server rejects windows too short to
+  observe that span. The server cannot attest to driver receipt. Require a matching
   completed driver report even when the server test passes.
   Review the full time series for stalled rekeys and fairness.
 * Compare repeated runs at identical peer versions and hashes, workload,
