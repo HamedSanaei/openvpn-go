@@ -18,7 +18,7 @@ func FuzzControlPush(f *testing.F) {
 	const temp = "AUTH_FAILED,TEMP[backoff 42,advance no]: No free IP addresses"
 	const openURL = "INFO_PRE,OPEN_URL:https://login.example.test/start?state=one"
 	for _, seed := range []string{
-		"", valid, valid + ",compress lz4", valid + ",ping-exit 1", valid + ",ping-restart 2",
+		"", valid, valid + ",compress lz4", valid + ",compress stub", valid + ",compress stub-v2", valid + ",ping-exit 1", valid + ",ping-restart 2",
 		valid + ",ifconfig-ipv6 fd42::7/64,route 192.0.2.1 default net_gateway,redirect-private local,block-outside-dns",
 		valid + ",route 192.0.2.1,route 192.0.2.1 default net_gateway",
 		valid + ",route 192.0.2.1,route 10.0.1.2,push-continuation 2\x00PUSH_REPLY,dhcp-option DNS 10.0.1.1,push-continuation 1",
@@ -61,6 +61,12 @@ func FuzzControlPush(f *testing.F) {
 					break
 				}
 			}
+		}
+
+		for _, mode := range []Framing{LZOStub, Stub, StubV2} {
+			stub := pushState{allowed: []string{"AES-256-GCM"}, framing: mode}
+			_, _ = stub.add(input)
+			clear(stub.token)
 		}
 
 		classicOffers := []string{"AES-256-GCM", "AES-192-GCM", "AES-128-GCM"}

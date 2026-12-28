@@ -27,6 +27,7 @@ const (
 	protoExitNotify  = 1 << 7
 	protoAuthTemp    = 1 << 8
 	protoDNS27       = 1 << 11
+	protoPushUpdate  = 1 << 12
 )
 
 func writeKeyMethod(w io.Writer, network, digest string, ciphers []string, user Credentials) error {
@@ -78,7 +79,7 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	options := "V4,dev-type tun,link-mtu " + strconv.Itoa(mtu+55) + ",tun-mtu " + mtuText + ",proto " + proto +
 		",cipher " + optionCipher + ",auth " + digest + ",keysize " + keySize + ",key-method 2,tls-client"
 
-	if cfg.AllowLZOStub {
+	if cfg.Framing == LZOStub || cfg.Framing == Stub {
 		options += ",comp-lzo"
 	}
 	if cfg.AdvertiseFragment {
@@ -95,6 +96,9 @@ func writeKeyMethodOptions(w io.Writer, network, digest string, ciphers []string
 	}
 	if cfg.FixedAEAD == "" && !cfg.ClassicKM2 {
 		flags |= protoTLSExporter
+		if cfg.PushUpdate {
+			flags |= protoPushUpdate
+		}
 		if cfg.AdvertiseDNS && cfg.PushPolicy.DNS == tunnel.PushAccept && !cfg.PushPolicy.RouteNoPull {
 			flags |= protoDNS26 | protoDNS27
 		}

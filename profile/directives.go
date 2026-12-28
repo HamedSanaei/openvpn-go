@@ -31,6 +31,8 @@ const (
 	compatHint
 	inertDNSHook
 	compatCore
+	legacyLZO
+	stubFraming
 	legacyFragment
 	classicOnly
 	blocked
@@ -38,9 +40,12 @@ const (
 
 func (d directive) enabled(policy importPolicy) bool {
 	switch d.class {
-	case compatHint, inertDNSHook, compatCore:
+	case compatHint, inertDNSHook, compatCore, legacyLZO:
 		return policy.AllowCompatHints && (policy.legacy == 0 || d.legacy&policy.legacy != 0) ||
-			d.class == compatCore && policy.AllowLegacyUDPFragmentation
+			(d.class == compatCore || d.class == legacyLZO) && policy.AllowLegacyUDPFragmentation ||
+			d.class == legacyLZO && policy.AllowStubFraming
+	case stubFraming:
+		return policy.AllowStubFraming
 	case legacyFragment:
 		return policy.AllowLegacyUDPFragmentation
 	case classicOnly:
@@ -72,16 +77,23 @@ var directives = map[string]directive{
 	"ncp-ciphers":           {min: 1, max: 1, class: classicOnly},
 	"data-ciphers-fallback": {min: 1, max: 1, class: classicOnly, apply: (*parser).applyClassicFallback},
 	"remote-cert-tls":       {min: 1, max: 1}, "verify-x509-name": {min: 1, max: 2},
-	"tls-version-min": {min: 1, max: 2}, "tls-version-max": {min: 1, max: 1},
+	"remote-cert-ku":   {max: tlscontrol.MaxKeyUsages, apply: (*parser).applyTLSPolicy},
+	"remote-cert-eku":  {min: 1, max: 1, apply: (*parser).applyTLSPolicy},
+	"tls-groups":       {min: 1, max: 1, apply: (*parser).applyTLSPolicy},
+	"tls-cipher":       {min: 1, max: 1, apply: (*parser).applyTLSPolicy},
+	"tls-cert-profile": {min: 1, max: 1, apply: (*parser).applyTLSPolicy},
+	"tls-version-min":  {min: 1, max: 2}, "tls-version-max": {min: 1, max: 1},
 	"allow-compression": {min: 1, max: 1},
 	"nobind":            {connection: true}, "disable-dco": {},
 	"bind": {connection: true}, "local": {min: 1, max: 1, connection: true}, "lport": {min: 1, max: 1, connection: true},
 	"connect-timeout": {min: 1, max: 1, connection: true}, "tun-mtu": {min: 1, max: 1, connection: true},
+	"mssfix":               {max: 2, connection: true, apply: (*parser).applyMSSFix},
 	"server-poll-timeout":  {min: 1, max: 1, connection: true},
 	"explicit-exit-notify": {min: 0, max: 1, connection: true},
 	"compat-fixed-aead":    {min: 1, max: 1, connection: true}, "compat-fixed-aead-v1": {min: 1, max: 1, connection: true},
 	"connect-retry": {min: 1, max: 2}, "connect-retry-max": {min: 1, max: 1},
 	"hand-window": {min: 1, max: 1}, "reneg-sec": {min: 1, max: 1},
+	"session-timeout": {min: 1, max: 1}, "inactive": {min: 1, max: 2}, "ping-timer-rem": {},
 	"reneg-bytes": {min: 1, max: 1}, "reneg-pkts": {min: 1, max: 1}, "reneg-packets": {min: 1, max: 1},
 	"auth-nocache": {}, "resolv-retry": {min: 1, max: 1},
 	// These advisory directives have historically also been accepted in strict mode.
@@ -91,7 +103,6 @@ var directives = map[string]directive{
 	"mute":                  {min: 1, max: 1, class: compatHint, legacy: legacyPritunl, apply: (*parser).applyHint},
 	"push-peer-info":        {class: compatHint, legacy: legacyAccess | legacyPritunl, apply: (*parser).applyHint},
 	"fast-io":               {class: compatHint, legacy: legacyExpress, apply: (*parser).applyHint},
-	"mssfix":                {min: 1, max: 1, class: compatHint, legacy: legacyProton | legacyExpress, apply: (*parser).applyHint},
 	"sndbuf":                {min: 1, max: 1, class: compatHint, legacy: legacyExpress | legacyPritunl, apply: (*parser).applyHint},
 	"rcvbuf":                {min: 1, max: 1, class: compatHint, legacy: legacyExpress | legacyPritunl, apply: (*parser).applyHint},
 	"route-delay":           {min: 1, max: 1, class: compatHint, legacy: legacyExpress, apply: (*parser).applyHint},
@@ -104,23 +115,24 @@ var directives = map[string]directive{
 	"script-security":       {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
 	"up":                    {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
 	"down":                  {min: 1, max: 1, class: inertDNSHook, legacy: legacyProton, apply: (*parser).applyDNSHook},
-	"comp-lzo":              {min: 1, max: 1, class: compatCore, legacy: legacyExpress, apply: (*parser).applyFraming},
+	"comp-lzo":              {min: 1, max: 1, class: legacyLZO, legacy: legacyExpress, apply: (*parser).applyFraming},
+	"compress":              {min: 1, max: 1, class: stubFraming, apply: (*parser).applyFraming},
 	"ns-cert-type":          {min: 1, max: 1, class: compatCore, legacy: legacyExpress},
 	"fragment":              {min: 1, max: 1, class: legacyFragment, apply: (*parser).applyFraming},
 
 	"allow-pull-fqdn": {class: blocked}, "askpass": {class: blocked}, "auth-gen-token": {class: blocked},
 	"auth-token": {class: blocked}, "auth-user-pass-verify": {class: blocked},
-	"capath": {class: blocked}, "cd": {class: blocked}, "compat-mode": {class: blocked}, "compress": {class: blocked},
+	"capath": {class: blocked}, "cd": {class: blocked}, "compat-mode": {class: blocked},
 	"config": {class: blocked}, "dh": {class: blocked},
 	"engine": {class: blocked}, "extra-certs": {class: blocked}, "float": {class: blocked},
 	"http-proxy": {class: blocked}, "key-method": {class: blocked},
 	"management": {class: blocked}, "mode": {class: blocked}, "ncp-disable": {class: blocked},
 	"no-replay": {class: blocked}, "pkcs12": {class: blocked},
-	"plugin": {class: blocked}, "proto-force": {class: blocked}, "remote-cert-eku": {class: blocked},
-	"remote-cert-ku": {class: blocked}, "remote-random-hostname": {class: blocked}, "route-up": {class: blocked},
+	"plugin": {class: blocked}, "proto-force": {class: blocked},
+	"remote-random-hostname": {class: blocked}, "route-up": {class: blocked},
 	"secret": {class: blocked}, "server": {class: blocked}, "server-bridge": {class: blocked},
-	"setenv-safe": {class: blocked}, "socks-proxy": {class: blocked}, "tls-cert-profile": {class: blocked},
-	"tls-cipher": {class: blocked}, "tls-ciphersuites": {class: blocked}, "tls-server": {class: blocked}, "tls-verify": {class: blocked},
+	"setenv-safe": {class: blocked}, "socks-proxy": {class: blocked},
+	"tls-ciphersuites": {class: blocked}, "tls-server": {class: blocked}, "tls-verify": {class: blocked},
 	"verify-client-cert": {class: blocked}, "verify-hash": {class: blocked}, "x509-username-field": {class: blocked},
 }
 
@@ -261,6 +273,29 @@ func (p *parser) apply(loc location, args []string) error {
 			return loc.diagnostic(CodeValue)
 		}
 		p.cfg.HandshakeTimeout = value
+	case "ping-timer-rem":
+		// The client starts ping timers only after connecting to a remote.
+		return p.rememberCompat(loc, loc.name)
+	case "session-timeout", "inactive":
+		if err := p.rememberCompat(loc, loc.name); err != nil {
+			return err
+		}
+		n, ok := uintValue(args[0], 32)
+		if !ok {
+			return loc.diagnostic(CodeValue)
+		}
+		if loc.name == "session-timeout" {
+			p.cfg.SessionTimeout = time.Duration(n) * time.Second
+			return nil
+		}
+		p.cfg.InactiveTimeout = time.Duration(n) * time.Second
+		if len(args) == 2 {
+			value, ok := uintValue(args[1], 64)
+			if !ok || n == 0 && value != 0 {
+				return loc.diagnostic(CodeValue)
+			}
+			p.cfg.InactiveBytes = value
+		}
 	case "reneg-bytes", "reneg-pkts", "reneg-packets":
 		value, ok := uintValue(args[0], 64)
 		if !ok {

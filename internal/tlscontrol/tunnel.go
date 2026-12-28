@@ -42,6 +42,9 @@ func (p *pushState) tunnelOption(name, value string, filter tunnel.PushAction) e
 		return nil
 	}
 	args := strings.Fields(value)
+	if p.updates != nil && liveNetworkOption(name, args) {
+		p.updates.options = append(p.updates.options, networkOption{name, value})
+	}
 	switch name {
 	case "block-outside-dns":
 		if len(args) != 0 || p.Tunnel.BlockOutsideDNS {

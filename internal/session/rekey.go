@@ -418,6 +418,10 @@ func (s *Session) timedRekeyReady(now time.Time) bool {
 
 func (s *Session) maintain(now time.Time) (bool, error) {
 	s.mu.Lock()
+	if s.expiry != nil && s.expiry.expired(now) {
+		s.mu.Unlock()
+		return false, ErrSessionExpired
+	}
 	s.channel.Retire(now)
 	if s.fragments != nil {
 		s.fragments.expire(now)

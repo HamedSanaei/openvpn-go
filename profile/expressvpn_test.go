@@ -7,6 +7,7 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 func TestExpressVPNManualImport(t *testing.T) {
@@ -51,8 +52,13 @@ func TestExpressVPNManualImport(t *testing.T) {
 	if err != nil || multi.Endpoints[0].ExplicitExitNotify || !multi.Endpoints[1].ExplicitExitNotify {
 		t.Fatalf("unexpected ExpressVPN connection override: %v", err)
 	}
-	if len(warnings) != 7 {
-		t.Fatalf("expected seven advisory warnings, got %v", warnings)
+	if len(warnings) != 6 || end.MSSFix != (tunnel.MSSFix{Mode: tunnel.MSSPayload, Max: 1200}) {
+		t.Fatalf("unexpected MSS policy %+v or warnings %v", end.MSSFix, warnings)
+	}
+	bare := strings.Replace(shape, "fragment 1300\ncomp-lzo no\nmssfix 1200", "mssfix\ncomp-lzo no\nfragment 1300", 1)
+	inherited, _, err := Parse(strings.NewReader(bare+material), opts)
+	if err != nil || inherited.Endpoints[0].MSSFix != (tunnel.MSSFix{Mode: tunnel.MSSPayload, Max: 1300}) {
+		t.Fatalf("bare mssfix failed to inherit fragment size: %v", err)
 	}
 	report, err := InspectWithOptions(strings.NewReader(shape+material), opts)
 	if err != nil {
@@ -177,7 +183,6 @@ func TestExpressVPNManualSyntheticMatrix(t *testing.T) {
 		{Code: CodeIgnored, Line: 4, Directive: "persist-tun"},
 		{Code: CodeIgnored, Line: 15, Directive: "route-method"},
 		{Code: CodeIgnored, Line: 16, Directive: "route-delay"},
-		{Code: CodeIgnored, Line: 19, Directive: "mssfix"},
 		{Code: CodeIgnored, Line: 20, Directive: "verb"},
 		{Code: CodeIgnored, Line: 21, Directive: "cipher"},
 		{Code: CodeIgnored, Line: 23, Directive: "sndbuf"},

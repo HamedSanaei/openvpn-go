@@ -14,6 +14,22 @@ import (
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
+func TestPushUpdateFixedRequiresConfigurer(t *testing.T) {
+	cfg := client.Config{Endpoints: []client.Endpoint{{Host: "vpn.example.test"}}, PushUpdate: true}
+	device := &countingDevice{}
+	fixed := Addresses{IPv4: netip.MustParseAddr("10.49.0.2")}
+	if a, err := New(cfg, device, fixed); a != nil || !errors.Is(err, ErrTunnelConfig) {
+		t.Fatalf("accepted live updates without a configurator: %v", err)
+	}
+	a, err := NewFixed(cfg, device, fixed, Options{
+		Configure: func(context.Context, client.TunnelGeneration) (func(), error) { return nil, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.Close()
+}
+
 func TestFixedAddressesRequireAnExactAssignment(t *testing.T) {
 	expected := Addresses{IPv4: netip.MustParseAddr("10.49.0.2")}
 	current := client.ControlInfo{TunnelIP: expected.IPv4}

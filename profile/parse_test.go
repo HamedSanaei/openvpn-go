@@ -23,6 +23,7 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
 const testProfile = "client\ndev tun\nremote vpn.example.test\n"
@@ -119,6 +120,22 @@ func assertFailure(t *testing.T, source string, opts Options, code Code, directi
 	}
 }
 
+func TestSessionTimeoutProfile(t *testing.T) {
+	material := inlinePKI(testkit.NewPKI(t))
+	body := testProfile + "inactive 10 4294967296\nsession-timeout 180\nping-timer-rem\n" + material
+	cfg, warnings, err := Parse(strings.NewReader(body), Options{})
+	if err != nil || len(warnings) != 0 || cfg.InactiveTimeout != 10*time.Second ||
+		cfg.InactiveBytes != 1<<32 || cfg.SessionTimeout != 180*time.Second {
+		t.Fatalf("timers %v %v %d, warnings=%v err=%v", cfg.SessionTimeout, cfg.InactiveTimeout, cfg.InactiveBytes, warnings, err)
+	}
+	for _, line := range []string{"inactive 0 1", "inactive -1", "inactive 2 18446744073709551616",
+		"session-timeout 0\nsession-timeout 10", "ping-timer-rem\nping-timer-rem", "inactive 2\ninactive 0"} {
+		if _, _, err := Parse(strings.NewReader(testProfile+line+"\n"+material), Options{}); err == nil {
+			t.Errorf("accepted %q", line)
+		}
+	}
+}
+
 func TestRekeyThresholdProfile(t *testing.T) {
 	material := inlinePKI(testkit.NewPKI(t))
 	for _, name := range []string{"reneg-pkts", "reneg-packets"} {
@@ -192,6 +209,11 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"data-ciphers", "data-ciphers AES-128-GCM:CHACHA20-POLY1305", "data-ciphers AES-128-GCM:AES-128-GCM", false},
 		{"cipher", "cipher AES-256-GCM", "cipher AES-256-CBC", true},
 		{"remote-cert-tls", "remote-cert-tls server", "remote-cert-tls client", false},
+		{"remote-cert-ku", "remote-cert-ku a0 80", "remote-cert-ku 00", false},
+		{"remote-cert-eku", "remote-cert-eku 'TLS Web Server Authentication'", "remote-cert-eku unknown", false},
+		{"tls-groups", "tls-groups secp256r1", "tls-groups X448", false},
+		{"tls-cipher", "tls-cipher ECDHE-ECDSA-AES128-GCM-SHA256", "tls-cipher DEFAULT", false},
+		{"tls-cert-profile", "tls-cert-profile preferred", "tls-cert-profile insecure", false},
 		{"verify-x509-name", "verify-x509-name 'O=Test VPN, CN=vpn.example.test'", "verify-x509-name vpn.example.test suffix", false},
 		{"tls-version-min", "tls-version-min 1.3 or-highest", "tls-version-min 1.1", false},
 		{"tls-version-max", "tls-version-max 1.2", "tls-version-max 1.3 or-highest", false},
@@ -205,6 +227,9 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"connect-retry", "connect-retry 1 30", "connect-retry 30 1", false},
 		{"connect-retry-max", "connect-retry-max 3", "connect-retry-max 1025", false},
 		{"hand-window", "hand-window 90", "hand-window 301", false},
+		{"session-timeout", "session-timeout 3600", "session-timeout 4294967296", false},
+		{"inactive", "inactive 15 120", "inactive 0 12", false},
+		{"ping-timer-rem", "ping-timer-rem", "ping-timer-rem 1", false},
 		{"reneg-sec", "reneg-sec 0", "reneg-sec 86401", false},
 		{"reneg-bytes", "reneg-bytes 4294967296", "reneg-bytes 18446744073709551616", false},
 		{"reneg-pkts", "reneg-pkts 1200", "reneg-pkts -1", false},
@@ -213,6 +238,7 @@ func TestDirectiveRegistry(t *testing.T) {
 		{"compat-fixed-aead", "compat-fixed-aead AES-256-GCM", "compat-fixed-aead AES-256-CBC", false},
 		{"compat-fixed-aead-v1", "compat-fixed-aead-v1 AES-256-GCM\nremote-cert-tls server\nverify-x509-name vpn.example.test name\nauth-user-pass", "compat-fixed-aead-v1 AES-256-CBC", false},
 		{"tun-mtu", "tun-mtu 1400", "tun-mtu 67", false},
+		{"mssfix", "mssfix 1400 mtu", "mssfix 119 mtu", false},
 		{"auth-nocache", "auth-nocache", "auth-nocache\nauth-user-pass", false},
 		{"peer-fingerprint", "peer-fingerprint " + pki.ServerFingerprint(), "peer-fingerprint ff:ff", false},
 		{"crl-verify", "crl-verify crl.pem", "crl-verify crl.pem dir", false},
@@ -264,6 +290,35 @@ func TestDirectiveRegistry(t *testing.T) {
 	for name, rule := range directives {
 		if rule.enabled(importPolicy{}) && !covered[name] {
 			t.Errorf("directive %s needs valid and invalid fixtures", name)
+		}
+	}
+}
+
+func TestMSSFixProfile(t *testing.T) {
+	pki := inlinePKI(testkit.NewPKI(t))
+	for directive, want := range map[string]tunnel.MSSFix{
+		"": {}, "mssfix 0": {}, "mssfix 0 mtu": {},
+		"mssfix":            {Mode: tunnel.MSSMTU, Max: 1492},
+		"mssfix 1340":       {Mode: tunnel.MSSPayload, Max: 1340},
+		"mssfix 1400 mtu":   {Mode: tunnel.MSSMTU, Max: 1400},
+		"mssfix 1300 fixed": {Mode: tunnel.MSSFixed, Max: 1300},
+	} {
+		cfg, warnings, err := Parse(strings.NewReader(testProfile+directive+"\n"+pki), Options{})
+		if err != nil || len(warnings) != 0 || cfg.Endpoints[0].MSSFix != want {
+			t.Errorf("%q: expected %+v, warnings %v, err %v", directive, want, warnings, err)
+		}
+	}
+	body := "client\ndev tun\nmssfix 1400 mtu\n<connection>\nremote one.test\n</connection>\n" +
+		"<connection>\nremote two.test 443 tcp\nmssfix 0\n</connection>\n"
+	cfg, _, err := Parse(strings.NewReader(body+pki), Options{})
+	if err != nil || cfg.Endpoints[0].MSSFix.Max != 1400 || cfg.Endpoints[1].MSSFix != (tunnel.MSSFix{}) {
+		t.Fatalf("connection inheritance: %v", err)
+	}
+	for _, bad := range []string{"-1", "67 fixed", "91", "65536", "mtu", "1400 other", "1400 fixed mtu", "0\nmssfix", "139 mtu\nproto udp6", "1200\nproto tcp"} {
+		_, _, err := Parse(strings.NewReader(testProfile+"mssfix "+bad+"\n"+pki), Options{})
+		var diag *Diagnostic
+		if !errors.As(err, &diag) || diag.Directive != "mssfix" {
+			t.Errorf("mssfix %q: %v", bad, err)
 		}
 	}
 }
@@ -595,7 +650,7 @@ func TestInvalidProfilesAreRedacted(t *testing.T) {
 		{"script-security 2\n", "script-security", CodeUnsupported, 4},
 		{"up sensitive-marker\n", "up", CodeUnsupported, 4},
 		{"tls-verify sensitive-marker\n", "tls-verify", CodeUnsupported, 4},
-		{"remote-cert-ku 80\n", "remote-cert-ku", CodeUnsupported, 4},
+		{"remote-cert-ku sensitive-marker\n", "remote-cert-ku", CodeValue, 4},
 		{"ignore-unknown-option sensitive-marker\n", "ignore-unknown-option", CodeUnsupported, 4},
 		{"sensitive-marker private\n", "", CodeUnsupported, 4},
 		{"compress stub-v2\n", "compress", CodeUnsupported, 4},
@@ -799,10 +854,15 @@ func FuzzProfile(f *testing.F) {
 		testProfile + "auth-user-pass\nauth-retry interact\n" + pki,
 		testProfile + "auth-user-pass\nstatic-challenge \"Enter OTP\" 0\n" + pki,
 		testProfile + "auth-user-pass\nauth-retry invalid\n" + pki,
+		testProfile + "fragment 600\ncompress stub\n" + pki,
+		testProfile + "compress stub-v2\n" + pki,
+		testProfile + "remote-cert-ku 80 88 a0\nremote-cert-eku 1.3.6.1.5.5.7.3.1\ntls-groups secp256r1\n" + pki,
+		testProfile + "tls-cert-profile preferred\ntls-cipher ECDHE-ECDSA-AES128-GCM-SHA256\n" + pki,
 	} {
 		f.Add([]byte(source))
 	}
 	f.Fuzz(func(t *testing.T, source []byte) {
+		_, _ = InspectWithOptions(bytes.NewReader(source), Options{AllowLegacyUDPFragmentation: true, AllowStubFraming: true})
 		cfg, _, err := Parse(bytes.NewReader(source), Options{})
 		if err != nil {
 			var diagnostic *Diagnostic

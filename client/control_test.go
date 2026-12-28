@@ -2,6 +2,7 @@ package client
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"testing"
 
@@ -19,6 +20,22 @@ func TestClientRejectsLegacyCrypto(t *testing.T) {
 		{"TLS 1.0 maximum", func(c *Config) { c.TLS.MaxVersion = tls.VersionTLS10 }},
 		{"TLS 1.1 maximum", func(c *Config) { c.TLS.MaxVersion = tls.VersionTLS11 }},
 		{"MD5 digest", func(c *Config) { c.AuthDigest = "MD5" }},
+		{"TLS 1.3 cipher override", func(c *Config) { c.TLS.Policy.CipherSuites = []uint16{tls.TLS_AES_128_GCM_SHA256} }},
+		{"TLS CBC", func(c *Config) { c.TLS.Policy.CipherSuites = []uint16{tls.TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA} }},
+		{"empty TLS list", func(c *Config) { c.TLS.Policy.CipherSuites = []uint16{} }},
+		{"TLS 1.2 list on TLS 1.3 only", func(c *Config) {
+			c.TLS.MinVersion = tls.VersionTLS13
+			c.TLS.Policy.CipherSuites = []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256}
+		}},
+		{"unknown group", func(c *Config) { c.TLS.Policy.Group = 0xffff }},
+		{"wrong client group", func(c *Config) { c.TLS.Policy.Group = tls.CurveP384 }},
+		{"insecure profile", func(c *Config) { c.TLS.Policy.CertificateProfile = "insecure" }},
+		{"no trust anchors", func(c *Config) {
+			c.TLS.CA = nil
+			c.TLS.Policy.CertificateProfile = "preferred"
+		}},
+		{"empty usage", func(c *Config) { c.TLS.Policy.KeyUsages = []x509.KeyUsage{0} }},
+		{"invalid EKU", func(c *Config) { c.TLS.Policy.ExtendedKeyUsage = "bad" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{

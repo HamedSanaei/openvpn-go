@@ -2,6 +2,7 @@ package profile
 
 import (
 	"bytes"
+	"crypto/tls"
 	"io"
 	"os"
 	"slices"
@@ -34,8 +35,12 @@ type Options struct {
 	// AllowCompatHints accepts curated client hints and limited legacy
 	// directives without enabling scripts, compression or CBC ciphers.
 	AllowCompatHints bool
-	// AllowLegacyUDPFragmentation permits explicit fragment with comp-lzo no.
+	// AllowLegacyUDPFragmentation permits explicit UDP fragment with or
+	// without comp-lzo no. Identity and credential policies are independent.
 	AllowLegacyUDPFragmentation bool
+	// AllowStubFraming permits explicit compress stub, compress stub-v2
+	// and comp-lzo no. Never enables compression or fragmentation.
+	AllowStubFraming bool
 	// AllowCNPrefixFallback uses the certificate common name for name-prefix
 	// verification with a custom CA and required server certificate usage.
 	AllowCNPrefixFallback bool
@@ -146,7 +151,8 @@ type parser struct {
 	compatSeen         map[string]location
 	fragment           int
 	fragmentLoc        location
-	lzoStub            location
+	framingLoc         location
+	stubFraming        client.StubFraming
 	identityLoc        location
 	cipherListLoc      location
 	fallback           string
@@ -287,6 +293,9 @@ func (p *parser) read(remaining []byte, report *Report) error {
 	if p.staticChallengeLoc.line != 0 && p.auth == nil {
 		return report.reject(p.staticChallengeLoc.diagnostic(CodeConflict))
 	}
+	if p.cfg.TLS.MinVersion == tls.VersionTLS13 && len(p.cfg.TLS.Policy.CipherSuites) != 0 {
+		return report.reject(p.compatSeen["tls-cipher"].diagnostic(CodeConflict))
+	}
 	return p.checkDNSHooks(report)
 }
 
@@ -408,8 +417,8 @@ func (p *parser) validateClassicPolicy() error {
 	if p.fragmentLoc.line != 0 {
 		return p.fragmentLoc.diagnostic(CodeConflict)
 	}
-	if p.lzoStub.line != 0 {
-		return p.lzoStub.diagnostic(CodeConflict)
+	if p.framingLoc.line != 0 {
+		return p.framingLoc.diagnostic(CodeConflict)
 	}
 	offer, err := crypt.ClassicDataCiphers(p.cfg.DataCiphers)
 	if err != nil {

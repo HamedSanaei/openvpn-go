@@ -20,12 +20,16 @@ type Negotiation struct {
 	TLSVersion uint16
 	Derivation crypt.Derivation
 
-	PingInterval time.Duration
-	PingTimeout  time.Duration
-	PingExit     bool
-	ExitNotify   bool
-	Tunnel       tunnel.Configuration
-	PacketMTU    int
+	SessionTimeout  time.Duration
+	InactiveTimeout time.Duration
+	InactiveBytes   uint64
+	PingInterval    time.Duration
+	PingTimeout     time.Duration
+	PingExit        bool
+	ExitNotify      bool
+	Tunnel          tunnel.Configuration
+	PacketMTU       int
+	updates         *pushUpdates
 }
 
 type pushState struct {
@@ -43,8 +47,10 @@ type pushState struct {
 	haveFlags             bool
 	havePing              bool
 	havePingTimeout       bool
-	allowLZOStub          bool
-	haveLZOStub           bool
+	framing               Framing
+	haveFraming           bool
+	haveInactive          bool
+	haveSessionTimeout    bool
 	haveRouteMetric       bool
 	routeMetric           uint32
 	continued             bool
@@ -139,7 +145,7 @@ func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) er
 	// Transport hints still undergo validation and have no local effects.
 	if filter == tunnel.PushIgnore {
 		switch name {
-		case "cipher", "peer-id", "key-derivation", "protocol-flags", "comp-lzo", "auth-token", "auth-token-user":
+		case "cipher", "peer-id", "key-derivation", "protocol-flags", "comp-lzo", "compress", "auth-token", "auth-token-user":
 			return ErrNegotiation
 		}
 	}
@@ -194,11 +200,13 @@ func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) er
 		if _, err := strconv.ParseUint(string(arg), 10, 31); err != nil {
 			return ErrNegotiation
 		}
-	case "comp-lzo":
-		if !p.allowLZOStub || p.haveLZOStub || string(arg) != "no" {
+	case "comp-lzo", "compress":
+		match := name == "comp-lzo" && p.framing == LZOStub && string(arg) == "no" ||
+			name == "compress" && (p.framing == Stub || p.framing == StubV2) && string(arg) == string(p.framing)
+		if !match || p.haveFraming {
 			return ErrNegotiation
 		}
-		p.haveLZOStub = true
+		p.haveFraming = true
 	case "auth-token":
 		if len(p.token) != 0 || len(arg) == 0 || !validKeyString(string(arg)) {
 			return ErrNegotiation
@@ -213,6 +221,33 @@ func (p *pushState) option(name string, arg []byte, filter tunnel.PushAction) er
 			return err
 		}
 		p.tokenUser = user
+	case "session-timeout", "inactive":
+		seconds, threshold, hasBytes := bytes.Cut(arg, []byte{' '})
+		n, err := strconv.ParseUint(string(seconds), 10, 32)
+		if err != nil || hasBytes && name != "inactive" {
+			return ErrNegotiation
+		}
+		var minimum uint64
+		if hasBytes {
+			minimum, err = strconv.ParseUint(string(threshold), 10, 64)
+			if err != nil || n == 0 && minimum != 0 {
+				return ErrNegotiation
+			}
+		}
+		if filter == tunnel.PushIgnore {
+			return nil
+		}
+		if name == "inactive" {
+			if p.haveInactive {
+				return ErrNegotiation
+			}
+			p.haveInactive, p.InactiveTimeout, p.InactiveBytes = true, time.Duration(n)*time.Second, minimum
+		} else {
+			if p.haveSessionTimeout {
+				return ErrNegotiation
+			}
+			p.haveSessionTimeout, p.SessionTimeout = true, time.Duration(n)*time.Second
+		}
 	case "ping", "ping-restart", "ping-exit":
 		seconds, err := strconv.ParseUint(string(arg), 10, 16)
 		if err != nil {

@@ -158,7 +158,7 @@ func TestValidateClientClassicOptions(t *testing.T) {
 		{"classic-no-offer", Options{ClassicKM2: true}, false},
 		{"classic-chacha-only", Options{Ciphers: []string{crypt.ChaCha20Poly1305}, ClassicKM2: true}, false},
 		{"classic-chacha-mixed", Options{Ciphers: []string{crypt.AES256GCM, crypt.ChaCha20Poly1305}, ClassicKM2: true}, false},
-		{"classic-lzo-stub", Options{Ciphers: []string{crypt.AES256GCM}, ClassicKM2: true, AllowLZOStub: true}, false},
+		{"classic-lzo-stub", Options{Ciphers: []string{crypt.AES256GCM}, ClassicKM2: true, Framing: LZOStub}, false},
 		{"classic-fragment", Options{Ciphers: []string{crypt.AES256GCM}, ClassicKM2: true, AdvertiseFragment: true}, false},
 		{"classic-unsupported", Options{Ciphers: []string{"AES-256-CBC"}, ClassicKM2: true}, false},
 		{"classic-duplicate", Options{Ciphers: []string{crypt.AES256GCM, crypt.AES256GCM}, ClassicKM2: true}, false},

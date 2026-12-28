@@ -99,6 +99,11 @@ their own lines.
 | `cipher` | A single supported AEAD produces an `ignored_directive` warning. Configure the negotiated offer with `data-ciphers`. |
 | `compat-fixed-aead` | Explicit fixed `AES-128-GCM` or `AES-256-GCM` for one remote. Selects the concise server key-method-2 reply, classic derivation and DATA_V2 for that endpoint. Requires a client certificate and plain outer control with verified TLS. Conflicts with `Options.ClassicKM2`. |
 | `remote-cert-tls` | `server`. Requires the Digital Signature bit in leaf Key Usage and TLS server Extended Key Usage. |
+| `remote-cert-ku` | Requires an explicit Digital Signature key usage. Optionally provide one to three distinct nonzero two-digit hex masks. All bits in at least one mask must be present. |
+| `remote-cert-eku` | Requires explicit TLS server authentication and the specified leaf purpose. Accepts a canonical dotted OID up to 128 bytes except the wildcard `2.5.29.37.0`, or the server and client names below. |
+| `tls-groups` | One of `secp256r1` (also `prime256v1` or `P-256`), `secp384r1` (`P-384`), `secp521r1` (`P-521`) or `X25519`. See [TLS restrictions](#tls-restrictions). |
+| `tls-cipher` | Colon-separated allow-list for TLS 1.2 control suites. Conflicts with `tls-version-min 1.3`. |
+| `tls-cert-profile` | Only `preferred`. Restricts signature hashes and public keys throughout the certificate chain. |
 | `peer-fingerprint` | SHA-256 leaf fingerprint with 32 colon-separated hex octets, a relative file path, or an inline block with one fingerprint per line. Up to 32 distinct pins are accepted across all declarations. |
 | `crl-verify` | Relative file path or inline block containing PEM X.509 CRLs in complete issuer list format. |
 | `verify-x509-name` | `value [subject\|name\|name-prefix]`, with `subject` as the default. See identity policy below. |
@@ -114,12 +119,16 @@ their own lines.
 | `server-poll-timeout` | Per-remote deadline in seconds, 1–300, covering dialing and the initial OpenVPN control response. The handshake and authentication use their existing deadlines after that response. |
 | `connect-retry` | Initial and optional maximum retry delay ceilings in seconds, 1–300. Defaults to 1 and 300 seconds. An omitted maximum uses 300 seconds. Uses the client retry policy's jitter. |
 | `connect-retry-max` | Number of visits per remote in rotating order. The total per sequence must be at most 1024. Omission allows retries until canceled or a terminal failure occurs. |
+| `session-timeout` | End the established session after the given number of seconds, including time spent rekeying. |
+| `inactive` | Seconds and optional minimum combined inbound and outbound tunnel bytes. A zero byte count means any user packet restarts the timer. |
+| `ping-timer-rem` | The client already waits for a remote before starting its ping timers. No argument. |
 | `hand-window` | Initial TLS/control deadline and rekey deadline in seconds, 1–300. |
 | `reneg-sec` | Client timer-driven rekey interval in seconds, 1–86400. Zero disables the timer. The key usage limit and peer resets still trigger rekey. |
 | `reneg-bytes` | Request an earlier rekey after this many bytes of data-channel plaintext in a key generation. |
 | `reneg-pkts`, `reneg-packets` | Request an earlier rekey after this many encrypted or authenticated packets in a generation. `reneg-pkts` is the [OpenVPN 2.6 spelling](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/). `reneg-packets` is a local alias. |
 | `explicit-exit-notify` | Optional count from 0–255, default 1. A positive value enables authenticated exit on a capable UDP peer when the application calls `Close`. The count applies to legacy OpenVPN data-channel retransmissions. This client uses the reliable control channel. Authorized legacy UDP fragmentation enables exit notification when omitted, with explicit zero honored in global and connection settings. |
 | `tun-mtu` | Inner IP packet ceiling, 68–65535 bytes. See the packet size policy. |
+| `mssfix [max [mtu\|fixed]]` | Optional [TCP MSS ceiling](CONNECTION_POLICIES.md#inner-packet-size-and-mss). Omission or zero disables it. A bare directive inherits `fragment` or uses `1492 mtu`. One declaration per scope. A connection can override the inherited policy. |
 | `verb` | Levels 0 through 11. Reports `ignored_directive`. |
 
 Configure each usage threshold once at global scope with a decimal unsigned
@@ -140,6 +149,60 @@ unless the caller explicitly enables `Options.ClassicKM2`. Known directive
 names, such as `compress` and `data-ciphers-fallback`, appear in the
 diagnostic. An unknown token is represented by its line and the
 `unsupported_directive` code.
+
+## TLS restrictions
+
+These options follow the [Community 2.7 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/)
+within the limits of [Go TLS](https://pkg.go.dev/crypto/tls@go1.26.11#Config).
+The five additional directives above are global and each may appear once.
+They add checks to the configured identity, trust roots, pins, revocation
+policy and `remote-cert-tls server`. None can authorize a client-only
+certificate as a server. For example, the following policy requires a
+signing certificate with an explicit TLS server purpose.
+
+~~~text
+remote-cert-ku 80
+remote-cert-eku "TLS Web Server Authentication"
+tls-cert-profile preferred
+~~~
+
+The OpenVPN usage octet uses `80` for Digital Signature, `20` for Key
+Encipherment and `08` for Key Agreement. For example, `a0 88` requires
+signing and at least one of those two extra usages. Extended purposes
+accept `serverAuth` and `clientAuth` as well as the quoted names
+`TLS Web Server Authentication` and `TLS Web Client Authentication`.
+A client purpose or private OID is an extra requirement alongside server
+authentication. Provider modes that require `remote-cert-tls server`
+still require that directive.
+
+The `preferred` certificate rules accept SHA-256, SHA-384 and SHA-512
+signatures with ECDSA or RSA, including RSA-PSS. RSA keys must be at
+least 2048 bits. The checks cover the supplied client chain and one
+complete verified server path including the trust anchor. The same
+path must pass every applicable CRL check. Other certificate profiles,
+including `suiteb`, `legacy` and `insecure`, are unsupported. This
+policy uses the manual's certificate criteria without emulating OpenSSL
+security levels.
+
+An explicit group restricts the key exchange and ECDSA keys in both
+chains. An X25519-only policy requires RSA certificates. Go chooses its
+own group order, so ordered lists are unsupported. Selecting a single
+group also excludes Go's default hybrid exchanges. Omit this setting
+unless the deployment needs a specific group.
+
+The supported TLS 1.2 suites use ECDHE with ECDSA or RSA and one of
+AES-128-GCM, AES-256-GCM or ChaCha20-Poly1305. Use OpenSSL names such
+as `ECDHE-ECDSA-AES128-GCM-SHA256` or standard IANA names such as
+`TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` (hyphens also accepted). Go
+chooses the order within the allowed set. Duplicate suites, expressions,
+static RSA exchange, CBC and TLS 1.3 `tls-ciphersuites` overrides fail
+import. Go controls TLS 1.3 suites. Explicit X25519 and ChaCha20-Poly1305
+controls are rejected when Go FIPS mode is enabled.
+
+Direct callers can use `client.TLSConfig.Policy` with `client.TLSPolicy`.
+Use `x509.KeyUsage` constants for masks, a numeric OID for the purpose
+and `crypto/tls` constants for the group and cipher suites. The zero
+policy retains existing trust checks and Go defaults.
 
 ## Import capabilities
 
@@ -164,8 +227,26 @@ opts := profile.Options{
 | `AllowPasswordOnly` | Authorizes profiles with `auth-user-pass` that omit both client certificate and key. |
 | `AllowCompatHints` | Ignores curated export hints and permits `ns-cert-type server` and uncompressed `comp-lzo no` framing. Accepts `reneg-sec` up to 2592000 seconds and caps values above 604800 seconds (7 days) with an `ignored_directive` warning. |
 | `AllowCNPrefixFallback` | For `verify-x509-name ... name-prefix`, checks the leaf common-name prefix with a custom CA and required server certificate usage. |
-| `AllowLegacyUDPFragmentation` | Permits `fragment 256..65507` with explicit `comp-lzo no`, UDP, `tls-auth`, client certificate and key, a verified CN prefix, and bare `auth-user-pass` with caller credentials. |
+| `AllowLegacyUDPFragmentation` | Permits global `fragment 256..65507` for UDP remotes, with or without `comp-lzo no`. Ordinary TLS identity and credential checks still apply. |
+| `AllowStubFraming` | Permits exactly one of `compress stub`, `compress stub-v2` and `comp-lzo no` on UDP or TCP. Never authorizes compression. |
 | `ClassicKM2` | Explicitly authorizes classic key-method-2 AES-GCM endpoints for every imported remote, the legacy `ncp-ciphers` alias and `data-ciphers-fallback`. Profile text cannot enable it. It conflicts with provider modes, fixed-AEAD directives and legacy framing, and is rejected in FIPS mode when the client is constructed. |
+
+### UDP fragmentation and uncompressed framing
+
+Both capabilities default to off and require an explicit profile directive.
+For example, a profile containing `fragment 1200` and `compress stub-v2`
+requires both options above. Configure both peers consistently. The size
+limits the OpenVPN UDP payload, excluding IP and UDP headers. The optional
+`mtu` suffix, mixed TCP/UDP endpoints with `fragment`, bare `compress`,
+`migrate`, active compression and fixed-AEAD or classic KM2 combinations
+are rejected. A push may repeat the exact configured uncompressed mode
+once. It cannot enable or change framing.
+
+Direct callers set `client.Endpoint.FragmentSize` and independently choose
+`StubFraming` (`client.StubFramingV1` or `client.StubFramingV2`) or
+`UncompressedLZO`. The deprecated ExpressVPN import retains its separate
+certificate, authentication and framing requirements.
+[Bounds and wire formats](adr/0010-expressvpn-udp-framing.md#generic-client-framing)
 
 ### Classic key-method-2 imports
 
@@ -173,7 +254,7 @@ opts := profile.Options{
 peers. It preserves the strict default: without it, `ncp-ciphers` and
 `data-ciphers-fallback` remain policy-disabled. It cannot be combined with
 Proton, ExpressVPN, Access Server or Pritunl import modes, `compat-fixed-aead`
-or `compat-fixed-aead-v1`, `fragment`, `comp-lzo`, or the ExpressVPN framing
+or `compat-fixed-aead-v1`, `fragment`, `comp-lzo`, `compress`, or the ExpressVPN framing
 policy. `InspectWithOptions` uses the same policy as `Parse` and reports
 invalid cipher lists, duplicate declarations, excluded fallbacks and conflicts
 at their directive lines.
@@ -191,7 +272,7 @@ classic mode; modern `data-ciphers` profiles remain unchanged, keep the prior
 last-valid-assignment behavior, and may list `AES-192-GCM` explicitly.
 
 Compatibility hints include `fast-io`, `mute`, `push-peer-info`,
-`mssfix`, `sndbuf`, `rcvbuf`, `route-delay`, `route-method exe`,
+`sndbuf`, `rcvbuf`, `route-delay`, `route-method exe`,
 `block-outside-dns`, `ping`, `ping-restart`, `setenv CLIENT_CERT 0`,
 printable `setenv UV_ID` and `setenv UV_NAME`, and
 `ignore-unknown-option` for `data-ciphers` or `block-outside-dns`.
@@ -287,7 +368,7 @@ blocks, each block inherits the defaults at its opening, including control
 protection. Inside the block, process `remote`, `proto`, `port` and `rport`
 in order. Later settings override earlier settings for the same field.
 The supported block directives are `remote`, `proto`, `port`, `rport`,
-`bind`, `nobind`, `local`, `lport`, `connect-timeout`, `server-poll-timeout`, `tun-mtu`,
+`bind`, `nobind`, `local`, `lport`, `connect-timeout`, `server-poll-timeout`, `tun-mtu`, `mssfix`,
 `explicit-exit-notify`, `key-direction`, `tls-auth`, `tls-crypt` and
 `tls-crypt-v2`. A `compat-fixed-aead` entry may be declared once inside
 each applicable connection block. At top level it requires exactly one
@@ -386,7 +467,7 @@ username on the first line and a password on the second.
 | Option in the export | Proton VPN import policy |
 |---|---|
 | `setenv CLIENT_CERT 0` | Records an ignored hint. The application must still enable password-only authentication explicitly. |
-| `mssfix 0` | Records an ignored request to leave MSS adjustment disabled. Nonzero values are rejected. |
+| `mssfix 0` | Leaves MSS adjustment disabled. The legacy Proton preset still rejects nonzero values. |
 | `tun-mtu` | Uses the existing validated per-endpoint MTU policy. |
 | `reneg-sec 0` | Uses the existing policy for explicitly disabling timer-driven client rekeys. Peer rekeys and key-usage limits stay active. |
 | `block-outside-dns` | Records an ignored Windows-specific hint. The application owns DNS routing and leak prevention. |
@@ -438,7 +519,8 @@ return client.New(cfg)
 | `ns-cert-type server` | **Implemented**: maps to TLS server key usage / EKU verification (`RequireServerUsage`). | **Rejected** (`unsupported_directive`) |
 | `verify-x509-name <prefix> name-prefix` | **Implemented**: required; checks certificate chain against export CA and CN prefix (`X509CommonNamePrefix`) without requiring a SAN. | **Implemented** (requires matching SAN alongside `name-prefix`) |
 | `auth-user-pass` (bare), `<ca>`, `<cert>`, `<key>`, `<tls-auth>`, `key-direction`, `auth`, `tls-client`, `pull`, `dev tun`, `remote` (UDP) | **Implemented**: required (`auth-user-pass` must be bare with external credentials; TCP remotes and file/inline credentials are rejected). | **Implemented** (strict generic rules apply) |
-| `fast-io`, `route-method exe`, `route-delay <n>`, `mssfix <n>`, `sndbuf <n>`, `rcvbuf <n>`, `cipher <AEAD>`, `persist-key`, `persist-tun`, `verb <0..11>` | **Advisory ignored** (`ignored_directive` warning); application owns routes, socket buffers, and MSS clamping (`-mss-mtu` in `ovpn-xray`). | `fast-io`, `route-method`, `route-delay`, `mssfix`, `sndbuf`, `rcvbuf` **Rejected** (`unsupported_directive`) |
+| `mssfix <n>` | Applies the UDP payload ceiling including fragment and uncompressed framing. | Supported on UDP. |
+| `fast-io`, `route-method exe`, `route-delay <n>`, `sndbuf <n>`, `rcvbuf <n>`, `cipher <AEAD>`, `persist-key`, `persist-tun`, `verb <0..11>` | **Advisory ignored** (`ignored_directive` warning). The application owns routes and socket buffers. | `fast-io`, `route-method`, `route-delay`, `sndbuf`, `rcvbuf` **Rejected** (`unsupported_directive`) |
 | `comp-lzo yes/adaptive`, `compress`, CBC ciphers, `compat-fixed-aead`, `ignore-unknown-option`, `script-security`, `up`/`down`/`route-up`, `plugin`, file/inline `auth-user-pass` | **Rejected** | **Rejected** |
 
 The tested export shape uses UDP, a client certificate and key,

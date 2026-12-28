@@ -59,6 +59,8 @@ type connection struct {
 	link            tunnel.PacketConn
 	index, position int
 	generation      uint64
+	updates         <-chan tunnel.Configuration
+	acknowledged    *tunnel.Configuration
 	started         time.Time
 	sent, recv      observability.Traffic
 	cleanupFailed   bool
@@ -89,6 +91,7 @@ type Client struct {
 	closing       *connection // retained until final counters are committed
 	beforeRun     *runHandoff
 	cleanupFailed bool
+	tunnelUpdates uint64 // Run serializes setup and assigns unique adapter generations.
 
 	stats       Stats
 	events      observability.History[Event]

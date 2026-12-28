@@ -372,6 +372,23 @@ func TestConcurrentDuplicateIdentifierReservesOnce(t *testing.T) {
 	}
 }
 
+func TestFragmentReservationAcrossEndpoints(t *testing.T) {
+	const size = transport.DefaultPacketSize
+	cfg := managerTestConfig(t)
+	base, err := leaseUsage(cfg, size, AdapterReservation{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Endpoints = append(cfg.Endpoints, client.Endpoint{FragmentSize: 600})
+	for _, extra := range []client.Endpoint{{}, {ExpressVPNFragmentSize: 1300}} {
+		cfg.Endpoints = append(cfg.Endpoints, extra)
+		got, err := leaseUsage(cfg, size, AdapterReservation{})
+		if err != nil || got.BufferBytes-base.BufferBytes != 32*(size+1) {
+			t.Fatalf("unexpected fragment reservation %d, error %v", got.BufferBytes-base.BufferBytes, err)
+		}
+	}
+}
+
 func TestReservationBudgetExhaustionAndReuse(t *testing.T) {
 	cfg := managerTestConfig(t)
 	adapter := AdapterReservation{BufferBytes: 4096, FileDescriptors: 1}
