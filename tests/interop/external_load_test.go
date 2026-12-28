@@ -201,6 +201,12 @@ func TestExternalNativeLoad(t *testing.T) {
 		if err := validateLoadWarmup(warmup); err != nil {
 			t.Fatal(err)
 		}
+		// The separate Go server counts all packets since admission. Keep
+		// window zero out of the measured throughput and latency series.
+		raw, err := json.Marshal(warmup)
+		if err != nil || os.WriteFile(outputPath+".warmup.json", raw, 0600) != nil {
+			t.Fatal("could not write external load warmup evidence")
+		}
 	}
 	for window := 1; window <= settings.windows; window++ {
 		sample := runLoadWindow(t, settings, tunnels, echo, settings.duration, window, time.Time{})

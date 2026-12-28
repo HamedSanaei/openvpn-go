@@ -2987,6 +2987,11 @@ func TestUDPFloatUnitDispatcherOwnershipAndWrites(t *testing.T) {
 			if queued != 0 {
 				t.Fatalf("iteration %d enqueued after stop: %d", iteration, queued)
 			}
+			// No reader ran. Every datagram was rejected or drained exactly once.
+			full, shutdown := disp.queueDrops.full.Load(), disp.queueDrops.shutdown.Load()
+			if full+shutdown != 1+8*40+1 {
+				t.Fatalf("iteration %d: full=%d shutdown=%d", iteration, full, shutdown)
+			}
 			if _, err := peer.ReadPacket(ctx, make([]byte, 16)); !errors.Is(err, net.ErrClosed) {
 				t.Fatalf("iteration %d ReadPacket after stop = %v", iteration, err)
 			}

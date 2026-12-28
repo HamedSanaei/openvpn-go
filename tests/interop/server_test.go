@@ -761,10 +761,11 @@ func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) 
 
 func startNativeTestServerFull(t *testing.T, network string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn) {
 	t.Helper()
-	return startNativeTestServerAt(t, network, "127.0.0.1:0", cfg)
+	srv, port, app, _ := startNativeTestServerAt(t, network, "127.0.0.1:0", cfg, nil)
+	return srv, port, app
 }
 
-func startNativeTestServerAt(t *testing.T, network, address string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn) {
+func startNativeTestServerAt(t *testing.T, network, address string, cfg openserver.Config, configureUDP func(*net.UDPConn) error) (*openserver.Server, uint16, transport.PacketConn, func() error) {
 	t.Helper()
 	var server *openserver.Server
 	var port uint16
@@ -786,6 +787,12 @@ func startNativeTestServerAt(t *testing.T, network, address string, cfg openserv
 			t.Fatal(listenErr)
 		}
 		port = uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+		if configureUDP != nil {
+			if err := configureUDP(socket.(*net.UDPConn)); err != nil {
+				_ = socket.Close()
+				t.Fatal(err)
+			}
+		}
 		server, err = openserver.NewUDP(cfg, socket)
 		if err != nil {
 			_ = socket.Close()
@@ -796,23 +803,25 @@ func startNativeTestServerAt(t *testing.T, network, address string, cfg openserv
 	ctx, cancel := context.WithCancel(t.Context())
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.Start(ctx, serverDevice) }()
-	t.Cleanup(func() {
-		cancel()
+	wait := sync.OnceValue(func() error {
 		select {
 		case err := <-serverDone:
-			if err == nil {
-				t.Errorf("native server Start returned nil during cleanup")
-			}
-			if closeErr := server.Close(); closeErr != nil {
-				t.Errorf("native server Close: %v", closeErr)
-			}
+			return err
 		case <-time.After(5 * time.Second):
-			t.Errorf("native server Start did not finish during cleanup")
+			return errors.New("native server Start did not finish during cleanup")
+		}
+	})
+	t.Cleanup(func() {
+		cancel()
+		if err := wait(); !errors.Is(err, context.Canceled) && !errors.Is(err, openserver.ErrClosed) {
+			t.Errorf("unexpected native server termination: %v", err)
+		} else if closeErr := server.Close(); closeErr != nil {
+			t.Errorf("native server Close: %v", closeErr)
 		}
 		_ = serverDevice.Close()
 		_ = serverApp.Close()
 	})
-	return server, port, serverApp
+	return server, port, serverApp, wait
 }
 
 func expectNativeAuthFailure(t *testing.T, peer, profile, device string, wantAuth bool) {

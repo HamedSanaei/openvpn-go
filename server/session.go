@@ -49,7 +49,6 @@ type serverSession struct {
 	outbound           chan []byte
 	rotate             chan struct{}
 	floatCandidates    chan udpFloatCandidate
-	udpErr             <-chan error
 	writeDeadline      time.Duration
 	releaseReservation func()
 
@@ -433,8 +432,6 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 				}
 				fail(err)
 			}
-		case err := <-session.udpErr:
-			fail(err)
 		case tickNow := <-maintenance.C:
 			plane.mu.Lock()
 			plane.channel.Retire(tickNow)

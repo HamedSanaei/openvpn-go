@@ -13,8 +13,11 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	"github.com/hamedsanaei/openvpn-go/server"
@@ -63,6 +66,8 @@ func (b serverLoadBaseline) delta(end serverLoadBaseline) (serverLoadCounters, e
 	}
 	out.Drops["invalid_tunnel_input"] = diff(b.stats.InvalidTunnelInputDrops, end.stats.InvalidTunnelInputDrops)
 	out.Drops["route_miss"] = diff(b.stats.RouteMissDrops, end.stats.RouteMissDrops)
+	out.Drops["udp_queue_full"] = diff(b.stats.UDPQueueFullDrops, end.stats.UDPQueueFullDrops)
+	out.Drops["udp_queue_shutdown"] = diff(b.stats.UDPQueueShutdownDrops, end.stats.UDPQueueShutdownDrops)
 	out.Drops["udp_float"] = diff(b.stats.UDPFloatDrops, end.stats.UDPFloatDrops)
 	for i, a := range b.sessions {
 		z := end.sessions[i]
@@ -120,7 +125,34 @@ func serveLoadEcho(ctx context.Context, app transport.PacketConn, progress *fina
 	}
 }
 
-func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, progress *finalWindowProgress, onClose func(server.SessionSnapshot)) (*server.Server, uint16) {
+// Requested is zero when the lab keeps the kernel default. Linux can cap
+// and double a request, so always read back the actual socket setting.
+type ServerLoadUDPBuffer struct {
+	Requested int `json:"udp_rcvbuf_requested_bytes"`
+	Effective int `json:"udp_rcvbuf_effective_bytes"`
+}
+
+func loadUDPBuffer(fd int, value string, set bool) (*ServerLoadUDPBuffer, error) {
+	var b ServerLoadUDPBuffer
+	if set {
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil || n == 0 || n > 64<<20 {
+			return nil, errors.New("OPENVPN_SERVER_LOAD_RCVBUF must be 1..67108864 bytes")
+		}
+		b.Requested = int(n)
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, b.Requested); err != nil {
+			return nil, fmt.Errorf("set SO_RCVBUF: %w", err)
+		}
+	}
+	n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("SO_RCVBUF unavailable (value=%d, error=%v)", n, err)
+	}
+	b.Effective = n
+	return &b, nil
+}
+
+func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, progress *finalWindowProgress, onClose func(server.SessionSnapshot)) (*server.Server, uint16, func() error, *ServerLoadUDPBuffer) {
 	t.Helper()
 	cfg := nativeServerConfig(t, pki)
 	cfg.Gateway, cfg.ClientIP = netip.MustParsePrefix("10.49.0.1/22"), netip.Addr{}
@@ -133,7 +165,21 @@ func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, addre
 		cfg.RekeyInterval = -1
 	}
 	cfg.OnSessionClosed = onClose
-	srv, port, app := startNativeTestServerAt(t, settings.network, address, cfg)
+	var buffer *ServerLoadUDPBuffer
+	srv, port, app, wait := startNativeTestServerAt(t, settings.network, address, cfg, func(conn *net.UDPConn) error {
+		raw, err := conn.SyscallConn()
+		if err != nil {
+			return err
+		}
+		value, set := os.LookupEnv("OPENVPN_SERVER_LOAD_RCVBUF")
+		var optionErr error
+		if err := raw.Control(func(fd uintptr) {
+			buffer, optionErr = loadUDPBuffer(int(fd), value, set)
+		}); err != nil {
+			return err
+		}
+		return optionErr
+	})
 	done := make(chan error, 1)
 	go func() { done <- serveLoadEcho(t.Context(), app, progress) }()
 	t.Cleanup(func() {
@@ -146,7 +192,19 @@ func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, addre
 			t.Error("load echo did not stop")
 		}
 	})
-	return srv, port
+	return srv, port, wait, buffer
+}
+
+// Close reports transport cleanup only. Start carries a late listener error,
+// even when all traffic was already echoed and every session has retired.
+func stopLoadServer(srv *server.Server, wait func() error) error {
+	if err := srv.Close(); err != nil {
+		return err
+	}
+	if err := wait(); !errors.Is(err, server.ErrClosed) {
+		return fmt.Errorf("unexpected load server termination: %v", err)
+	}
+	return nil
 }
 
 func connectLoadPeers(t *testing.T, settings loadSettings, pki testkit.PKI, port uint16, peer string) []loadTunnel {
@@ -172,6 +230,7 @@ func connectLoadPeers(t *testing.T, settings loadSettings, pki testkit.PKI, port
 }
 
 type serverLoadRow struct {
+	*ServerLoadUDPBuffer
 	Schema int                `json:"server_load_schema"`
 	Client string             `json:"client"`
 	Go     string             `json:"go_version"`
@@ -205,7 +264,7 @@ func serverLoadDriver(sample loadSample, community bool) (json.RawMessage, error
 func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.File) {
 	t.Helper()
 	pki := nativeLoadPKI(t, settings)
-	srv, port := startLoadServer(t, settings, pki, "127.0.0.1:0", nil, nil)
+	srv, port, _, buffer := startLoadServer(t, settings, pki, "127.0.0.1:0", nil, nil)
 	tunnels := connectLoadPeers(t, settings, pki, port, peer)
 	initial := waitNativeSessions(t, srv, "all server load peers", func(sessions []server.SessionSnapshot) bool {
 		for _, s := range sessions {
@@ -248,7 +307,7 @@ func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := enc.Encode(serverLoadRow{1, clientVersion, runtime.Version(), runtime.GOARCH, runtime.GOMAXPROCS(0), driver, counts}); err != nil {
+		if err := enc.Encode(serverLoadRow{buffer, 1, clientVersion, runtime.Version(), runtime.GOARCH, runtime.GOMAXPROCS(0), driver, counts}); err != nil {
 			t.Fatal(err)
 		}
 		if err := output.Sync(); err != nil {
@@ -269,6 +328,8 @@ func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.
 
 func validateServerLoad(s loadSample, c serverLoadCounters, goClient bool) error {
 	if s.CapHits != 0 || s.FailedTunnels != 0 || s.SilentTunnels != 0 || s.P95 == 0 || s.RSS == 0 ||
+		s.ReadErrors != 0 || s.WriteErrors != 0 || s.ReadCanceled != 0 || s.WriteCanceled != 0 ||
+		s.PendingCapRejections != 0 ||
 		s.UnmatchedAfterDrain != 0 || s.UnmatchedResponses != 0 || s.Received != s.Sent ||
 		s.WriteAccepted != s.Sent || c.Delivered != s.Sent || c.Written != s.Received ||
 		c.TXBytes != s.PayloadBytes+28*s.Received {

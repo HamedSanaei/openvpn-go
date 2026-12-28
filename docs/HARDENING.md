@@ -11,6 +11,24 @@ preserves interoperability, fuzz, race, vulnerability and benchmark results.
 | Windows amd64 | The cgo-free build and tests, race detector and vet passed locally. The hosted matrix uses Windows Server 2025. |
 | macOS arm64 | The binary and test packages cross-compiled on Linux. The native test job uses the hosted macOS 15 runner. |
 
+## Live peer evidence
+
+Each peer job saves the executable versions, SHA-256 digests in
+`peers.sha256` and the Go test event logs, including on test failure.
+The [evidence checker](../tools/check_interop.py) requires a passing package
+and the named suites for that job. It rejects unexpected skips within those
+suites. Unrelated opt-in tests can skip and provide no qualification evidence.
+For example, run `python3 tools/check_interop.py 2.6.23 interop.jsonl` and
+`python3 tools/check_interop.py tun tun.jsonl` inside a checkout with the
+downloaded logs.
+
+Community 2.6.23 and 2.7.9 run the real Linux TUN test and the
+[isolated adapter cases](../tests/interop/README.md), including the example
+executable. Community 2.6.22 omits that opt-in. The epoch policy test must
+skip on 2.6.x and pass on 2.7.9. The legacy `open_url_management` case must
+skip on 2.4.12 and pass on 2.5.11. The Core job also requires a nonempty
+comparison report and results for all three benchmark clients.
+
 ## Fuzz and shutdown coverage
 
 Each target ran for one minute on Linux amd64. All completed without a

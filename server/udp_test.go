@@ -86,26 +86,174 @@ func (c *scriptedPacketConn) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 
+func runTestUDPDispatcher(t *testing.T, dispatcher *udpDispatcher) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- dispatcher.readLoop() }()
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatcher did not return a terminal error")
+		return nil
+	}
+}
+
 func TestUDPDispatcherDiscardsWrapperTruncationAndReportsTerminalErrors(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	socket := newScriptedPacketConn()
 	dispatcher := newUDPDispatcher(ctx, socket, transport.DefaultPacketSize)
-	dispatcher.start()
+	defer socket.Close()
 	socket.reads <- packetConnResult{err: io.ErrShortBuffer}
 	terminal := errors.New("terminal socket error")
 	socket.reads <- packetConnResult{err: terminal}
-	select {
-	case err := <-dispatcher.errs:
-		if !errors.Is(err, terminal) {
-			t.Fatalf("dispatcher error = %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("terminal ReadFrom error was not reported")
+	if err := runTestUDPDispatcher(t, dispatcher); !errors.Is(err, terminal) {
+		t.Fatalf("dispatcher error = %v", err)
 	}
-	socket.Close()
-	cancel()
-	<-dispatcher.done
+}
+
+// A real client and server can complete admission over an in-memory datagram
+// pipe while ReadFrom remains independently interruptible with a chosen error.
+type udpPipeSocket struct {
+	*scriptedPacketConn
+	pipe    transport.PacketConn
+	readCtx context.Context
+}
+
+func (c *udpPipeSocket) ReadFrom(buf []byte) (int, net.Addr, error) {
+	n, err := c.pipe.ReadPacket(c.readCtx, buf)
+	if cause := context.Cause(c.readCtx); cause != nil {
+		return 0, nil, cause
+	}
+	return n, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8000}, err
+}
+
+func (c *udpPipeSocket) WriteTo(packet []byte, _ net.Addr) (int, error) {
+	if err := c.pipe.WritePacket(context.Background(), packet); err != nil {
+		return 0, err
+	}
+	return len(packet), nil
+}
+
+func (c *udpPipeSocket) Close() error { return c.pipe.Close() }
+
+type udpFailingTunnel struct {
+	transport.PacketConn
+	fail chan error
+}
+
+func (d *udpFailingTunnel) ReadPacket(ctx context.Context, _ []byte) (int, error) {
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case err := <-d.fail:
+		return 0, err
+	}
+}
+
+func TestUDPReadFailureCleanup(t *testing.T) {
+	for _, source := range []string{"socket", "tunnel", "peer"} {
+		t.Run(source, func(t *testing.T) { testUDPReadFailure(t, source) })
+	}
+}
+
+func testUDPReadFailure(t *testing.T, source string) {
+	pki := testPKI(t)
+	readCtx, failRead := context.WithCancelCause(t.Context())
+	defer failRead(context.Canceled)
+	pipe, remote := testkit.PacketPipe(32, transport.DefaultPacketSize)
+	defer remote.Close()
+	socket := &udpPipeSocket{newScriptedPacketConn(), pipe, readCtx}
+	srv, err := NewUDP(testServerConfig(t, pki), socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	device, app := testkit.PacketPipe(4, transport.DefaultPacketSize)
+	defer device.Close()
+	defer app.Close()
+	tunnel := &udpFailingTunnel{device, make(chan error, 1)}
+	exits := make(chan sessionExit, 1)
+	srv.sessionDone = func(exit sessionExit) { exits <- exit }
+	done := make(chan error, 1)
+	go func() { done <- srv.Start(t.Context(), tunnel) }()
+	client := dialRawClientOnTransport(t, remote, pki)
+	defer client.close()
+	client.sendKeyMethodAndPush(t, "udp")
+	waitForTestCondition(t, 3*time.Second, "active UDP session", func() bool { return srv.activeSessionCount() == 1 })
+	session, peer := floatSessionPeer(t, srv, client.peerID)
+	if source == "peer" {
+		// A failed peer read must still retire its session while the shared
+		// dispatcher remains blocked waiting for another datagram.
+		peer.stop()
+		select {
+		case exit := <-exits:
+			if exit.ID != session.id || exit.Err == nil {
+				t.Fatalf("unexpected peer read failure: %+v", exit)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("session did not retire after peer read failure")
+		}
+		if !serverSessionStateEmpty(srv) || peer.dispatcher.peerCount() != 0 || peer.dispatcher.ctx.Err() != nil {
+			t.Fatal("peer read failure left reservations or stopped the server")
+		}
+		return
+	}
+	terminal := errors.New("permanent " + source + " read failure")
+	if source == "socket" {
+		failRead(terminal)
+	} else {
+		tunnel.fail <- terminal
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, terminal) {
+			t.Fatalf("Start = %v, want %v", err, terminal)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Start did not return the read failure")
+	}
+	select {
+	case exit := <-exits:
+		if exit.ID != session.id || !errors.Is(exit.Err, terminal) {
+			t.Fatalf("session exit = %+v, want %v", exit, terminal)
+		}
+	default:
+		t.Fatal("Start returned before active session cleanup")
+	}
+	if !serverSessionStateEmpty(srv) || peer.dispatcher.peerCount() != 0 {
+		t.Fatal("active UDP peer or reservation survived read failure")
+	}
+}
+
+func TestUDPQueueDropsBeforeMux(t *testing.T) {
+	var srv Server
+	dispatcher := newUDPDispatcher(t.Context(), nil, transport.DefaultPacketSize)
+	dispatcher.queueDrops = &srv.udpQueueDrops
+	dispatcher.queueSize = 1
+	peer, ok := dispatcher.registerPeer(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9000})
+	if !ok {
+		t.Fatal("peer registration failed")
+	}
+	peer.enqueue([]byte("first"))
+	peer.enqueue([]byte("overflow"))
+	if got := srv.Stats(); got != (ServerStats{UDPQueueFullDrops: 1}) {
+		t.Fatalf("before stop: %+v", got)
+	}
+	peer.stop()
+	if got := srv.Stats(); got != (ServerStats{UDPQueueFullDrops: 1, UDPQueueShutdownDrops: 1}) {
+		t.Fatalf("after drain: %+v", got)
+	}
+	peer.enqueue([]byte("stopped"))
+	peer.Close()
+	peer.Close()
+	if got := srv.Stats(); got != (ServerStats{UDPQueueFullDrops: 1, UDPQueueShutdownDrops: 2}) {
+		t.Fatalf("after close: %+v", got)
+	}
+	if len(peer.queue) != 0 || dispatcher.peerCount() != 0 {
+		t.Fatal("closed queue retained packets or endpoint ownership")
+	}
 }
 
 func TestUDPPeerChecksShortWriteAndReturnsWriteErrors(t *testing.T) {

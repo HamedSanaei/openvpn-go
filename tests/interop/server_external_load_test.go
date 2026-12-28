@@ -68,6 +68,21 @@ func (p *finalWindowProgress) complete(peers []server.SessionSnapshot, required 
 	return len(peers) > 0 && len(p.peers) == len(peers)
 }
 
+// These counters cover the whole network namespace, not just the lab socket.
+func recordKernelUDPDelta(row map[string]any, before, after loadSample) error {
+	for key, pair := range map[string][2]uint64{
+		"kernel_udp_input_errors":          {before.KernelUDPErrors, after.KernelUDPErrors},
+		"kernel_udp_receive_buffer_errors": {before.KernelUDPReadDrops, after.KernelUDPReadDrops},
+		"kernel_udp_send_buffer_errors":    {before.KernelUDPWriteDrops, after.KernelUDPWriteDrops},
+	} {
+		if pair[1] < pair[0] {
+			return fmt.Errorf("%s reset", key)
+		}
+		row[key] = pair[1] - pair[0]
+	}
+	return nil
+}
+
 func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	t.Helper()
 	endpoint, err := netip.ParseAddrPort(os.Getenv("OPENVPN_SERVER_LOAD_LISTEN"))
@@ -82,7 +97,11 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	pki := testkit.NewPKIForDuration(t, planned+2*time.Hour)
 	finals := make(chan server.SessionSnapshot, settings.sessions)
 	progress := &finalWindowProgress{window: uint32(settings.windows), peers: make(map[netip.Addr][2]time.Time)}
-	srv, _ := startLoadServer(t, settings, pki, endpoint.String(), progress, func(s server.SessionSnapshot) {
+	var previous loadSample
+	if settings.network == "udp" && !readLoadResources(t, &previous) {
+		t.Fatal("server kernel UDP counter baseline unavailable")
+	}
+	srv, _, wait, buffer := startLoadServer(t, settings, pki, endpoint.String(), progress, func(s server.SessionSnapshot) {
 		select {
 		case finals <- s:
 		default: // A replacement is already fatal. Never block server shutdown.
@@ -126,6 +145,7 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	enc := json.NewEncoder(out)
+	sequence := 0
 	emit := func(sessions []server.SessionSnapshot, final bool) {
 		now := time.Now()
 		after := serverLoadBaseline{sessions: sessions, stats: srv.Stats(), final: final}
@@ -134,12 +154,18 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 			t.Fatal(err)
 		}
 		var resources loadSample
-		readLoadResources(t, &resources)
+		if !readLoadResources(t, &resources) && buffer != nil {
+			t.Fatal("server kernel UDP counters unavailable")
+		}
 		cpuNow := processLoadCPU(t)
 		var current runtime.MemStats
 		runtime.ReadMemStats(&current)
+		sequence++
 		row := map[string]any{
-			"server_telemetry_schema": 1, "profile_sha256": digest, "network": settings.network,
+			"server_telemetry_schema": 2, "sequence": sequence,
+			"windows": settings.windows, "window_seconds": int(settings.duration / time.Second),
+			"warmup_seconds": int(settings.warmup / time.Second), "pause_us": int(settings.pause / time.Microsecond),
+			"profile_sha256": digest, "network": settings.network, "echo_addr": serverLoadEcho.String(),
 			"go_version": runtime.Version(), "goarch": runtime.GOARCH, "gomaxprocs": runtime.GOMAXPROCS(0),
 			"sessions": settings.sessions, "rekey_seconds": int(settings.rekey / time.Second),
 			"started_at": last.UTC(), "finished_at": now.UTC(), "final": final, "server": counts,
@@ -147,11 +173,30 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 			"allocated_bytes": current.TotalAlloc - mem.TotalAlloc, "rss_bytes": resources.RSS,
 			"heap_bytes": resources.Heap, "goroutines": resources.Goroutines, "fds": resources.FDs,
 		}
-		if enc.Encode(row) != nil || out.Sync() != nil {
-			t.Fatal("failed to write server telemetry")
-		}
 		if resources.RSS == 0 {
 			t.Fatal("server RSS unavailable")
+		}
+		if buffer != nil {
+			row["udp_rcvbuf_requested_bytes"] = buffer.Requested
+			row["udp_rcvbuf_effective_bytes"] = buffer.Effective
+			if err := recordKernelUDPDelta(row, previous, resources); err != nil {
+				t.Fatal(err)
+			}
+			previous = resources
+		}
+		if final {
+			// Never persist a completion marker before validating the run.
+			total, err := first.delta(after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := total.validate(settings); err != nil {
+				t.Fatal(err)
+			}
+			row["total"] = total
+		}
+		if enc.Encode(row) != nil || out.Sync() != nil {
+			t.Fatal("failed to write server telemetry")
 		}
 		baseline, last, cpu, mem = after, now, cpuNow, current
 	}
@@ -185,12 +230,8 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	if !progress.complete(closed, required) {
 		t.Fatal("insufficient per-peer traffic in final driver window")
 	}
+	if err := stopLoadServer(srv, wait); err != nil {
+		t.Fatal(err)
+	}
 	emit(closed, true)
-	total, err := first.delta(baseline)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := total.validate(settings); err != nil {
-		t.Fatal(err)
-	}
 }

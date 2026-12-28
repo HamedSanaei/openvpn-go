@@ -1333,7 +1333,7 @@ func TestUDPDispatcherSurvivesTransientReadErrors(t *testing.T) {
 	defer cancel()
 	socket := newScriptedPacketConn()
 	dispatcher := newUDPDispatcher(ctx, socket, transport.DefaultPacketSize)
-	dispatcher.start()
+	defer socket.Close()
 
 	// Emit transient errors followed by a real terminal error.
 	socket.reads <- packetConnResult{err: transientError{}}
@@ -1341,15 +1341,7 @@ func TestUDPDispatcherSurvivesTransientReadErrors(t *testing.T) {
 	terminal := errors.New("permanent udp failure")
 	socket.reads <- packetConnResult{err: terminal}
 
-	select {
-	case err := <-dispatcher.errs:
-		if !errors.Is(err, terminal) {
-			t.Fatalf("dispatcher error = %v, want %v", err, terminal)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("dispatcher did not report terminal error after transient errors")
+	if err := runTestUDPDispatcher(t, dispatcher); !errors.Is(err, terminal) {
+		t.Fatalf("dispatcher error = %v, want %v", err, terminal)
 	}
-	socket.Close()
-	cancel()
-	<-dispatcher.done
 }

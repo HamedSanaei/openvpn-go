@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import check_external_load
+from check_native_load import DROP_FIELDS
 
 
 BASE = dt.datetime(2026, 12, 11, 0, 0, 0, tzinfo=dt.timezone.utc)
@@ -258,6 +259,115 @@ class ExternalLoadGateTest(unittest.TestCase):
             received_by_size=[received, 0, 0], min_tunnel_echoes=received,
             max_tunnel_echoes=received, unmatched_after_drain=sent - received,
         ))
+
+    def go_server_case(self, warmup=1):
+        self.write_case(sent=1000, received=1000)
+        self.rewrite_json("metrics.jsonl.environment.json", drop_schema=1, stage_schema=1, sessions=2,
+                          warmup_seconds=warmup, echo_addr="10.49.0.1:26619")
+        fields = stage_fields(1000, 1000)
+        fields.update(drop_schema=1, drop_resets=0, sessions=2, connections=2, warmup_seconds=warmup,
+                      min_tunnel_echoes=500, max_tunnel_echoes=500, **dict.fromkeys(DROP_FIELDS, 0))
+        self.rewrite_rows(lambda row: row.update(fields))
+        start = BASE + dt.timedelta(seconds=10 - warmup)
+        if warmup:
+            row = json.loads((self.root / "metrics.jsonl").read_text().splitlines()[0])
+            row.update(window=0, configured_seconds=1, seconds=1, started_at=iso(start),
+                       finished_at=iso(start + dt.timedelta(seconds=1)))
+            (self.root / "metrics.jsonl.warmup.json").write_text(json.dumps(row))
+
+        def counters(n, rekeys):
+            return dict(authenticated_to_tunnel=n, transport_writes=n, authenticated_bytes=64*n,
+                        written_bytes=64*n, rekeys=rekeys, min_peer_rekeys=rekeys//2,
+                        min_peer_delivered=n//2, max_peer_delivered=n//2, min_peer_writes=n//2,
+                        max_peer_writes=n//2, drops=dict.fromkeys(check_external_load.SERVER_DROPS, 0))
+
+        samples = []
+        for i in range(1, 5):
+            end = start + dt.timedelta(seconds=3 if i < 4 else 60)
+            samples.append(dict(server_telemetry_schema=2, profile_sha256=SOURCE["profile_sha256"],
+                                network="udp", echo_addr="10.49.0.1:26619", sequence=i, sessions=2, windows=3, window_seconds=3,
+                                rekey_seconds=3, warmup_seconds=warmup, pause_us=0, final=i == 4,
+                                started_at=iso(start), finished_at=iso(end), cpu_seconds=1.0, fds=5,
+                                goroutines=5, gomaxprocs=2, heap_bytes=256, rss_bytes=512,
+                                allocations=2, allocated_bytes=64,
+                                udp_rcvbuf_requested_bytes=0, udp_rcvbuf_effective_bytes=212992,
+                                kernel_udp_receive_buffer_errors=0, kernel_udp_send_buffer_errors=0,
+                                kernel_udp_input_errors=0,
+                                server=counters(1000 if i < 4 else 1000*warmup, 2 if i == 2 else 0)))
+            start = end
+        samples[-1]["total"] = counters(3000 + 1000*warmup, 2)
+        return samples
+
+    def check_go_server(self, samples):
+        path = self.root / "server.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in samples))
+        return check_external_load.evaluate(self.root, 10_000, None, path)[0]
+
+    def test_go_server_reconciles_warmup_without_inflating_measurements(self):
+        for warmup in (0, 1):
+            samples = self.go_server_case(warmup)
+            result = self.check_go_server(samples)
+            self.assertEqual(result["status"], "PASS_SHORT")
+            self.assertEqual(result["max_loss_ppm"], 0)
+            self.assertEqual(result["aggregate"]["received"], 3000)
+            self.assertEqual(result["peer"]["including_warmup"]["transport_writes"], 3000 + 1000*warmup)
+        (self.root / "metrics.jsonl.warmup.json").unlink()
+        with self.assertRaisesRegex(check_external_load.InvalidEvidence, "warmup"):
+            self.check_go_server(samples)
+
+    def test_go_server_allows_different_busiest_peers_and_server_only_rekey(self):
+        samples = self.go_server_case()
+        for sample in samples:
+            sample["server"].update(min_peer_delivered=400, max_peer_delivered=600,
+                                    min_peer_writes=400, max_peer_writes=600)
+        self.assertEqual(self.check_go_server(samples)["status"], "PASS_SHORT")
+        self.rewrite_json("metrics.jsonl.environment.json", rekey_seconds=3)
+        self.rewrite_rows(lambda row: row.update(rekey_seconds=3))
+        with self.assertRaisesRegex(check_external_load.InvalidEvidence, "server-only"):
+            self.check_go_server(samples)
+
+    def test_go_server_requires_stable_socket_evidence_even_when_all_echoes_match(self):
+        samples = self.go_server_case()
+        for sample in samples:
+            sample.update(udp_rcvbuf_requested_bytes=1048576, udp_rcvbuf_effective_bytes=2097152)
+        self.assertEqual(self.check_go_server(samples)["peer"]["udp_rcvbuf_effective_bytes"], 2097152)
+        for key in ("kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors", "kernel_udp_input_errors"):
+            bad = copy.deepcopy(samples)
+            bad[0][key] = 3
+            with self.assertRaisesRegex(check_external_load.InvalidEvidence, key):
+                self.check_go_server(bad)
+            del bad[0][key]
+            with self.assertRaisesRegex(check_external_load.InvalidEvidence, key):
+                self.check_go_server(bad)
+
+    def test_go_server_rejects_incomplete_or_unrelated_evidence(self):
+        for change in (
+            lambda s: s[0].pop("udp_rcvbuf_requested_bytes"),
+            lambda s: s[1].update(udp_rcvbuf_effective_bytes=1),
+            lambda s: s.pop(), lambda s: s.pop(1), lambda s: s[1].update(final=True),
+            lambda s: s[1].update(profile_sha256="f"*64), lambda s: s[0].update(pause_us=10),
+            lambda s: s[1].update(started_at=iso(BASE)), lambda s: s[0].update(rss_bytes=0),
+            lambda s: s[1]["server"]["drops"].pop("udp_queue_full"),
+            lambda s: s[1]["server"]["drops"].update(udp_queue_shutdown=1),
+            lambda s: s[-1]["total"].update(min_peer_rekeys=0),
+            lambda s: s[1]["server"].update(min_peer_rekeys=0),
+            lambda s: s[-1]["total"].update(min_peer_delivered=1, max_peer_delivered=3999),
+            lambda s: s[-1]["total"].update(min_peer_delivered=1, max_peer_delivered=3999,
+                                            min_peer_writes=1, max_peer_writes=3999),
+            lambda s: self.rewrite_json("run.json", started_at=iso(BASE + dt.timedelta(seconds=10))),
+            lambda s: self.rewrite_json("metrics.jsonl.environment.json", echo_addr="10.77.0.1:26619"),
+            lambda s: s[0].update(echo_addr="10.77.0.1:26619"),
+            lambda s: s[1]["server"].update(max_peer_delivered=700),
+            lambda s: s[-1]["total"].update(authenticated_bytes=1),
+            lambda s: (s[0]["server"].update(written_bytes=0), s[-1]["total"].update(written_bytes=192000)),
+            lambda s: self.rewrite_rows(lambda row: row.update(session_write_successes=999)),
+            lambda s: self.rewrite_rows(lambda row: row.update(connections=3)),
+            lambda s: self.rewrite_rows(lambda row: row.update(min_tunnel_echoes=400, max_tunnel_echoes=650)),
+        ):
+            samples = self.go_server_case()
+            change(samples)
+            with self.subTest(change=change), self.assertRaises(check_external_load.InvalidEvidence):
+                self.check_go_server(samples)
 
     def test_complete_99_percent_passes(self):
         result = self.run_gate()

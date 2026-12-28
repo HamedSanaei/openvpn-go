@@ -4,17 +4,77 @@ package interop_test
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	"github.com/hamedsanaei/openvpn-go/profile"
 	"github.com/hamedsanaei/openvpn-go/server"
 )
+
+func TestServerLoadUDPBuffer(t *testing.T) {
+	// An unbound socket exercises Linux's actual limit and accounting rules
+	// without listening for traffic or requiring any host configuration.
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	effective := func() int {
+		n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	initial := effective()
+	for _, invalid := range []string{"", "0", "-1", "+1", "1.5", " 1", "1K", "67108865", "4294967296"} {
+		if _, err := loadUDPBuffer(fd, invalid, true); err == nil {
+			t.Fatalf("accepted invalid receive buffer %q", invalid)
+		}
+	}
+	b, err := loadUDPBuffer(fd, "", false)
+	if err != nil || b.Requested != 0 || b.Effective != initial || effective() != initial {
+		t.Fatalf("default buffer: %+v, %v", b, err)
+	}
+	b, err = loadUDPBuffer(fd, "4096", true)
+	if err != nil || b.Requested != 4096 || b.Effective != effective() {
+		t.Fatalf("configured buffer: %+v, %v", b, err)
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4096); err != nil || b.Effective != effective() {
+		t.Fatalf("buffer request did not match kernel behavior: %+v, %v", b, err)
+	}
+	if _, err := loadUDPBuffer(-1, "", false); err == nil {
+		t.Fatal("accepted unavailable SO_RCVBUF")
+	}
+}
+
+func TestServerLoadKernelUDPDelta(t *testing.T) {
+	before := loadSample{KernelUDPErrors: 11, KernelUDPReadDrops: 3, KernelUDPWriteDrops: 4}
+	after := loadSample{KernelUDPErrors: 14, KernelUDPReadDrops: 5, KernelUDPWriteDrops: 4}
+	row := make(map[string]any)
+	if err := recordKernelUDPDelta(row, before, after); err != nil ||
+		row["kernel_udp_input_errors"] != uint64(3) || row["kernel_udp_receive_buffer_errors"] != uint64(2) ||
+		row["kernel_udp_send_buffer_errors"] != uint64(0) {
+		t.Fatalf("kernel UDP deltas: %v, %v", row, err)
+	}
+	for _, field := range []*uint64{&after.KernelUDPErrors, &after.KernelUDPReadDrops, &after.KernelUDPWriteDrops} {
+		keep := *field
+		*field = 0
+		if err := recordKernelUDPDelta(row, before, after); err == nil {
+			t.Fatal("accepted a kernel UDP counter reset")
+		}
+		*field = keep
+	}
+}
 
 func TestServerLoadDelta(t *testing.T) {
 	start := serverLoadBaseline{sessions: []server.SessionSnapshot{
@@ -55,12 +115,53 @@ func TestServerLoadDelta(t *testing.T) {
 	}
 }
 
+func TestServerLoadUDPQueueDrops(t *testing.T) {
+	start := serverLoadBaseline{
+		sessions: []server.SessionSnapshot{{ID: 3, Online: true}},
+		stats:    server.ServerStats{UDPQueueFullDrops: 3, UDPQueueShutdownDrops: 4},
+	}
+	end := serverLoadBaseline{
+		sessions: []server.SessionSnapshot{{ID: 3, Online: true, RXPackets: 1, TXPackets: 1, RXBytes: 64, TXBytes: 64}},
+		stats:    start.stats,
+	}
+	for name, counter := range map[string]*uint64{
+		"udp_queue_full":     &end.stats.UDPQueueFullDrops,
+		"udp_queue_shutdown": &end.stats.UDPQueueShutdownDrops,
+	} {
+		*counter += 2
+		delta, err := start.delta(end)
+		if err != nil || delta.Drops[name] != 2 || delta.validate(loadSettings{}) == nil {
+			t.Fatalf("unreported %s: delta=%+v err=%v", name, delta, err)
+		}
+		*counter = 0
+		if _, err := start.delta(end); err == nil {
+			t.Fatalf("accepted reset of %s", name)
+		}
+		end.stats = start.stats
+	}
+}
+
 func TestServerLoadStageAccounting(t *testing.T) {
 	s := loadSample{Sent: 2, WriteAccepted: 2, Received: 2, PayloadBytes: 72, P95: time.Millisecond, RSS: 4096,
 		Sessions: 2, Connections: 2, SessionWriteSuccesses: 2, DeliveredToApplication: 2, StageSchema: 1, DropSchema: 1}
 	counts := serverLoadCounters{Delivered: 2, Written: 2, RXBytes: 128, TXBytes: 128, MinDelivered: 1, MinWritten: 1}
 	if err := validateServerLoad(s, counts, true); err != nil {
 		t.Fatal(err)
+	}
+	for field, value := range map[string]*uint64{
+		"read_canceled":          &s.ReadCanceled,
+		"write_canceled":         &s.WriteCanceled,
+		"read_errors":            &s.ReadErrors,
+		"write_errors":           &s.WriteErrors,
+		"pending_cap_rejections": &s.PendingCapRejections,
+	} {
+		*value = 1
+		for _, goClient := range []bool{false, true} {
+			if validateServerLoad(s, counts, goClient) == nil {
+				t.Errorf("matched echoes concealed %s, goClient=%v", field, goClient)
+			}
+		}
+		*value = 0
 	}
 	for _, field := range []*uint64{&s.EarlyRekeyDrops, &s.ControlLaneOverflow, &s.InvalidPayloadDrops, &s.TransportOversize, &s.FragmentExpiredDrops} {
 		*field = 1
@@ -150,6 +251,38 @@ func TestServerLoadProfile(t *testing.T) {
 			strings.Contains(body, strings.TrimSpace(string(pki.Server.PrivateKey))) {
 			t.Fatalf("unexpected %s endpoint, identity or rekey policy", network)
 		}
+	}
+}
+
+type failingLoadSocket struct {
+	net.PacketConn
+	failure error
+}
+
+func (s failingLoadSocket) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, s.failure
+}
+
+func TestServerLoadRejectsListenerFailure(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	failure := errors.New("load socket read failed")
+	srv, err := server.NewUDP(nativeServerConfig(t, testkit.NewPKI(t)), failingLoadSocket{socket, failure})
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, app := testkit.PacketPipe(1, 1500)
+	defer app.Close()
+	defer device.Close()
+	terminal := srv.Start(t.Context(), device)
+	if !errors.Is(terminal, failure) {
+		t.Fatalf("Start = %v, want listener error", terminal)
+	}
+	if err := stopLoadServer(srv, func() error { return terminal }); err == nil {
+		t.Fatal("successful transport cleanup hid the listener failure")
 	}
 }
 

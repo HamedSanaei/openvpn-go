@@ -83,6 +83,9 @@ omits them and sets the stage and drop schema indicators to zero. For either
 peer, assess throughput from matching payload bytes and elapsed seconds.
 An unmatched sequence after drain requires investigation. It cannot identify
 the loss location. Server counters exclude keepalives and count inner IP bytes.
+The server-wide `udp_queue_full` and `udp_queue_shutdown` counters include
+raw datagrams for pending and established endpoints before authentication.
+Do not attribute them to a specific user's data traffic.
 Use the server promotion counter for long intervals because Go client
 `recent_rekeys` uses bounded report history.
 
@@ -106,6 +109,18 @@ OPENVPN_LOAD_WARMUP=10 OPENVPN_LOAD_REKEY=30 OPENVPN_LOAD_PAUSE_US=1000 OPENVPN_
   "$out/interop.test" -test.v -test.run '^TestServerLoad$' -test.timeout=12m
 ```
 
+Leave `OPENVPN_SERVER_LOAD_RCVBUF` unset for the kernel default. For a
+controlled UDP comparison, set it on the server to a positive byte count
+up to 64 MiB, for example `1048576`. This changes only the test listener.
+Compare `udp_rcvbuf_requested_bytes` (zero for default) with
+`udp_rcvbuf_effective_bytes` as reported by the socket. Linux can clamp
+the request and reports buffer space including overhead. Server
+`kernel_udp_*` fields are interval deltas from the network namespace.
+The initial baseline precedes client admission. The driver reports
+cumulative namespace counters. Use dedicated namespaces and never add
+the two sets together if they share a namespace. Any server namespace
+UDP input or socket buffer errors invalidate this comparison.
+
 After the readiness message, transfer only the disposable
 `server.jsonl.client.ovpn` over a private channel. Keep it mode 0600 and
 outside the checkout. The server waits up to five minutes for all peers.
@@ -127,10 +142,26 @@ starting when all peers are online. Packet totals include initial traffic,
 warmup and final callback accounting. The last row has `final=true` and can
 include dead-peer timeout. Compare overlapping UTC intervals. Server and
 driver windows do not align exactly, and the external driver excludes warmup
-from its measured rows. Keep independent sequence evidence for reconciliation.
-The server telemetry schema is separate from the Community process monitor
-expected by `tools/check_external_load.py`. That gate cannot validate this
-server report.
+from its measured rows. Synchronize host clocks to within one second.
+After both processes exit successfully, copy the server report to the
+driver host and run the following check.
+
+```sh
+python3 tools/check_external_load.py "$out/driver" --server-telemetry "$out/server.jsonl"
+```
+
+This mode requires UDP, schema 2 server telemetry, a clean driver checkout
+and complete client stage and drop counters. It checks the disposable
+profile digest, timing, settings, sample sequence, per-peer bounds, rekeys,
+drops, packet and inner byte totals. When warmup is enabled the driver
+saves window zero in `metrics.jsonl.warmup.json`. Reconciliation includes
+that window, while reported throughput and latency still exclude it.
+Any loss invalidates this comparison even if a Community loss budget was
+specified. The final delta may include idle shutdown time. A `PASS_SHORT`
+checks the supplied records only. Verify the server exit status, peer builds,
+clock synchronization, host separation and resource trends independently.
+Keep the original monitor mode for Community peer evidence.
+
 The separate-host recipe covers Go clients. Community runs above share a host.
 
 ## Qualification gates
