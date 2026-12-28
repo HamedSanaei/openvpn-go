@@ -346,10 +346,12 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 		readCtx, stopReads = context.WithCancel(ctx)
 		defer stopReads()
 	}
+	deviceWriteCtx, stopDeviceWrites := context.WithCancel(readCtx)
+	defer stopDeviceWrites()
 	results := make(chan forwardingError, 2)
 	var workers sync.WaitGroup
 	workers.Go(func() {
-		results <- forward(readCtx, readCtx, device, active.link, inbound, true, &c.recv, &active.recv, &c.packetDrops)
+		results <- forward(readCtx, deviceWriteCtx, device, active.link, inbound, true, &c.recv, &active.recv, &c.packetDrops)
 	})
 	workers.Go(func() {
 		results <- forward(readCtx, ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
@@ -364,18 +366,19 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 	select {
 	case result = <-results:
 	case <-done:
-		// Both workers may be blocked on the device. Other shutdown signals
-		// can precede a typed transport failure, so preserve their ordering.
 		cause := status.Err()
 		code := packetErrorCode(cause, CodeNetwork)
 		if peerTerminal(code) || code == CodeProtocol {
 			cancel()
-			result = <-results
-			if result.err.Code == CodeCanceled {
-				result = forwardError("session", cause, true)
-			}
 		} else {
-			result = <-results
+			// A session read can still report a more specific transport
+			// failure. If it already finished, unblock the device write
+			// so neither worker needs new device traffic to make progress.
+			stopDeviceWrites()
+		}
+		result = <-results
+		if cause != nil && result.err.Code == CodeCanceled {
+			result = forwardError("session", cause, true)
 		}
 	case next := <-active.updates:
 		update = &next
