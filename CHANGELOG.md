@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Experimental multi-client TCP and UDP server with bounded admission,
+  address pools, account policy, session accounting, opt-in UDP float and
+  a [Linux TUN example](examples/server/README.md).
+- Opt-in AES-192-GCM, configurable UDP replay windows and byte or packet
+  rekey triggers on both roles.
+- Client support for explicit classic KM2, interactive authentication,
+  additional TLS restrictions, ordered pull filters, opt-in live route and
+  DNS updates, session expiry, MSS clamping, UDP fragmentation and
+  uncompressed framing. [Migration guide](docs/MIGRATION.md)
 - Explicit password-only client authentication with verified server trust.
 - Redacted, line-numbered profile capability reports.
 - Authenticated address, route, gateway, MTU and DNS snapshots with push policy.

@@ -12,6 +12,35 @@ and resolve all critical or high findings. Test evidence and the
 provenance record accompany the release candidate.
 [Independent audit plan](INDEPENDENT_AUDIT_PLAN.md) · [Hardening evidence](HARDENING.md) · [Source provenance](CLEAN_ROOM.md#release-gate)
 
+## SDK candidate evidence
+
+The [SDK release task](https://github.com/HamedSanaei/openvpn-go/issues/265)
+is open. The native server is experimental source in the module. The beta
+build packages the inspector and, on Linux, the Xray adapter. It produces
+no standalone server daemon.
+
+Before requesting approval, attach the following to the candidate record.
+
+- Full commit SHA, pinned toolchain, build flags, CI, race, fuzz and
+  [pinned real-peer results](../tests/interop/README.md). Identify each
+  peer digest and distinguish skipped cases and constructed peers from
+  live results. Record [remaining compatibility limits](COMPATIBILITY_MATRIX.md).
+- [Server load qualification](https://github.com/HamedSanaei/openvpn-go/issues/263)
+  for the candidate, including workload, hardware and acceptance results.
+  Existing client throughput measurements cannot establish server capacity.
+  [Epoch data](EPOCH_DATA.md) remains unsupported pending
+  [separate evaluation](https://github.com/HamedSanaei/openvpn-go/issues/264).
+- [Dependency and license check](PROVENANCE.md#dependency-policy), verified
+  archive and SBOM attestations and the SHA-256 of the exact `SHA256SUMS`
+  manifest.
+
+The independent reviewers then record their security and provenance decisions
+against that same commit and manifest under
+[issue #3](https://github.com/HamedSanaei/openvpn-go/issues/3). The exact
+manifest and both decisions remain outstanding. Keep tagging and publication
+blocked until the approval gate passes. A changed commit or manifest needs
+a new matching review.
+
 ## Candidate build and publication
 
 Build a candidate with Go pinned to `go.mod` and GNU tar.
@@ -72,6 +101,9 @@ two linked decisions.
 [Approval verifier](../tools/release_approvals.py)
 
 ## Upgrades and scope
+
+Follow the [SDK migration guide](MIGRATION.md) for client configuration,
+the persistent server lifecycle and 3x-ui ownership.
 
 Pin an exact beta version. During the pre-1.0 series, check the changelog
 for source API, directive and interoperability changes before replacing

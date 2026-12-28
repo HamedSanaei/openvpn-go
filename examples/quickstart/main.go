@@ -35,6 +35,7 @@ func run() error {
 	certPath := flag.String("cert", "", "client certificate for an explicit remote")
 	keyPath := flag.String("key", "", "client private key for an explicit remote")
 	credentialsPath := flag.String("credentials", "", "file containing username and password on two lines")
+	pushUpdate := flag.Bool("push-update", false, "observe live route and DNS updates on modern TLS sessions")
 	useSystemRoots := flag.Bool("system-roots", false, "also trust the operating-system root store")
 	flag.Parse()
 
@@ -54,6 +55,7 @@ func run() error {
 		return err
 	}
 	cfg.Retry = client.RetryPolicy{MaxAttempts: 1, InitialBackoff: time.Second, MaxBackoff: 5 * time.Second}
+	cfg.PushUpdate = *pushUpdate
 
 	c, err := client.New(cfg)
 	if err != nil {
@@ -79,11 +81,27 @@ func run() error {
 
 	device := &discardTunnel{}
 	defer device.Close()
-	if err := c.Run(ctx, device); err != nil && !errors.Is(err, context.Canceled) {
+	if err := c.RunConfigured(ctx, device, observeTunnel); err != nil && !errors.Is(err, context.Canceled) {
 		return err
 	}
 	fmt.Println("clean shutdown")
 	return nil
+}
+
+// observeTunnel acknowledges metadata for the discard device only. A real
+// adapter must authorize and apply the complete snapshot before returning
+// success, and return a rollback even if setup only partially succeeded.
+func observeTunnel(ctx context.Context, generation client.TunnelGeneration) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	settings := generation.Control.Tunnel
+	fmt.Printf("tunnel generation=%d connection=%d live-update=%t routes=%d exclusions=%d\n",
+		generation.Number, generation.Connection, generation.Reason == client.TunnelPushUpdate,
+		len(settings.Routes()), len(settings.ExcludedRoutes()))
+	return func() {
+		fmt.Printf("tunnel generation=%d released\n", generation.Number)
+	}, nil
 }
 
 func loadConfig(profilePath, remote, serverName, caPath, certPath, keyPath string,

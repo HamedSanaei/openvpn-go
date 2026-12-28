@@ -1,5 +1,20 @@
 # Compatibility matrix
 
+## SDK scope by role
+
+| Area | Client | Experimental server |
+|---|---|---|
+| Common path | Verified TLS over UDP or TCP, exporter keys and AEAD DATA_V2 | TLS over UDP or TCP, exporter keys and AEAD DATA_V2, bounded multi-client admission |
+| Explicit compatibility options | [Classic KM2 and AES-192-GCM](#explicit-aes-192-gcm-and-classic-km2-qualification-b01b02), [fragmentation and uncompressed framing](#client-fragmentation-and-uncompressed-framing) | AES-192-GCM and authenticated UDP client source changes are opt-in. Classic KM2 and DATA_V1 are unsupported. |
+| Tunnel settings | [Live route and DNS updates](#client-live-updates-b06) with callback approval, constructed-peer evidence only | Typed initial pushes. No live update emission. |
+| Outside scope | TAP, active compression, CBC data ciphers, epoch data, DCO and server endpoint migration | TAP, active compression, CBC data ciphers, epoch data, DCO, host provisioning and production capacity claims |
+
+Use the individual peer results below to determine which combinations were
+exercised. See the [server evidence](#experimental-native-server-slices-a02a12)
+and [migration guide](MIGRATION.md) for role-specific limits.
+
+## OpenVPN Community 2.6.23
+
 The initial reference peer is OpenVPN Community **2.6.23**, tag `v2.6.23` at
 commit `49620843c487a7fee58e3030b7c88681c115e24e`. Use the official release
 source with its detached signature for the disposable Linux server. Build

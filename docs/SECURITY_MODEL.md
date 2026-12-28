@@ -1,7 +1,10 @@
 # Security model and acceptance gates
 
-This model governs the client scope approved in M0. Tests in M1–M7 provide
-implementation evidence. The release gate requires independent review. Follow`r`n[the independent audit plan](INDEPENDENT_AUDIT_PLAN.md) for the scope, methodology,`r`nevidence and external-review gates.
+This model covers the M0 client scope and documents additional boundaries
+for the experimental native server. Tests in M1–M7 provide client
+implementation evidence. Independent review remains a release gate.
+Use the [audit plan](INDEPENDENT_AUDIT_PLAN.md) and explicitly record the
+roles and adapters reviewed at the candidate revision.
 [Scope decision](adr/0006-m0-governance-and-scope.md) · [Acceptance criteria](TEST_STRATEGY.md)
 
 ## Assets and assumptions
@@ -94,6 +97,32 @@ guarantees.
   stops retry timers, in-flight transport operations, control loops and owned
   resources. Token or password-provider operations must honor the attempt
   context.
+
+## Experimental native server
+
+Treat every inbound endpoint as untrusted. Bound pending handshakes,
+admission rate, active sessions, per-session queues and address leases.
+Stateless UDP cookies limit pre-verification work. They cannot authenticate
+an account. A blocked shared tunnel or caller callback can stall other
+sessions or shutdown. Require cancelable I/O and prompt callbacks.
+
+- Default to `CertificateOnly` and explicit client roots. Password modes
+  require caller verification. Never retain or log `AuthRequest.Password`.
+  Preserve the authenticated account across rekeys. For revocation, change
+  caller policy before requesting disconnect. Replace the instance to pick
+  up a new CRL snapshot.
+- Check authenticated inner packet sources against assigned addresses.
+  Route by current destination ownership. After lease reuse, the host must
+  manage stale routes, NAT and connection tracking because a newly supplied
+  IP packet carries no prior session identity.
+- Leave `AllowUDPFloat` disabled unless endpoint changes are required.
+  A fresh authenticated packet can authorize an outer address change.
+  It does not prove return-path reachability or protect against every relay.
+  See the [server contract](../server/doc.go) for freshness and resource limits.
+- Treat final callbacks as one delivery attempt per activated session.
+  The embedding service owns [durable accounting and reconciliation](INTEGRATIONS.md#accounting-integration).
+  Verify these boundaries and [server limits](COMPATIBILITY_MATRIX.md#experimental-native-server-slices-a02a12)
+  independently before using the server in a production deployment.
 
 ## Bounds and cryptographic policy
 

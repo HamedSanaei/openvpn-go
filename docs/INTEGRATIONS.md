@@ -1,5 +1,18 @@
 # Optional connection and host integrations
 
+## 3x-ui integration paths
+
+| Direction | What the panel runs | Lifecycle and traffic |
+|---|---|---|
+| Outbound to a remote OpenVPN server | [Linux Xray adapter](../integrations/xray/README.md) with the stock `freedom` outbound bound to a provisioned TUN | The host pins expected addresses and routes selected flows. Verify interface binding, DNS and fail-closed routing through reconnect. |
+| Inbound from OpenVPN clients | A Go host embedding the experimental [native server](#embedding-the-native-openvpn-server-in-a-management-panel) per listener or socket | The host owns the packet device and account callbacks. The panel persists cumulative traffic by instance and local session ID. |
+
+An existing outbound can stay in place while evaluating an inbound on
+separate host resources. The [server example](../examples/server/README.md)
+demonstrates certificate-only admission. It supplies no account store.
+The [callback contract](#callback-lifecycle-and-3x-ui-embedding-contract)
+describes the additional work for panel-managed users.
+
 ## TCP proxies
 
 Set `client.Config.Dialer` from `integrations/proxy.HTTPConnect` or
