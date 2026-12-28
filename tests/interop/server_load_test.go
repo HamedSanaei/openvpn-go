@@ -63,6 +63,8 @@ func (b serverLoadBaseline) delta(end serverLoadBaseline) (serverLoadCounters, e
 	}
 	out.Drops["invalid_tunnel_input"] = diff(b.stats.InvalidTunnelInputDrops, end.stats.InvalidTunnelInputDrops)
 	out.Drops["route_miss"] = diff(b.stats.RouteMissDrops, end.stats.RouteMissDrops)
+	out.Drops["udp_queue_full"] = diff(b.stats.UDPQueueFullDrops, end.stats.UDPQueueFullDrops)
+	out.Drops["udp_queue_shutdown"] = diff(b.stats.UDPQueueShutdownDrops, end.stats.UDPQueueShutdownDrops)
 	out.Drops["udp_float"] = diff(b.stats.UDPFloatDrops, end.stats.UDPFloatDrops)
 	for i, a := range b.sessions {
 		z := end.sessions[i]
@@ -269,6 +271,8 @@ func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.
 
 func validateServerLoad(s loadSample, c serverLoadCounters, goClient bool) error {
 	if s.CapHits != 0 || s.FailedTunnels != 0 || s.SilentTunnels != 0 || s.P95 == 0 || s.RSS == 0 ||
+		s.ReadErrors != 0 || s.WriteErrors != 0 || s.ReadCanceled != 0 || s.WriteCanceled != 0 ||
+		s.PendingCapRejections != 0 ||
 		s.UnmatchedAfterDrain != 0 || s.UnmatchedResponses != 0 || s.Received != s.Sent ||
 		s.WriteAccepted != s.Sent || c.Delivered != s.Sent || c.Written != s.Received ||
 		c.TXBytes != s.PayloadBytes+28*s.Received {

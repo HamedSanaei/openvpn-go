@@ -89,5 +89,5 @@ func (s *Server) handshakeTCPWithContext(ctx, sessionCtx context.Context, cancel
 		_ = conn.Close()
 		return nil, err
 	}
-	return s.handshake(ctx, sessionCtx, cancelSession, raw, "tcp", remote, false, nil, nil)
+	return s.handshake(ctx, sessionCtx, cancelSession, raw, "tcp", remote, false, nil)
 }

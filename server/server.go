@@ -112,6 +112,7 @@ type Server struct {
 	invalidTunnelInputDrops atomic.Uint64
 	routeMissDrops          atomic.Uint64
 	sessionCallbackFailures atomic.Uint64
+	udpQueueDrops           udpQueueCounters
 	udpFloatChecks          atomic.Uint64
 	udpFloatMigrations      atomic.Uint64
 	udpFloatDrops           atomic.Uint64

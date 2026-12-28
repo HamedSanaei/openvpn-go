@@ -55,12 +55,53 @@ func TestServerLoadDelta(t *testing.T) {
 	}
 }
 
+func TestServerLoadUDPQueueDrops(t *testing.T) {
+	start := serverLoadBaseline{
+		sessions: []server.SessionSnapshot{{ID: 3, Online: true}},
+		stats:    server.ServerStats{UDPQueueFullDrops: 3, UDPQueueShutdownDrops: 4},
+	}
+	end := serverLoadBaseline{
+		sessions: []server.SessionSnapshot{{ID: 3, Online: true, RXPackets: 1, TXPackets: 1, RXBytes: 64, TXBytes: 64}},
+		stats:    start.stats,
+	}
+	for name, counter := range map[string]*uint64{
+		"udp_queue_full":     &end.stats.UDPQueueFullDrops,
+		"udp_queue_shutdown": &end.stats.UDPQueueShutdownDrops,
+	} {
+		*counter += 2
+		delta, err := start.delta(end)
+		if err != nil || delta.Drops[name] != 2 || delta.validate(loadSettings{}) == nil {
+			t.Fatalf("unreported %s: delta=%+v err=%v", name, delta, err)
+		}
+		*counter = 0
+		if _, err := start.delta(end); err == nil {
+			t.Fatalf("accepted reset of %s", name)
+		}
+		end.stats = start.stats
+	}
+}
+
 func TestServerLoadStageAccounting(t *testing.T) {
 	s := loadSample{Sent: 2, WriteAccepted: 2, Received: 2, PayloadBytes: 72, P95: time.Millisecond, RSS: 4096,
 		Sessions: 2, Connections: 2, SessionWriteSuccesses: 2, DeliveredToApplication: 2, StageSchema: 1, DropSchema: 1}
 	counts := serverLoadCounters{Delivered: 2, Written: 2, RXBytes: 128, TXBytes: 128, MinDelivered: 1, MinWritten: 1}
 	if err := validateServerLoad(s, counts, true); err != nil {
 		t.Fatal(err)
+	}
+	for field, value := range map[string]*uint64{
+		"read_canceled":          &s.ReadCanceled,
+		"write_canceled":         &s.WriteCanceled,
+		"read_errors":            &s.ReadErrors,
+		"write_errors":           &s.WriteErrors,
+		"pending_cap_rejections": &s.PendingCapRejections,
+	} {
+		*value = 1
+		for _, goClient := range []bool{false, true} {
+			if validateServerLoad(s, counts, goClient) == nil {
+				t.Errorf("matched echoes concealed %s, goClient=%v", field, goClient)
+			}
+		}
+		*value = 0
 	}
 	for _, field := range []*uint64{&s.EarlyRekeyDrops, &s.ControlLaneOverflow, &s.InvalidPayloadDrops, &s.TransportOversize, &s.FragmentExpiredDrops} {
 		*field = 1

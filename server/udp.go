@@ -8,6 +8,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/control"
@@ -18,17 +19,23 @@ import (
 
 const statelessWriteDeadline = 50 * time.Millisecond
 
+// Raw datagrams can be dropped before a session exists or any frame has
+// been authenticated. Keep this accounting independent of session lifetimes.
+type udpQueueCounters struct {
+	full     atomic.Uint64
+	shutdown atomic.Uint64
+}
+
 type udpDispatcher struct {
-	ctx       context.Context
-	socket    net.PacketConn
-	limit     int
-	queueSize int
-	onUnbound func(packet []byte, remote net.Addr)
-	mu        sync.Mutex
-	peers     map[string]*udpPeer
-	writeGate chan struct{}
-	errs      chan error
-	done      chan struct{}
+	ctx        context.Context
+	socket     net.PacketConn
+	limit      int
+	queueSize  int
+	onUnbound  func(packet []byte, remote net.Addr)
+	mu         sync.Mutex
+	peers      map[string]*udpPeer
+	writeGate  chan struct{}
+	queueDrops *udpQueueCounters
 }
 
 type udpPeer struct {
@@ -47,21 +54,17 @@ type udpPeer struct {
 
 func newUDPDispatcher(ctx context.Context, socket net.PacketConn, limit int) *udpDispatcher {
 	return &udpDispatcher{
-		ctx:       ctx,
-		socket:    socket,
-		limit:     limit,
-		queueSize: control.DefaultDataQueueSize,
-		peers:     make(map[string]*udpPeer, 16),
-		writeGate: make(chan struct{}, 1),
-		errs:      make(chan error, 1),
-		done:      make(chan struct{}),
+		ctx:        ctx,
+		socket:     socket,
+		limit:      limit,
+		queueSize:  control.DefaultDataQueueSize,
+		peers:      make(map[string]*udpPeer, 16),
+		writeGate:  make(chan struct{}, 1),
+		queueDrops: &udpQueueCounters{},
 	}
 }
 
-func (d *udpDispatcher) start() { go d.readLoop() }
-
-func (d *udpDispatcher) readLoop() {
-	defer close(d.done)
+func (d *udpDispatcher) readLoop() error {
 	// A full datagram buffer avoids platform-dependent UDP truncation
 	// reporting; the configured logical limit is enforced below.
 	buffer := make([]byte, transport.MaxPacketSize+1)
@@ -70,7 +73,7 @@ func (d *udpDispatcher) readLoop() {
 		n, remote, err := d.socket.ReadFrom(buffer)
 		if err != nil {
 			if d.ctx.Err() != nil {
-				return
+				return nil
 			}
 			if errors.Is(err, io.ErrShortBuffer) || errors.Is(err, transport.ErrPacketTooLarge) {
 				continue // wrapper-reported local datagram truncation
@@ -85,16 +88,12 @@ func (d *udpDispatcher) readLoop() {
 				select {
 				case <-d.ctx.Done():
 					timer.Stop()
-					return
+					return nil
 				case <-timer.C:
 				}
 				continue
 			}
-			select {
-			case d.errs <- err:
-			default:
-			}
-			return
+			return err
 		}
 		backoff = 0
 		if n <= 0 || n > d.limit || remote == nil {
@@ -113,6 +112,7 @@ func (d *udpDispatcher) readLoop() {
 			d.onUnbound(buffer[:n], remote)
 		}
 	}
+	return nil
 }
 
 func (d *udpDispatcher) registerPeer(remote net.Addr) (*udpPeer, bool) {
@@ -291,17 +291,16 @@ func (p *udpPeer) enqueue(packet []byte) {
 // final queue drain.
 func (p *udpPeer) enqueueLocked(packet []byte) {
 	if p.stopped {
+		p.dispatcher.queueDrops.shutdown.Add(1)
 		return
 	}
 	if len(p.queue) == cap(p.queue) {
+		p.dispatcher.queueDrops.full.Add(1)
 		return // bounded nonblocking enqueue
 	}
-	owned := bytes.Clone(packet)
-	select {
-	case p.queue <- owned:
-	default:
-		clear(owned)
-	}
+	// All producers hold dispatcher.mu, so only a reader can change the
+	// available capacity between the check above and this send.
+	p.queue <- bytes.Clone(packet)
 }
 
 func (p *udpPeer) remoteString() string {
@@ -432,13 +431,8 @@ func (p *udpPeer) stop() {
 		defer p.dispatcher.mu.Unlock()
 		p.stopped = true
 		close(p.closed)
-		for {
-			select {
-			case packet := <-p.queue:
-				clear(packet)
-			default:
-				return
-			}
+		if n := drainPacketChan(p.queue); n != 0 {
+			p.dispatcher.queueDrops.shutdown.Add(uint64(n))
 		}
 	})
 }
@@ -474,9 +468,9 @@ func cloneAddr(addr net.Addr) net.Addr {
 }
 
 func (s *Server) serveUDP(runCtx context.Context, packets tunnel.PacketConn) error {
-	dispatcherCtx, cancelDispatcher := context.WithCancel(runCtx)
-	dispatcher := newUDPDispatcher(dispatcherCtx, s.socket, transport.DefaultPacketSize)
+	dispatcher := newUDPDispatcher(runCtx, s.socket, transport.DefaultPacketSize)
 	dispatcher.queueSize = s.sessionQueue
+	dispatcher.queueDrops = &s.udpQueueDrops
 	dispatcher.onUnbound = func(packet []byte, remote net.Addr) {
 		if s.allowUDPFloat && isUDPFloatPacket(packet) {
 			s.handleUDPFloatCandidate(packet, remote)
@@ -484,22 +478,10 @@ func (s *Server) serveUDP(runCtx context.Context, packets tunnel.PacketConn) err
 		}
 		s.handleUDPUnbound(runCtx, packets, dispatcher, packet, remote)
 	}
-	dispatcher.start()
-	defer func() {
-		cancelDispatcher()
-		_ = s.closeOwnedTransport()
-		<-dispatcher.done
-	}()
-
-	select {
-	case <-runCtx.Done():
-		return nil
-	case err := <-dispatcher.errs:
-		if runCtx.Err() != nil {
-			return nil
-		}
-		return err
-	}
+	// Start closes the socket on cancellation, unblocking ReadFrom. Return
+	// fatal socket errors directly to serve so it cancels all sessions with
+	// the same cause before waiting for them to release their reservations.
+	return dispatcher.readLoop()
 }
 
 func (s *Server) handleUDPUnbound(runCtx context.Context, packets tunnel.PacketConn, dispatcher *udpDispatcher, packet []byte, remote net.Addr) {
@@ -595,7 +577,7 @@ func (s *Server) handleUDPUnbound(runCtx context.Context, packets tunnel.PacketC
 		}
 		peer.enqueue(packet)
 		s.sessionWG.Go(func() {
-			s.handleUDPCandidate(runCtx, packets, peer, nil, dispatcher.errs)
+			s.handleUDPCandidate(runCtx, packets, peer, nil)
 		})
 		return
 	}
@@ -629,14 +611,14 @@ func (s *Server) handleUDPUnbound(runCtx context.Context, packets tunnel.PacketC
 		FirstPacket:    bytes.Clone(packet),
 	}
 	s.sessionWG.Go(func() {
-		s.handleUDPCandidate(runCtx, packets, peer, prebound, dispatcher.errs)
+		s.handleUDPCandidate(runCtx, packets, peer, prebound)
 	})
 }
 
-func (s *Server) handleUDPCandidate(runCtx context.Context, packets tunnel.PacketConn, peer *udpPeer, prebound *control.ServerPrebound, udpErr <-chan error) {
+func (s *Server) handleUDPCandidate(runCtx context.Context, packets tunnel.PacketConn, peer *udpPeer, prebound *control.ServerPrebound) {
 	sessionCtx, cancelSession := context.WithCancelCause(runCtx)
 	candidateCtx, cancelCandidate := s.candidateContext(sessionCtx)
-	session, err := s.handshake(candidateCtx, sessionCtx, cancelSession, peer, "udp", peer.remoteString(), true, prebound, udpErr)
+	session, err := s.handshake(candidateCtx, sessionCtx, cancelSession, peer, "udp", peer.remoteString(), true, prebound)
 	cancelCandidate()
 	s.admission.releasePending()
 	if err != nil {

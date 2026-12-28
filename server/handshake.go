@@ -13,7 +13,7 @@ import (
 // session owns it along with its reserved PeerID, addressLease and UserID; on
 // failure every control/stream resource is joined, reservations are rolled
 // back and raw is closed exactly once.
-func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, cancelSession context.CancelCauseFunc, raw transport.PacketConn, network string, remote string, udp bool, prebound *control.ServerPrebound, udpErr <-chan error) (*serverSession, error) {
+func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, cancelSession context.CancelCauseFunc, raw transport.PacketConn, network string, remote string, udp bool, prebound *control.ServerPrebound) (*serverSession, error) {
 	mux, err := control.NewServerMuxWithProtection(raw, s.controlProt, transport.DefaultPacketSize, udp, s.sessionQueue, prebound)
 	if err != nil {
 		_ = raw.Close()
@@ -53,7 +53,6 @@ func (s *Server) handshake(ctx context.Context, sessionCtx context.Context, canc
 			outbound:        make(chan []byte, s.sessionQueue),
 			rotate:          make(chan struct{}, 1),
 			floatCandidates: floatCandidates,
-			udpErr:          udpErr,
 			writeDeadline:   s.writeDeadline,
 			ctx:             sessionCtx,
 			cancel:          cancelSession,
