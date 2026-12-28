@@ -1,0 +1,128 @@
+//go:build linux
+
+package interop_test
+
+import (
+	"encoding/json"
+	"net/netip"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hamedsanaei/openvpn-go/client"
+	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/profile"
+	"github.com/hamedsanaei/openvpn-go/server"
+)
+
+func TestServerLoadDelta(t *testing.T) {
+	start := serverLoadBaseline{sessions: []server.SessionSnapshot{
+		{ID: 7, Online: true, RXPackets: 50, TXPackets: 40, Rekeys: 3, InboundQueueDrops: 4},
+		{ID: 9, Online: true, RXPackets: 10, TXPackets: 20, Rekeys: 2},
+	}, stats: server.ServerStats{RouteMissDrops: 4}}
+	end := serverLoadBaseline{sessions: []server.SessionSnapshot{
+		{ID: 7, Online: true, RXPackets: 55, TXPackets: 43, Rekeys: 4, InboundQueueDrops: 5},
+		{ID: 9, Online: true, RXPackets: 12, TXPackets: 22, Rekeys: 4, AuthenticationDrops: 2},
+	}, stats: server.ServerStats{RouteMissDrops: 7}}
+	got, err := start.delta(end)
+	if err != nil || got.Delivered != 7 || got.Written != 5 || got.MinDelivered != 2 || got.MaxDelivered != 5 ||
+		got.MinWritten != 2 || got.MaxWritten != 3 || got.Rekeys != 3 || got.MinRekeys != 1 ||
+		got.Drops["route_miss"] != 3 || got.Drops["inbound_queue"] != 1 || got.Drops["authentication"] != 2 {
+		t.Fatalf("server delta = %+v, %v", got, err)
+	}
+	for _, edit := range []func(*server.SessionSnapshot){
+		func(s *server.SessionSnapshot) { s.ID++ },
+		func(s *server.SessionSnapshot) { s.Online = false },
+		func(s *server.SessionSnapshot) { s.TXPackets = 0 },
+		func(s *server.SessionSnapshot) { s.InboundQueueDrops = 0 },
+		func(s *server.SessionSnapshot) { s.Rekeys = 0 },
+	} {
+		keep := end.sessions[0]
+		edit(&end.sessions[0])
+		if _, err := start.delta(end); err == nil {
+			t.Error("accepted replacement, closed peer or counter reset")
+		}
+		end.sessions[0] = keep
+	}
+	end.final = true
+	for i := range end.sessions {
+		end.sessions[i].Online = false
+		end.sessions[i].EndedAt = time.Now()
+	}
+	if _, err := start.delta(end); err != nil {
+		t.Fatalf("final counters: %v", err)
+	}
+}
+
+func TestServerLoadStageAccounting(t *testing.T) {
+	s := loadSample{Sent: 2, WriteAccepted: 2, Received: 2, PayloadBytes: 72, P95: time.Millisecond, RSS: 4096,
+		Sessions: 2, Connections: 2, SessionWriteSuccesses: 2, DeliveredToApplication: 2, StageSchema: 1, DropSchema: 1}
+	counts := serverLoadCounters{Delivered: 2, Written: 2, RXBytes: 128, TXBytes: 128, MinDelivered: 1, MinWritten: 1}
+	if err := validateServerLoad(s, counts, true); err != nil {
+		t.Fatal(err)
+	}
+	s.SessionWriteSuccesses--
+	if validateServerLoad(s, counts, true) == nil {
+		t.Fatal("accepted a client write gap")
+	}
+	if validateServerLoad(s, counts, false) != nil {
+		t.Fatal("required unavailable counters for a Community client")
+	}
+	raw, err := serverLoadDriver(s, true)
+	var m map[string]json.RawMessage
+	if err != nil || json.Unmarshal(raw, &m) != nil || m["session_write_successes"] != nil || m["delivered_to_application"] != nil ||
+		m["queue_drops"] != nil || m["authentication_drops"] != nil || m["early_rekey_drops"] != nil || m["recent_rekeys"] != nil ||
+		string(m["write_accepted"]) != "2" || string(m["stage_schema"]) != "0" {
+		t.Fatalf("Community stage availability: %s, %v", raw, err)
+	}
+	if counts.validate(loadSettings{duration: time.Minute, windows: 2, rekey: time.Minute}) == nil {
+		t.Fatal("accepted missing server rekeys")
+	}
+	counts.Drops = map[string]uint64{"outbound_queue": 1}
+	if validateServerLoad(s, counts, false) == nil {
+		t.Fatal("accepted a server drop")
+	}
+	counts.Drops = nil
+	counts.Written--
+	if validateServerLoad(s, counts, false) == nil {
+		t.Fatal("accepted a server transport gap")
+	}
+}
+
+func TestServerLoadProfile(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	for _, network := range []string{"udp", "tcp"} {
+		body := loadClientProfile(pki, netip.MustParseAddrPort("127.0.0.1:12345"), network)
+		cfg, _, err := profile.Parse(strings.NewReader(body), profile.Options{})
+		if err != nil {
+			t.Fatalf("parse %s client profile: %v", network, err)
+		}
+		want := client.X509Name{Mode: client.X509CommonName, Value: testkit.TestServerName}
+		if len(cfg.Endpoints) != 1 || cfg.Endpoints[0].Network != network+"4" ||
+			cfg.Endpoints[0].VerifyX509Name != want || !cfg.DisableTimedRekey ||
+			strings.Contains(body, strings.TrimSpace(string(pki.Server.PrivateKey))) {
+			t.Fatalf("unexpected %s endpoint, identity or rekey policy", network)
+		}
+	}
+}
+
+func TestServerLoadLoopback(t *testing.T) {
+	out, err := os.CreateTemp(t.TempDir(), "load-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	settings := loadSettings{sessions: 2, network: "udp", workload: "mixed", duration: time.Second, windows: 1, batch: 4, pause: 20 * time.Millisecond}
+	runServerLoad(t, settings, "", out)
+	if _, err := out.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	var row serverLoadRow
+	if err := json.NewDecoder(out).Decode(&row); err != nil {
+		t.Fatal(err)
+	}
+	if row.Server.MinDelivered == 0 || row.Server.MinWritten == 0 || row.Client != "go" || row.Schema != 1 {
+		t.Fatalf("unexpected server report: %+v", row.Server)
+	}
+}

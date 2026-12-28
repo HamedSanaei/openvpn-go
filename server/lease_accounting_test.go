@@ -156,6 +156,7 @@ func TestSessionDualStackAccountingAcrossLeaseReuse(t *testing.T) {
 	if err := a.channel.Promote(1, a.nextGenerationKeys(t, conn), time.Now().Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
+	a.want.Rekeys++
 	check(a, sibling, bob)
 	exchange(a, "after-rekey")
 	disconnect(a)

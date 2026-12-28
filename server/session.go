@@ -69,6 +69,7 @@ type serverSession struct {
 	rxBytes              atomic.Uint64
 	txPackets            atomic.Uint64
 	txBytes              atomic.Uint64
+	rekeys               atomic.Uint64
 	invalidPayloadDrops  atomic.Uint64
 	sourceOwnershipDrops atomic.Uint64
 	authenticationDrops  atomic.Uint64
@@ -414,6 +415,7 @@ func (s *Server) runSession(ctx context.Context, packets tunnel.PacketConn, sess
 				fail(err)
 				continue
 			}
+			session.rekeys.Add(1)
 			session.mux.Expect(res.stream, data.NextKeyID(res.keyID))
 			active, pending = res.link, nil
 			watch(active)
