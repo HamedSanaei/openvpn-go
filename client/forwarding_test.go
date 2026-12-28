@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
@@ -32,6 +33,84 @@ func (c failingForwardConn) WritePacket(ctx context.Context, b []byte) error {
 		return c.write(ctx)
 	}
 	return c.PacketConn.WritePacket(ctx, b)
+}
+
+func TestSessionLossDuringBlockedDeviceIO(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cause   error
+		code    ErrorCode
+		disable bool
+	}{
+		{"disabled", io.EOF, CodeNetwork, true},
+		{"reconnect", net.ErrClosed, CodeNetwork, false},
+		{"timeout", context.DeadlineExceeded, CodeTimeout, false},
+		{"restart", tlscontrol.ErrPeerRestartSame, CodePeerRestart, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var peer transport.PacketConn
+				c := retryClient(t, fallbackEndpoints[:1], RetryPolicy{DisableReconnect: tc.disable, InitialBackoff: time.Millisecond},
+					testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+						local, remote := testkit.PacketPipe(1, 64)
+						peer = remote
+						t.Cleanup(func() { remote.Close() })
+						return local, nil
+					}))
+				c.config.PushUpdate = true
+				var done chan struct{}
+				c.handshakes[0] = func(_ context.Context, _ Endpoint, raw transport.PacketConn) (tunnel.PacketConn, error) {
+					done = make(chan struct{})
+					return expiringLink{updateTestLink{metadataLink{PacketConn: raw, done: done}, make(chan tunnel.Configuration)}, tc.cause}, nil
+				}
+				if err := c.Connect(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if err := peer.WritePacket(ctx, []byte{1}); err != nil {
+					t.Fatal(err)
+				}
+				// With no application traffic or buffer space, neither device
+				// operation can finish until the client cancels its context.
+				packet, app := testkit.PacketPipe(0, 64)
+				defer app.Close()
+				device := &observedTunnel{PacketConn: packet}
+				result := make(chan error, 1)
+				var rolledBack bool
+				go func() {
+					result <- c.RunConfigured(ctx, device, func(_ context.Context, gen TunnelGeneration) (func(), error) {
+						if gen.Reason == TunnelReconnect {
+							cancel()
+							return nil, nil
+						}
+						return func() { rolledBack = true }, nil
+					})
+				}()
+				synctest.Wait()
+				if device.starts.Load() != 2 {
+					t.Fatalf("device operations = %d", device.starts.Load())
+				}
+				close(done)
+				synctest.Wait()
+				if !rolledBack {
+					t.Fatal("session loss left the device workers blocked")
+				}
+				reports := c.CompletedGenerationReports(0)
+				if len(reports) != 1 || reports[0].Code != tc.code || reports[0].PacketsReceived != 0 {
+					t.Fatalf("first generation = %+v", reports)
+				}
+				if tc.disable {
+					assertCode(t, <-result, tc.code)
+				} else {
+					assertCode(t, <-result, CodeCanceled)
+					if c.Stats().Reconnects != 1 {
+						t.Fatal("did not reconnect")
+					}
+				}
+			})
+		})
+	}
 }
 
 func TestRunConfiguredStopsOnIndependentDeviceFailure(t *testing.T) {
