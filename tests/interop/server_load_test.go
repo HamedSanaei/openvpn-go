@@ -122,7 +122,7 @@ func serveLoadEcho(ctx context.Context, app transport.PacketConn, progress *fina
 	}
 }
 
-func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, progress *finalWindowProgress, onClose func(server.SessionSnapshot)) (*server.Server, uint16) {
+func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, progress *finalWindowProgress, onClose func(server.SessionSnapshot)) (*server.Server, uint16, func() error) {
 	t.Helper()
 	cfg := nativeServerConfig(t, pki)
 	cfg.Gateway, cfg.ClientIP = netip.MustParsePrefix("10.49.0.1/22"), netip.Addr{}
@@ -135,7 +135,7 @@ func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, addre
 		cfg.RekeyInterval = -1
 	}
 	cfg.OnSessionClosed = onClose
-	srv, port, app := startNativeTestServerAt(t, settings.network, address, cfg)
+	srv, port, app, wait := startNativeTestServerAt(t, settings.network, address, cfg)
 	done := make(chan error, 1)
 	go func() { done <- serveLoadEcho(t.Context(), app, progress) }()
 	t.Cleanup(func() {
@@ -148,7 +148,19 @@ func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, addre
 			t.Error("load echo did not stop")
 		}
 	})
-	return srv, port
+	return srv, port, wait
+}
+
+// Close reports transport cleanup only. Start carries a late listener error,
+// even when all traffic was already echoed and every session has retired.
+func stopLoadServer(srv *server.Server, wait func() error) error {
+	if err := srv.Close(); err != nil {
+		return err
+	}
+	if err := wait(); !errors.Is(err, server.ErrClosed) {
+		return fmt.Errorf("unexpected load server termination: %v", err)
+	}
+	return nil
 }
 
 func connectLoadPeers(t *testing.T, settings loadSettings, pki testkit.PKI, port uint16, peer string) []loadTunnel {
@@ -207,7 +219,7 @@ func serverLoadDriver(sample loadSample, community bool) (json.RawMessage, error
 func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.File) {
 	t.Helper()
 	pki := nativeLoadPKI(t, settings)
-	srv, port := startLoadServer(t, settings, pki, "127.0.0.1:0", nil, nil)
+	srv, port, _ := startLoadServer(t, settings, pki, "127.0.0.1:0", nil, nil)
 	tunnels := connectLoadPeers(t, settings, pki, port, peer)
 	initial := waitNativeSessions(t, srv, "all server load peers", func(sessions []server.SessionSnapshot) bool {
 		for _, s := range sessions {

@@ -82,7 +82,7 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	pki := testkit.NewPKIForDuration(t, planned+2*time.Hour)
 	finals := make(chan server.SessionSnapshot, settings.sessions)
 	progress := &finalWindowProgress{window: uint32(settings.windows), peers: make(map[netip.Addr][2]time.Time)}
-	srv, _ := startLoadServer(t, settings, pki, endpoint.String(), progress, func(s server.SessionSnapshot) {
+	srv, _, wait := startLoadServer(t, settings, pki, endpoint.String(), progress, func(s server.SessionSnapshot) {
 		select {
 		case finals <- s:
 		default: // A replacement is already fatal. Never block server shutdown.
@@ -144,7 +144,7 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 			"server_telemetry_schema": 2, "sequence": sequence,
 			"windows": settings.windows, "window_seconds": int(settings.duration / time.Second),
 			"warmup_seconds": int(settings.warmup / time.Second), "pause_us": int(settings.pause / time.Microsecond),
-			"profile_sha256": digest, "network": settings.network,
+			"profile_sha256": digest, "network": settings.network, "echo_addr": serverLoadEcho.String(),
 			"go_version": runtime.Version(), "goarch": runtime.GOARCH, "gomaxprocs": runtime.GOMAXPROCS(0),
 			"sessions": settings.sessions, "rekey_seconds": int(settings.rekey / time.Second),
 			"started_at": last.UTC(), "finished_at": now.UTC(), "final": final, "server": counts,
@@ -200,6 +200,9 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	})
 	if !progress.complete(closed, required) {
 		t.Fatal("insufficient per-peer traffic in final driver window")
+	}
+	if err := stopLoadServer(srv, wait); err != nil {
+		t.Fatal(err)
 	}
 	emit(closed, true)
 }

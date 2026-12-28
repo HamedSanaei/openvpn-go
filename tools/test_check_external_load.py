@@ -263,7 +263,7 @@ class ExternalLoadGateTest(unittest.TestCase):
     def go_server_case(self, warmup=1):
         self.write_case(sent=1000, received=1000)
         self.rewrite_json("metrics.jsonl.environment.json", drop_schema=1, stage_schema=1, sessions=2,
-                          warmup_seconds=warmup)
+                          warmup_seconds=warmup, echo_addr="10.49.0.1:26619")
         fields = stage_fields(1000, 1000)
         fields.update(drop_schema=1, drop_resets=0, sessions=2, connections=2, warmup_seconds=warmup,
                       min_tunnel_echoes=500, max_tunnel_echoes=500, **dict.fromkeys(DROP_FIELDS, 0))
@@ -285,7 +285,7 @@ class ExternalLoadGateTest(unittest.TestCase):
         for i in range(1, 5):
             end = start + dt.timedelta(seconds=3 if i < 4 else 60)
             samples.append(dict(server_telemetry_schema=2, profile_sha256=SOURCE["profile_sha256"],
-                                network="udp", sequence=i, sessions=2, windows=3, window_seconds=3,
+                                network="udp", echo_addr="10.49.0.1:26619", sequence=i, sessions=2, windows=3, window_seconds=3,
                                 rekey_seconds=3, warmup_seconds=warmup, pause_us=0, final=i == 4,
                                 started_at=iso(start), finished_at=iso(end), cpu_seconds=1.0, fds=5,
                                 goroutines=5, gomaxprocs=2, heap_bytes=256, rss_bytes=512,
@@ -312,6 +312,17 @@ class ExternalLoadGateTest(unittest.TestCase):
         with self.assertRaisesRegex(check_external_load.InvalidEvidence, "warmup"):
             self.check_go_server(samples)
 
+    def test_go_server_allows_different_busiest_peers_and_server_only_rekey(self):
+        samples = self.go_server_case()
+        for sample in samples:
+            sample["server"].update(min_peer_delivered=400, max_peer_delivered=600,
+                                    min_peer_writes=400, max_peer_writes=600)
+        self.assertEqual(self.check_go_server(samples)["status"], "PASS_SHORT")
+        self.rewrite_json("metrics.jsonl.environment.json", rekey_seconds=3)
+        self.rewrite_rows(lambda row: row.update(rekey_seconds=3))
+        with self.assertRaisesRegex(check_external_load.InvalidEvidence, "server-only"):
+            self.check_go_server(samples)
+
     def test_go_server_rejects_incomplete_or_unrelated_evidence(self):
         for change in (
             lambda s: s.pop(), lambda s: s.pop(1), lambda s: s[1].update(final=True),
@@ -320,6 +331,13 @@ class ExternalLoadGateTest(unittest.TestCase):
             lambda s: s[1]["server"]["drops"].pop("udp_queue_full"),
             lambda s: s[1]["server"]["drops"].update(udp_queue_shutdown=1),
             lambda s: s[-1]["total"].update(min_peer_rekeys=0),
+            lambda s: s[1]["server"].update(min_peer_rekeys=0),
+            lambda s: s[-1]["total"].update(min_peer_delivered=1, max_peer_delivered=3999),
+            lambda s: s[-1]["total"].update(min_peer_delivered=1, max_peer_delivered=3999,
+                                            min_peer_writes=1, max_peer_writes=3999),
+            lambda s: self.rewrite_json("run.json", started_at=iso(BASE + dt.timedelta(seconds=10))),
+            lambda s: self.rewrite_json("metrics.jsonl.environment.json", echo_addr="10.77.0.1:26619"),
+            lambda s: s[0].update(echo_addr="10.77.0.1:26619"),
             lambda s: s[1]["server"].update(max_peer_delivered=700),
             lambda s: s[-1]["total"].update(authenticated_bytes=1),
             lambda s: (s[0]["server"].update(written_bytes=0), s[-1]["total"].update(written_bytes=192000)),

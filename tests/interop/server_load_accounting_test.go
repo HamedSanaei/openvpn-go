@@ -4,6 +4,8 @@ package interop_test
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"strings"
@@ -191,6 +193,38 @@ func TestServerLoadProfile(t *testing.T) {
 			strings.Contains(body, strings.TrimSpace(string(pki.Server.PrivateKey))) {
 			t.Fatalf("unexpected %s endpoint, identity or rekey policy", network)
 		}
+	}
+}
+
+type failingLoadSocket struct {
+	net.PacketConn
+	failure error
+}
+
+func (s failingLoadSocket) ReadFrom([]byte) (int, net.Addr, error) {
+	return 0, nil, s.failure
+}
+
+func TestServerLoadRejectsListenerFailure(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	failure := errors.New("load socket read failed")
+	srv, err := server.NewUDP(nativeServerConfig(t, testkit.NewPKI(t)), failingLoadSocket{socket, failure})
+	if err != nil {
+		t.Fatal(err)
+	}
+	device, app := testkit.PacketPipe(1, 1500)
+	defer app.Close()
+	defer device.Close()
+	terminal := srv.Start(t.Context(), device)
+	if !errors.Is(terminal, failure) {
+		t.Fatalf("Start = %v, want listener error", terminal)
+	}
+	if err := stopLoadServer(srv, func() error { return terminal }); err == nil {
+		t.Fatal("successful transport cleanup hid the listener failure")
 	}
 }
 

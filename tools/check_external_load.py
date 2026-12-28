@@ -847,14 +847,28 @@ def check_server_counts(counters: dict, sessions: int, *, final: bool = False) -
         raise InvalidEvidence("inconsistent per-peer server rekeys")
 
 
-def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: dict) -> dict:
+def check_peer_bounds(intervals: list[tuple[int, int]], minimum: int, maximum: int | None = None) -> None:
+    # The busiest peer can change each interval. Even so, the peer with
+    # the smallest count in one interval cannot exceed all other maxima.
+    low = sum(pair[0] for pair in intervals)
+    high = sum(pair[1] for pair in intervals)
+    spread = max(b - a for a, b in intervals)
+    if not low <= minimum <= high - spread or (maximum is not None and not low + spread <= maximum <= high):
+        raise InvalidEvidence("per-peer totals contradict interval bounds")
+
+
+def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: dict, manifest: dict) -> dict:
     sessions = settings["sessions"]
     if sessions < 2 or settings["stage_schema"] != 1 or settings["drop_schema"] != 1:
         raise InvalidEvidence("Go server comparison requires multiple peers and full client counters")
+    if settings["rekey_seconds"] != 0:
+        raise InvalidEvidence("Go server comparison requires server-only timed rekeys")
     driver = rows
     if settings["warmup_seconds"]:
         warmup = read_object(directory / "metrics.jsonl.warmup.json", "warmup")
         validate_rows([warmup], settings, warmup=True)
+        if timestamp(warmup, "started_at") < timestamp(manifest, "started_at"):
+            raise InvalidEvidence("run manifest does not cover warmup")
         if timestamp(warmup, "finished_at") > timestamp(rows[0], "started_at"):
             raise InvalidEvidence("warmup overlaps measured traffic")
         driver = [warmup, *rows]
@@ -878,7 +892,8 @@ def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: 
         if (count(sample, "server_telemetry_schema") != 2 or count(sample, "sequence") != index
                 or sample.get("final") is not final or ("total" in sample) != final):
             raise InvalidEvidence("incomplete or unordered Go server telemetry")
-        if (sample.get("network") != settings["network"] or sample.get("profile_sha256") != settings["source"]["profile_sha256"]
+        if (sample.get("network") != settings["network"] or sample.get("echo_addr") != settings["echo_addr"]
+                or sample.get("profile_sha256") != settings["source"]["profile_sha256"]
                 or count(sample, "rekey_seconds") != rekey
                 or any(count(sample, k) != settings[k] for k in ("sessions", "windows", "window_seconds", "warmup_seconds", "pause_us"))):
             raise InvalidEvidence("server profile or workload mismatch")
@@ -913,6 +928,17 @@ def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: 
     if not (sums["authenticated_to_tunnel"] == sums["transport_writes"] == packets
             and sums["authenticated_bytes"] == sums["written_bytes"] == size):
         raise InvalidEvidence("server and driver packet or byte totals differ")
+    bounds = (total["min_peer_delivered"], total["max_peer_delivered"])
+    if bounds != (total["min_peer_writes"], total["max_peer_writes"]):
+        raise InvalidEvidence("per-peer server delivery and write bounds differ")
+    check_peer_bounds([(row["min_tunnel_echoes"], row["max_tunnel_echoes"]) for row in driver], *bounds)
+    deltas = [sample["server"] for sample in samples]
+    for field in ("delivered", "writes"):
+        check_peer_bounds([(d["min_peer_" + field], d["max_peer_" + field]) for d in deltas], *bounds)
+    # Only the minimum is recorded for rekeys. Bound the maximum by
+    # assigning every other peer its minimum.
+    check_peer_bounds([(d["min_peer_rekeys"], d["rekeys"] - (sessions - 1) * d["min_peer_rekeys"])
+                       for d in deltas], total["min_peer_rekeys"])
     if rekey and settings["windows"] * settings["window_seconds"] >= 2 * rekey and not total["min_peer_rekeys"]:
         raise InvalidEvidence("missing per-peer server rekey")
     return {"kind": "go-server", "samples": len(samples), "rekey_seconds": rekey, "cpu_seconds": cpu,
@@ -944,7 +970,7 @@ def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None,
         peer = validate_monitor(monitor_path, rows, settings)
         note = "Peer counter deltas are approximate sampled bounds. Adjacent windows may share boundary samples."
     else:
-        peer = validate_go_server(server_path, directory, rows, settings)
+        peer = validate_go_server(server_path, directory, rows, settings, manifest)
         max_loss_ppm = 0
         aggregate["stage_evidence"]["attribution"] = "reconciled"
         note = "Go server totals include warmup. Driver aggregates cover measured windows only."
