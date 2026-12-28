@@ -343,6 +343,7 @@ class ExternalLoadGateTest(unittest.TestCase):
             lambda s: (s[0]["server"].update(written_bytes=0), s[-1]["total"].update(written_bytes=192000)),
             lambda s: self.rewrite_rows(lambda row: row.update(session_write_successes=999)),
             lambda s: self.rewrite_rows(lambda row: row.update(connections=3)),
+            lambda s: self.rewrite_rows(lambda row: row.update(min_tunnel_echoes=400, max_tunnel_echoes=650)),
         ):
             samples = self.go_server_case()
             change(samples)

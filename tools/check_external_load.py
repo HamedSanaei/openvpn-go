@@ -249,6 +249,11 @@ def validate_cleanup(path: Path) -> dict:
     return cleanup
 
 
+def possible_bounds(low: int, high: int, total: int, sessions: int) -> bool:
+    # At least one peer must attain each reported extreme.
+    return low <= high and low * (sessions - 1) + high <= total <= high * (sessions - 1) + low
+
+
 def validate_rows(rows: list[dict], settings: dict, *, warmup: bool = False) -> tuple[list[dict], dict]:
     duration = settings["warmup_seconds" if warmup else "window_seconds"]
     if len(rows) != (1 if warmup else settings["windows"]):
@@ -311,12 +316,8 @@ def validate_rows(rows: list[dict], settings: dict, *, warmup: bool = False) -> 
             raise InvalidEvidence("failed or silent tunnels invalidate the run")
         minimum = count(row, "min_tunnel_echoes")
         maximum = count(row, "max_tunnel_echoes")
-        if minimum < 1 or maximum < minimum:
+        if minimum < 1 or not possible_bounds(minimum, maximum, received, settings["sessions"]):
             raise InvalidEvidence("invalid per-tunnel echo accounting")
-        if not minimum * settings["sessions"] <= received <= maximum * settings["sessions"]:
-            raise InvalidEvidence("per-tunnel echo bounds do not contain received replies")
-        if minimum > received or maximum > received:
-            raise InvalidEvidence("per-tunnel echo bound exceeds received replies")
         for key in ("heap_bytes", "stack_bytes", "rss_bytes", "driver_allocations", "driver_allocated_bytes",
                     "gc_cycles", "gc_pause_ns", "queue_drops", "queue_high_water", "kernel_udp_input_errors",
                     "kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors"):
@@ -841,7 +842,7 @@ def check_server_counts(counters: dict, sessions: int, *, final: bool = False) -
         low = count(counters, "min_peer_" + suffix)
         high = count(counters, "max_peer_" + suffix)
         packets = count(counters, stage)
-        if low > high or (final and not low) or not low * (sessions - 1) + high <= packets <= high * (sessions - 1) + low:
+        if (final and not low) or not possible_bounds(low, high, packets, sessions):
             raise InvalidEvidence("inconsistent per-peer server packet bounds")
     if count(counters, "min_peer_rekeys") * sessions > count(counters, "rekeys"):
         raise InvalidEvidence("inconsistent per-peer server rekeys")
