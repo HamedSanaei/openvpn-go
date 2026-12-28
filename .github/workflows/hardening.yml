@@ -44,19 +44,20 @@ jobs:
           mkdir -p evidence
           "$OPENVPN3_INTEROP_BIN" --version > evidence/openvpn3-version.txt
           "$OPENVPN_INTEROP_BIN" --version > evidence/server-version.txt
+          sha256sum "$OPENVPN_INTEROP_BIN" "$OPENVPN3_INTEROP_BIN" > evidence/peers.sha256
           report="$RUNNER_TEMP/openvpn3-comparison.json"
           sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
             OPENVPN_INTEROP_BIN="$OPENVPN_INTEROP_BIN" OPENVPN3_INTEROP_BIN="$OPENVPN3_INTEROP_BIN" \
             OPENVPN3_INTEROP_SHA256="$OPENVPN3_INTEROP_SHA256" OPENVPN3_COMPARISON_JSON="$report" \
-            unshare --net --mount bash -c 'ip link set lo up && exec go test -race -count=1 -timeout 3m -v -run "^(TestOpenVPN3Differential|TestDNSCapabilitiesOpenVPN3)$" ./tests/interop' \
-            | tee evidence/openvpn3-tests.txt
+            unshare --net --mount bash -c 'ip link set lo up && exec go test -race -count=1 -timeout 3m -json -run "^(TestOpenVPN3Differential|TestDNSCapabilitiesOpenVPN3)$" ./tests/interop' \
+            | tee evidence/openvpn3-tests.jsonl
+          python3 tools/check_interop.py core evidence/openvpn3-tests.jsonl
       - name: Collect comparison on pass or failure
         if: always()
         run: |
           report="$RUNNER_TEMP/openvpn3-comparison.json"
-          if sudo test -f "$report"; then
-            sudo cat "$report" > evidence/openvpn3-comparison.json
-          fi
+          sudo test -s "$report"
+          sudo cat "$report" > evidence/openvpn3-comparison.json
       - name: Measure the same userspace workload on all three clients
         run: |
           set -o pipefail
@@ -64,8 +65,9 @@ jobs:
           sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
             OPENVPN_INTEROP_BIN="$OPENVPN_INTEROP_BIN" OPENVPN3_INTEROP_BIN="$OPENVPN3_INTEROP_BIN" \
             OPENVPN3_INTEROP_SHA256="$OPENVPN3_INTEROP_SHA256" OPENVPN_GO_BENCH_BIN="$RUNNER_TEMP/ovpn-go-bench" \
-            unshare --net --mount sh -c 'ip link set lo up && exec go test -count=1 -v -timeout 3m -run "^TestComparativeBenchmark$" ./tests/interop' \
-            | tee evidence/comparative-benchmark.txt
+            unshare --net --mount sh -c 'ip link set lo up && exec go test -count=1 -json -timeout 3m -run "^TestComparativeBenchmark$" ./tests/interop' \
+            | tee evidence/comparative-benchmark.jsonl
+          python3 tools/check_interop.py benchmark evidence/comparative-benchmark.jsonl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -97,11 +99,15 @@ jobs:
           go mod download
           mkdir -p evidence
           "$XRAY_INTEROP_BIN" version > evidence/xray.txt
+          "$OPENVPN_INTEROP_BIN" --version > evidence/server-version.txt
+          sha256sum "$OPENVPN_INTEROP_BIN" "$XRAY_INTEROP_BIN" > evidence/peers.sha256
           sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
             OPENVPN_INTEROP_BIN="$OPENVPN_INTEROP_BIN" XRAY_INTEROP_BIN="$XRAY_INTEROP_BIN" \
             unshare --net --mount sh -c 'ip link set lo up && exec go test -race -json -count=1 -timeout 3m -run "^TestXrayEgressOpenVPN26$" ./tests/interop' \
             | tee evidence/xray-interop.jsonl
+          python3 tools/check_interop.py xray evidence/xray-interop.jsonl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
           name: xray-interop
           path: evidence/
@@ -109,7 +115,7 @@ jobs:
   interop:
     name: Interop OpenVPN ${{ matrix.version }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -127,20 +133,40 @@ jobs:
       - name: Build signed and checksum-pinned test peer
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libssl-dev libcap-ng-dev liblz4-dev liblzo2-dev
+          sudo apt-get install -y build-essential pkg-config libssl-dev libcap-ng-dev liblz4-dev liblzo2-dev iproute2
           peer="$(bash tests/interop/build-peer.sh "$OPENVPN_INTEROP_VERSION" "$RUNNER_TEMP/openvpn")"
           echo "OPENVPN_INTEROP_BIN=$peer" >> "$GITHUB_ENV"
-      - name: Test in an isolated network namespace
+      - name: Test in private network and mount namespaces
         run: |
           go mod download
           mkdir -p evidence
           go version > evidence/toolchain.txt
           "$OPENVPN_INTEROP_BIN" --version > evidence/openvpn.txt
+          sha256sum "$OPENVPN_INTEROP_BIN" > evidence/peers.sha256
           sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
             OPENVPN_INTEROP_BIN="$OPENVPN_INTEROP_BIN" OPENVPN_INTEROP_VERSION="$OPENVPN_INTEROP_VERSION" \
-            unshare --net sh -c 'ip link set lo up && exec go test -race -json -count=1 -timeout 5m ./tests/interop' \
+            unshare --net --mount --propagation private bash -ec '
+              mount -t tmpfs tmpfs /run
+              mkdir -p /run/netns
+              ip link set lo up
+              case "$OPENVPN_INTEROP_VERSION" in
+                2.6.23|2.7.9) export OPENVPN_ADAPTER_TEST=1 ;;
+              esac
+              exec go test -race -json -count=1 -timeout 10m ./tests/interop' \
             | tee evidence/interop.jsonl
+          python3 tools/check_interop.py "$OPENVPN_INTEROP_VERSION" evidence/interop.jsonl
+      - name: Check the real Linux TUN device
+        if: matrix.version == '2.6.23' || matrix.version == '2.7.9'
+        run: |
+          sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
+            unshare --net --mount --propagation private bash -ec '
+              ip link set lo up
+              export OPENVPN_TUN_TEST=1
+              exec go test -race -json -count=1 -timeout 1m -run "^TestLinuxTUNPacketConn$" ./integrations/tun' \
+            | tee evidence/tun.jsonl
+          python3 tools/check_interop.py tun evidence/tun.jsonl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
         with:
           name: interop-${{ matrix.version }}
           path: evidence/
@@ -176,10 +202,12 @@ jobs:
           version_status=0
           "$OPENVPN_LEGACY_BIN" --version > evidence/openvpn.txt || version_status=$?
           test "$version_status" -le 1
+          sha256sum "$OPENVPN_LEGACY_BIN" > evidence/peers.sha256
           sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
             OPENVPN_LEGACY_BIN="$OPENVPN_LEGACY_BIN" OPENVPN_LEGACY_VERSION="$OPENVPN_LEGACY_VERSION" \
             unshare --net sh -c 'ip link set lo up && exec go test -race -json -count=1 -timeout 5m -run "^TestLegacyCommunityAEADPolicy$|^TestLegacyInteractiveAuthentication$" ./tests/interop' \
             | tee evidence/legacy.jsonl
+          python3 tools/check_interop.py "$OPENVPN_LEGACY_VERSION" evidence/legacy.jsonl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -231,6 +259,8 @@ jobs:
           python3 tools/release_audit.py --check docs/sbom.spdx.json
           cp docs/sbom.spdx.json evidence/
           go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -show verbose ./... | tee evidence/govulncheck.txt
+      - name: Test peer evidence checks
+        run: python3 -m unittest discover -s tools -p test_check_interop.py
       - name: Exercise cancellation and shutdown under race detection
         run: go test -race -count=20 -timeout 5m ./client ./transport ./internal/session | tee evidence/race.txt
       - name: Verify benchmark budgets

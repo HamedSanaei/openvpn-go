@@ -67,8 +67,8 @@ jobs:
         with:
           name: beta-${{ matrix.target.os }}-${{ matrix.target.arch }}
           path: |
-            dist/*.tar.gz
-            dist/*.sha256
+            ${{ steps.package.outputs.path }}
+            ${{ steps.package.outputs.path }}.sha256
           if-no-files-found: error
 
   candidate:
@@ -108,6 +108,7 @@ jobs:
           done
           sha256sum sbom.spdx.json >> SHA256SUMS
           rm -- ./*.tar.gz.sha256
+          python3 ../tools/check_release_files.py .
           printf 'Commit `%s`\n\nManifest SHA-256 `%s`\n' "$GITHUB_SHA" \
             "$(sha256sum SHA256SUMS | cut -d ' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -142,7 +143,7 @@ jobs:
           SECURITY_REVIEWER_ID: ${{ vars.BETA_SECURITY_REVIEWER_ID }}
           PROVENANCE_REVIEWER_ID: ${{ vars.BETA_PROVENANCE_REVIEWER_ID }}
         run: |
-          (cd dist && sha256sum --check --strict SHA256SUMS)
+          python3 tools/check_release_files.py dist
           gh api "repos/$GITHUB_REPOSITORY/environments/beta-release" > "$RUNNER_TEMP/beta-environment.json"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/3/comments?per_page=100" > "$RUNNER_TEMP/beta-reviews.json"
           python3 tools/release_approvals.py "$RUNNER_TEMP/beta-environment.json" \
@@ -150,5 +151,7 @@ jobs:
       - name: Publish the prerelease
         shell: bash
         run: |
-          gh release create v0.1.0-beta dist/*.tar.gz dist/sbom.spdx.json dist/SHA256SUMS dist/RELEASE_APPROVALS.json \
+          gh release create v0.1.0-beta \
+            dist/openvpn-go-v0.1.0-beta-{darwin-arm64,linux-amd64,linux-arm64,windows-amd64}.tar.gz \
+            dist/sbom.spdx.json dist/SHA256SUMS dist/RELEASE_APPROVALS.json \
             --verify-tag --prerelease --title 'v0.1.0-beta' --notes-file CHANGELOG.md
