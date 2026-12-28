@@ -65,7 +65,10 @@ source commit, compares the archives' SHA-256 sums and checks that each
 packaged SBOM matches the standalone copy. That job uploads
 `verified-beta-candidate` and records the SHA-256 of its `SHA256SUMS`
 manifest in the run summary. The manifest covers the four archives and
-the standalone SBOM. The Go toolchain's patent notice ships with the
+the standalone SBOM. Before upload and again after download the workflow
+rejects extra, missing or changed files and any mismatch with the canonical
+manifest. Run `python3 tools/check_release_files.py dist` with Python 3.11 or
+newer on the extracted candidate to repeat that check. The Go toolchain's patent notice ships with the
 other license notices.
 [Release workflow](../.github/workflows/release.yml)
 

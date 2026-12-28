@@ -1,6 +1,10 @@
 import copy
+import hashlib
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
+from check_release_files import check_candidate
 from release_approvals import check_approvals
 
 
@@ -27,6 +31,38 @@ def comment(role, sequence=1, decision="approve", commit=COMMIT, manifest=MANIFE
         "updated_at": date,
         "html_url": f"https://example.test/issue#comment-{sequence}",
     }
+
+
+class ReleaseFilesTest(unittest.TestCase):
+    def test_exact_reviewed_files(self):
+        with TemporaryDirectory() as name:
+            root = Path(name)
+            assets = [f"openvpn-go-v0.1.0-beta-{target}.tar.gz" for target in
+                      ("darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64")]
+            assets.append("sbom.spdx.json")
+            for item in assets:
+                (root / item).write_bytes(item.encode())
+            lines = [f"{hashlib.sha256(item.encode()).hexdigest()}  {item}\n" for item in assets]
+            manifest = root / "SHA256SUMS"
+            manifest.write_bytes("".join(lines).encode())
+            check_candidate(root)
+            extra = root / "unexpected.tar.gz"
+            extra.touch()
+            with self.assertRaises(ValueError):
+                check_candidate(root)
+            extra.unlink()
+            for bad in (lines[:-1], lines[1:], lines + lines[:1], lines[::-1]):
+                manifest.write_bytes("".join(bad).encode())
+                with self.assertRaises(ValueError):
+                    check_candidate(root)
+            candidate = root / assets[0]
+            manifest.write_bytes("".join(lines).encode())
+            candidate.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                check_candidate(root)
+            candidate.unlink()
+            with self.assertRaises(ValueError):
+                check_candidate(root)
 
 
 class ReleaseApprovalTest(unittest.TestCase):
