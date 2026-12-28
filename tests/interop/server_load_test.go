@@ -98,7 +98,7 @@ func (b serverLoadBaseline) delta(end serverLoadBaseline) (serverLoadCounters, e
 
 // Only reflect the synthetic workload, through the borrowed packet pipe.
 // Swapping both IP addresses and ports preserves IPv4 and UDP checksums.
-func serveLoadEcho(ctx context.Context, app transport.PacketConn) error {
+func serveLoadEcho(ctx context.Context, app transport.PacketConn, progress *finalWindowProgress) error {
 	var buf [transport.DefaultPacketSize]byte
 	for {
 		n, err := app.ReadPacket(ctx, buf[:])
@@ -111,13 +111,16 @@ func serveLoadEcho(ctx context.Context, app transport.PacketConn) error {
 			binary.BigEndian.Uint16(buf[20:22]) != 26618 || binary.BigEndian.Uint16(buf[22:24]) != serverLoadEcho.Port() {
 			return errors.New("unexpected inner packet at load echo service")
 		}
+		if progress != nil && binary.BigEndian.Uint32(buf[28:32]) == progress.window {
+			progress.observe(netip.AddrFrom4([4]byte(buf[12:16])), time.Now())
+		}
 		if err := app.WritePacket(ctx, loadReplyForRequest(buf[:n])); err != nil {
 			return err
 		}
 	}
 }
 
-func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, onClose func(server.SessionSnapshot)) (*server.Server, uint16) {
+func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, progress *finalWindowProgress, onClose func(server.SessionSnapshot)) (*server.Server, uint16) {
 	t.Helper()
 	cfg := nativeServerConfig(t, pki)
 	cfg.Gateway, cfg.ClientIP = netip.MustParsePrefix("10.49.0.1/22"), netip.Addr{}
@@ -132,7 +135,7 @@ func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, addre
 	cfg.OnSessionClosed = onClose
 	srv, port, app := startNativeTestServerAt(t, settings.network, address, cfg)
 	done := make(chan error, 1)
-	go func() { done <- serveLoadEcho(t.Context(), app) }()
+	go func() { done <- serveLoadEcho(t.Context(), app, progress) }()
 	t.Cleanup(func() {
 		select {
 		case err := <-done:
@@ -202,7 +205,7 @@ func serverLoadDriver(sample loadSample, community bool) (json.RawMessage, error
 func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.File) {
 	t.Helper()
 	pki := nativeLoadPKI(t, settings)
-	srv, port := startLoadServer(t, settings, pki, "127.0.0.1:0", nil)
+	srv, port := startLoadServer(t, settings, pki, "127.0.0.1:0", nil, nil)
 	tunnels := connectLoadPeers(t, settings, pki, port, peer)
 	initial := waitNativeSessions(t, srv, "all server load peers", func(sessions []server.SessionSnapshot) bool {
 		for _, s := range sessions {
@@ -272,8 +275,13 @@ func validateServerLoad(s loadSample, c serverLoadCounters, goClient bool) error
 		return errors.New("silent peer, unavailable resources, driver failure or packet accounting gap")
 	}
 	if goClient && (s.SessionWriteSuccesses != s.Sent || s.DeliveredToApplication != s.Received ||
-		s.Connections != uint64(s.Sessions) || s.QueueDrops != 0 || s.DropResets != 0 || s.StageResets != 0) {
-		return errors.New("Go client stage mismatch, reconnect or queue drop")
+		s.Connections != uint64(s.Sessions) || s.DropSchema != 1 || s.StageSchema != 1 ||
+		s.QueueDrops != 0 || s.DropResets != 0 || s.StageResets != 0 ||
+		s.EarlyRekeyDrops != 0 || s.PacketDrops != 0 || s.InvalidPayloadDrops != 0 || s.OversizedPayloadDrops != 0 ||
+		s.IPv6PolicyDrops != 0 || s.FragmentRejectedDrops != 0 || s.FragmentExpiredDrops != 0 || s.FragmentOverflowDrops != 0 ||
+		s.ControlLaneOverflow != 0 || s.TransportShortBuffer != 0 || s.TransportOversize != 0 || s.TransportEmpty != 0 ||
+		s.MalformedHeader != 0 || s.UnexpectedDataFormat != 0) {
+		return errors.New("Go client stage mismatch, reconnect or drop")
 	}
 	return c.validate(loadSettings{})
 }

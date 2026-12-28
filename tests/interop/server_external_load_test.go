@@ -11,6 +11,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,6 +27,39 @@ func loadClientProfile(pki testkit.PKI, endpoint netip.AddrPort, network string)
 		endpoint.Addr(), endpoint.Port(), network, testkit.TestServerName) + profilePKI(pki)
 }
 
+// A UDP session can outlive its driver by a full idle timeout. Require
+// traffic from each authenticated lease throughout the last driver window.
+// Only the separate server role tracks timestamps, bounded by the lease pool.
+type finalWindowProgress struct {
+	window uint32
+	mu     sync.Mutex
+	peers  map[netip.Addr][2]time.Time
+}
+
+func (p *finalWindowProgress) observe(peer netip.Addr, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	span := p.peers[peer]
+	if span[0].IsZero() {
+		span[0] = now
+	}
+	span[1] = now
+	p.peers[peer] = span
+}
+
+func (p *finalWindowProgress) complete(peers []server.SessionSnapshot, duration time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	required := duration - min(time.Second, duration/4)
+	for _, peer := range peers {
+		span := p.peers[peer.IPv4]
+		if span[1].Sub(span[0]) < required {
+			return false
+		}
+	}
+	return len(peers) > 0 && len(p.peers) == len(peers)
+}
+
 func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	t.Helper()
 	endpoint, err := netip.ParseAddrPort(os.Getenv("OPENVPN_SERVER_LOAD_LISTEN"))
@@ -35,7 +69,8 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	planned := settings.warmup + settings.duration*time.Duration(settings.windows)
 	pki := testkit.NewPKIForDuration(t, planned+2*time.Hour)
 	finals := make(chan server.SessionSnapshot, settings.sessions)
-	srv, _ := startLoadServer(t, settings, pki, endpoint.String(), func(s server.SessionSnapshot) {
+	progress := &finalWindowProgress{window: uint32(settings.windows), peers: make(map[netip.Addr][2]time.Time)}
+	srv, _ := startLoadServer(t, settings, pki, endpoint.String(), progress, func(s server.SessionSnapshot) {
 		select {
 		case finals <- s:
 		default: // A replacement is already fatal. Never block server shutdown.
@@ -135,6 +170,9 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	slices.SortFunc(closed, func(a, b server.SessionSnapshot) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
+	if !progress.complete(closed, settings.duration) {
+		t.Fatal("insufficient per-peer traffic in final driver window")
+	}
 	emit(closed, true)
 	total, err := first.delta(baseline)
 	if err != nil {

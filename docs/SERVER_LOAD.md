@@ -140,6 +140,10 @@ The separate-host recipe covers Go clients. Community runs above share a host.
   transport and matched reply counts, inner byte totals and successful rekeys
   on every peer when measurement spans at least two configured intervals.
   The server-only test checks aggregate forwarding through final snapshots.
+  Each peer must send final-window traffic spanning the configured interval
+  less a tolerance of one second or a quarter of the interval, whichever
+  is smaller. The server cannot attest to driver receipt. Require a matching
+  completed driver report even when the server test passes.
   Review the full time series for stalled rekeys and fairness.
 * Compare repeated runs at identical peer versions and hashes, workload,
   rekey policy, Go build flags, host topology, CPU affinity and frequency,

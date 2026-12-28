@@ -62,6 +62,13 @@ func TestServerLoadStageAccounting(t *testing.T) {
 	if err := validateServerLoad(s, counts, true); err != nil {
 		t.Fatal(err)
 	}
+	for _, field := range []*uint64{&s.EarlyRekeyDrops, &s.ControlLaneOverflow, &s.InvalidPayloadDrops, &s.TransportOversize, &s.FragmentExpiredDrops} {
+		*field = 1
+		if validateServerLoad(s, counts, true) == nil {
+			t.Fatal("matched echoes concealed a client drop")
+		}
+		*field = 0
+	}
 	s.SessionWriteSuccesses--
 	if validateServerLoad(s, counts, true) == nil {
 		t.Fatal("accepted a client write gap")
@@ -87,6 +94,23 @@ func TestServerLoadStageAccounting(t *testing.T) {
 	counts.Written--
 	if validateServerLoad(s, counts, false) == nil {
 		t.Fatal("accepted a server transport gap")
+	}
+}
+
+func TestServerLoadEarlyDriverExit(t *testing.T) {
+	now := time.Unix(100, 0)
+	peers := []server.SessionSnapshot{{IPv4: netip.MustParseAddr("10.49.0.2"), EndedAt: now.Add(time.Minute)}, {IPv4: netip.MustParseAddr("10.49.0.3"), EndedAt: now.Add(time.Minute)}}
+	progress := finalWindowProgress{peers: make(map[netip.Addr][2]time.Time)}
+	for _, peer := range peers {
+		progress.observe(peer.IPv4, now)
+	}
+	progress.observe(peers[0].IPv4, now.Add(3*time.Second))
+	if progress.complete(peers, 3*time.Second) {
+		t.Fatal("delayed session close hid an early exit")
+	}
+	progress.observe(peers[1].IPv4, now.Add(2900*time.Millisecond))
+	if !progress.complete(peers, 3*time.Second) {
+		t.Fatal("full window rejected")
 	}
 }
 
