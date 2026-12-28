@@ -37,22 +37,22 @@ func (c failingForwardConn) WritePacket(ctx context.Context, b []byte) error {
 
 func TestSessionLossDuringBlockedDeviceIO(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		cause   error
-		code    ErrorCode
-		disable bool
+		name  string
+		cause error
+		code  ErrorCode
+		next  int
 	}{
-		{"disabled", io.EOF, CodeNetwork, true},
-		{"reconnect", net.ErrClosed, CodeNetwork, false},
-		{"timeout", context.DeadlineExceeded, CodeTimeout, false},
-		{"restart", tlscontrol.ErrPeerRestartSame, CodePeerRestart, false},
+		{"disabled", io.EOF, CodeNetwork, -1},
+		{"reconnect", net.ErrClosed, CodeNetwork, 1},
+		{"timeout", context.DeadlineExceeded, CodeTimeout, 1},
+		{"restart", tlscontrol.ErrPeerRestartSame, CodePeerRestart, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				var peer transport.PacketConn
-				c := retryClient(t, fallbackEndpoints[:1], RetryPolicy{DisableReconnect: tc.disable, InitialBackoff: time.Millisecond},
+				c := retryClient(t, fallbackEndpoints[:2], RetryPolicy{DisableReconnect: tc.next < 0, InitialBackoff: time.Millisecond},
 					testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
 						local, remote := testkit.PacketPipe(1, 64)
 						peer = remote
@@ -65,6 +65,7 @@ func TestSessionLossDuringBlockedDeviceIO(t *testing.T) {
 					done = make(chan struct{})
 					return expiringLink{updateTestLink{metadataLink{PacketConn: raw, done: done}, make(chan tunnel.Configuration)}, tc.cause}, nil
 				}
+				c.handshakes[1] = c.handshakes[0]
 				if err := c.Connect(ctx); err != nil {
 					t.Fatal(err)
 				}
@@ -81,6 +82,9 @@ func TestSessionLossDuringBlockedDeviceIO(t *testing.T) {
 				go func() {
 					result <- c.RunConfigured(ctx, device, func(_ context.Context, gen TunnelGeneration) (func(), error) {
 						if gen.Reason == TunnelReconnect {
+							if tc.next < 0 || gen.Endpoint != fallbackEndpoints[tc.next] {
+								t.Errorf("unexpected reconnect endpoint %v", gen.Endpoint)
+							}
 							cancel()
 							return nil, nil
 						}
@@ -100,7 +104,7 @@ func TestSessionLossDuringBlockedDeviceIO(t *testing.T) {
 				if len(reports) != 1 || reports[0].Code != tc.code || reports[0].PacketsReceived != 0 {
 					t.Fatalf("first generation = %+v", reports)
 				}
-				if tc.disable {
+				if tc.next < 0 {
 					assertCode(t, <-result, tc.code)
 				} else {
 					assertCode(t, <-result, CodeCanceled)
