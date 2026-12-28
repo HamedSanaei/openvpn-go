@@ -107,12 +107,20 @@ func TestRouteNoPull(t *testing.T) {
 	cfg, dns := p.Tunnel, p.Tunnel.DNS()
 	if !cfg.IPv4.IsValid() || !cfg.IPv6.IsValid() || !cfg.BlockIPv6 || cfg.MTU != 1380 ||
 		cfg.GatewayIPv4.IsValid() || cfg.GatewayIPv6.IsValid() || len(cfg.Routes()) != 0 || p.haveRouteMetric ||
+		cfg.Redirect.Mode != "" || cfg.BlockOutsideDNS || len(cfg.ExcludedRoutes()) != 0 ||
 		len(dns.Servers) != 0 || len(dns.SearchDomains) != 0 || dns.Domain != "" {
 		t.Fatal("route-nopull changed address policy or published route/DNS data")
 	}
 }
 
 func TestPullFilterNegotiationGuards(t *testing.T) {
+	for _, mode := range []Framing{Stub, StubV2} {
+		p := pushState{allowed: []string{"AES-256-GCM"}, framing: mode,
+			policy: addPullRule(t, tunnel.PushPolicy{}, tunnel.PushIgnore, "compress ")}
+		if done, err := p.add([]byte(pushBase + ",compress " + string(mode))); done || err != ErrNegotiation {
+			t.Errorf("ignored matching framing %s: %t, %v", mode, done, err)
+		}
+	}
 	for _, option := range []string{
 		"peer-id 5", "key-derivation tls-ekm", "cipher AES-256-GCM", "protocol-flags cc-exit",
 		"auth-token synthetic", "auth-token-user YQ==", "comp-lzo no", "compress lz4", "block-ipv6",
@@ -121,7 +129,7 @@ func TestPullFilterNegotiationGuards(t *testing.T) {
 		"route " + strings.Repeat("x", 1025), "dhcp-option DNS x\r", "tun-mtu \xff",
 	} {
 		prefix, _, _ := strings.Cut(option, " ")
-		p := pushState{allowed: []string{"AES-256-GCM"}, allowExit: true, allowLZOStub: true,
+		p := pushState{allowed: []string{"AES-256-GCM"}, allowExit: true, framing: LZOStub,
 			policy: addPullRule(t, tunnel.PushPolicy{}, tunnel.PushIgnore, prefix)}
 		reply := pushBase
 		if !strings.Contains(reply, ","+option) {

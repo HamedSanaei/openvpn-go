@@ -24,7 +24,7 @@ func (p *pushState) tunnelOption(name, value string, filter tunnel.PushAction) e
 		return nil
 	case "tun-ipv6", "topology", "ifconfig", "ifconfig-ipv6":
 		action = p.policy.Addresses
-	case "route", "route-ipv6", "route-gateway", "route-ipv6-gateway", "redirect-gateway", "route-delay", "route-metric":
+	case "route", "route-ipv6", "route-gateway", "route-ipv6-gateway", "redirect-gateway", "redirect-private", "route-delay", "route-metric":
 		action, noPull = p.policy.Routes, p.policy.RouteNoPull
 	case "dhcp-option", "dns", "block-outside-dns", "dhcp-pre-release", "dhcp-renew", "dhcp-release", "register-dns":
 		action, noPull = p.policy.DNS, p.policy.RouteNoPull
@@ -42,8 +42,16 @@ func (p *pushState) tunnelOption(name, value string, filter tunnel.PushAction) e
 		return nil
 	}
 	args := strings.Fields(value)
+	if p.updates != nil && liveNetworkOption(name, args) {
+		p.updates.options = append(p.updates.options, networkOption{name, value})
+	}
 	switch name {
-	case "tun-ipv6", "block-outside-dns", "dhcp-pre-release", "dhcp-renew", "dhcp-release", "register-dns":
+	case "block-outside-dns":
+		if len(args) != 0 || p.Tunnel.BlockOutsideDNS {
+			return ErrNegotiation
+		}
+		p.Tunnel.BlockOutsideDNS = true
+	case "tun-ipv6", "dhcp-pre-release", "dhcp-renew", "dhcp-release", "register-dns":
 		if len(args) != 0 {
 			return ErrNegotiation
 		}
@@ -87,15 +95,16 @@ func (p *pushState) tunnelOption(name, value string, filter tunnel.PushAction) e
 				return ErrNegotiation
 			}
 		}
-	case "redirect-gateway":
-		// This is a host routing command. Explicit numeric routes are
-		// represented separately and routing remains caller-owned.
-		return validateRedirectGateway(args)
+	case "redirect-gateway", "redirect-private":
+		return p.redirect(tunnel.RedirectMode(name), args)
 	}
 	return nil
 }
 
-func validateRedirectGateway(args []string) error {
+func (p *pushState) redirect(mode tunnel.RedirectMode, args []string) error {
+	if p.Tunnel.Redirect.Mode != "" || len(args) > 8 {
+		return ErrNegotiation
+	}
 	seen := make(map[string]bool, len(args))
 	for _, arg := range args {
 		switch arg {
@@ -111,6 +120,11 @@ func validateRedirectGateway(args []string) error {
 	if seen["local"] && seen["autolocal"] || seen["!ipv4"] && !seen["ipv6"] {
 		return ErrNegotiation
 	}
+	p.Tunnel.Redirect = tunnel.Redirect{
+		Mode: mode, Local: seen["local"], AutoLocal: seen["autolocal"], Def1: seen["def1"],
+		BypassDHCP: seen["bypass-dhcp"], BypassDNS: seen["bypass-dns"], BlockLocal: seen["block-local"],
+		IPv6: seen["ipv6"], NoIPv4: seen["!ipv4"],
+	}
 	return nil
 }
 
@@ -120,12 +134,16 @@ func vpnAddress(a netip.Addr, ipv4 bool) bool {
 }
 
 func (p *pushState) address(ipv4 bool, args []string) error {
-	if len(args) != 2 {
+	if len(args) != 2 && (ipv4 || len(args) != 1) {
 		return ErrNegotiation
 	}
-	second, err := netip.ParseAddr(args[1])
-	if err != nil || second.Is4() != ipv4 || second.Is4In6() || second.Zone() != "" {
-		return ErrNegotiation
+	var second netip.Addr
+	if len(args) == 2 {
+		var err error
+		second, err = netip.ParseAddr(args[1])
+		if err != nil || second.Is4() != ipv4 || second.Is4In6() || second.Zone() != "" {
+			return ErrNegotiation
+		}
 	}
 	if ipv4 {
 		addr, err := netip.ParseAddr(args[0])
@@ -136,7 +154,7 @@ func (p *pushState) address(ipv4 bool, args []string) error {
 		return nil
 	}
 	prefix, err := netip.ParsePrefix(args[0])
-	if err != nil || !vpnAddress(prefix.Addr(), false) || !vpnAddress(second, false) ||
+	if err != nil || !vpnAddress(prefix.Addr(), false) || second.IsValid() && !vpnAddress(second, false) ||
 		prefix.Addr() == second || p.Tunnel.IPv6.IsValid() {
 		return ErrNegotiation
 	}
@@ -169,7 +187,7 @@ func setGateway(dst *netip.Addr, ipv4 bool, args []string) error {
 }
 
 func (p *pushState) route(ipv4 bool, args []string) error {
-	if len(args) == 0 || len(p.routes) >= 128 {
+	if len(args) == 0 || len(p.routes)+len(p.excluded) >= 128 {
 		return ErrNegotiation
 	}
 	var destination netip.Prefix
@@ -199,11 +217,16 @@ func (p *pushState) route(ipv4 bool, args []string) error {
 	}
 	args = args[1:]
 	dest := destination.Masked()
-	if len(args) > 2 || slices.ContainsFunc(p.routes, func(route tunnel.Route) bool { return route.Destination == dest }) {
+	if len(args) > 2 || slices.ContainsFunc(p.routes, func(route tunnel.Route) bool { return route.Destination == dest }) ||
+		slices.ContainsFunc(p.excluded, func(route tunnel.ExcludedRoute) bool { return route.Destination == dest }) {
 		return ErrNegotiation
 	}
 	route := tunnel.Route{Destination: dest}
-	if len(args) != 0 && args[0] != "vpn_gateway" && !(ipv4 && args[0] == "default") {
+	excluded := ipv4 && len(args) > 0 && args[0] == "net_gateway"
+	if excluded && dest.Bits() == 0 {
+		return ErrNegotiation
+	}
+	if !excluded && len(args) != 0 && args[0] != "vpn_gateway" && !(ipv4 && args[0] == "default") {
 		if err := setGateway(&route.Gateway, ipv4, args[:1]); err != nil {
 			return err
 		}
@@ -215,7 +238,13 @@ func (p *pushState) route(ipv4 bool, args []string) error {
 		}
 		route.Metric, route.HasMetric = uint32(metric), true
 	}
-	p.routes = append(p.routes, route)
+	if excluded {
+		p.excluded = append(p.excluded, tunnel.ExcludedRoute{
+			Destination: dest, Metric: route.Metric, HasMetric: route.HasMetric,
+		})
+	} else {
+		p.routes = append(p.routes, route)
+	}
 	return nil
 }
 
@@ -261,6 +290,9 @@ func (p *pushState) finishTunnel() error {
 	if p.Tunnel.IPv6.IsValid() && p.Tunnel.MTU != 0 && p.Tunnel.MTU < 1280 {
 		return ErrNegotiation
 	}
+	if p.Tunnel.BlockOutsideDNS && p.Tunnel.Redirect.BypassDNS {
+		return ErrNegotiation
+	}
 	if err := p.finishDNS(); err != nil {
 		return err
 	}
@@ -270,7 +302,12 @@ func (p *pushState) finishTunnel() error {
 				p.routes[i].Metric, p.routes[i].HasMetric = p.routeMetric, true
 			}
 		}
+		for i := range p.excluded {
+			if !p.excluded[i].HasMetric {
+				p.excluded[i].Metric, p.excluded[i].HasMetric = p.routeMetric, true
+			}
+		}
 	}
-	p.Tunnel = p.Tunnel.WithNetworkOptions(p.routes, p.dns)
+	p.Tunnel = p.Tunnel.WithNetworkOptions(p.routes, p.dns).WithExcludedRoutes(p.excluded)
 	return nil
 }

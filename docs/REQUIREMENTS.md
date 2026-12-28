@@ -15,7 +15,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-003 | Support TCP transport with OpenVPN's 16-bit length-prefixed packet framing. | MUST |
 | FR-004 | Multiplex control and data packets and parse opcode/key-id safely. | MUST |
 | FR-005 | Establish and maintain the TLS control channel. | MUST |
-| FR-006 | Validate certificate chain and server identity by default; support explicit name override and verify-x509-name policy. | MUST |
+| FR-006 | Validate certificate chain and server identity by default. Support explicit name override and verify-x509-name policy. Enforce additional leaf KU/EKU, certificate profile and TLS restrictions without relaxing chain, server purpose, identity or revocation checks. Reject unsupported controls before dialing. | MUST |
 | FR-007 | Support client certificate/private-key authentication. | MUST |
 | FR-008 | Support username/password alongside a client certificate and explicit password-only authentication with verified server identity. | MUST |
 | FR-009 | Support tls-auth, tls-crypt and tls-crypt-v2 in the declared compatibility matrix. | MUST, staged by milestone |
@@ -26,13 +26,16 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | FR-014 | Parse OVPN profiles, including inline and external CA/cert/key/auth material. | MUST |
 | FR-015 | Support multiple remote entries, remote-random, connection blocks and per-remote proto/port. | MUST |
 | FR-016 | Preserve per-endpoint TLS identity and transport settings during failover. | MUST |
-| FR-017 | Provide bounded connect/handshake timeouts, context cancellation and graceful Close. Session leases must support cancellable readiness waits and join the previous lease before restart. | MUST |
+| FR-017 | Provide bounded connect/handshake timeouts, context cancellation and graceful Close. Client session and inactivity limits must survive key rotation and expire without reconnect. Session leases must support cancellable readiness waits and join the previous lease before restart. | MUST |
 | FR-018 | Provide reconnect policy with bounded/unbounded attempt configuration and exponential backoff with jitter. | MUST |
 | FR-019 | Expose an injectable packet transport for proxy/custom transport integration. | MUST |
 | FR-020 | Expose a packet-oriented API for an external TUN or Xray adapter. | MUST |
+| FR-020a | [B09](https://github.com/HamedSanaei/openvpn-go/issues/250) Allow an explicit per-endpoint TCP MSS ceiling for all client tunnel adapters. Account for encapsulation and the negotiated MTU, preserve checksums and leave unrelated traffic and default profiles unchanged. | SHOULD |
 | FR-021 | Expose active endpoint, state and redacted connection statistics. | SHOULD |
 | FR-022 | Provide an isolated 3x-ui/Xray integration adapter after the core API stabilizes. | MUST for integration milestone |
 | FR-023 | Provide explicit parser warnings/errors for unsupported directives. Apply ordered `pull-filter` rules and `route-nopull` only to authenticated pushes. Never silently ignore security-sensitive options or weaken mandatory negotiation. | MUST |
+| FR-024 | Preserve authenticated dual-stack assignments, VPN routes, pre-VPN gateway exclusions, redirects and DNS leak prevention requests as bounded, detached metadata. Reject ambiguous settings. Leave host policy and rollback to the embedding adapter. | MUST |
+| FR-025 | Opt in to authenticated client route and DNS updates. Validate a bounded, complete replacement snapshot under the initial push policy. Stop forwarding, retire old adapter state and require acknowledgement before resuming. Preserve data keys and packet limits. | SHOULD |
 
 ## Security requirements
 
@@ -43,7 +46,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 | SEC-003 | Packet and profile parsers reject malformed, oversized and truncated input safely. | Fuzzing and boundary tests |
 | SEC-004 | Control and data replay windows reject duplicates and stale packet IDs. | Property and replay tests |
 | SEC-005 | Queues, buffers, retries and parser nesting have explicit limits. | Load and adversarial tests |
-| SEC-006 | No compression or weak legacy data cipher is silently enabled. | Profile validation tests |
+| SEC-006 | No compression or weak legacy data cipher is silently enabled. For explicitly authorized client DATA_V2 framing, accept only uncompressed IP packets and keepalives. Reject compression and changes to the selected framing. | Profile, push and data framing tests |
 | SEC-007 | Cryptographic primitives come from Go standard libraries or reviewed maintained packages. | Dependency and code review |
 | SEC-008 | Secret material is not retained longer than needed; best-effort zeroization limitations are documented. | Design review |
 | SEC-009 | Endpoint failover does not bypass certificate identity validation. | Multi-endpoint TLS tests |
@@ -69,7 +72,7 @@ the [M0 decision](adr/0006-m0-governance-and-scope.md) and
 - TAP, bridging and L2 Ethernet.
 - Obsolete key method 1 unless a verified deployment requires it and a compatibility case is approved.
 - Static-key VPN, TLS 1.0/1.1, selectable MD5 authentication and certificate verification bypasses.
-- Data compression and non-AEAD data ciphers. Explicit compatibility settings may handle uncompressed framing and advisory cipher hints. [C09 exclusions and criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09)
+- Data compression and non-AEAD data ciphers. Explicit compatibility settings may handle [uncompressed framing and bounded UDP fragmentation](adr/0010-expressvpn-udp-framing.md) and advisory cipher hints. [C09 exclusions and criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09)
 - Scripts, plugins and arbitrary external command execution from profiles.
 - Route/DNS mutation and privileged OS configuration.
 - Management interface emulation.

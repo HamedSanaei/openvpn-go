@@ -35,15 +35,15 @@ func TestCapabilityProfileImports(t *testing.T) {
 		rekey                     time.Duration
 	}{
 		{"Proton UDP", "remote 192.0.2.9 1194 udp\n" + login + proton + ca + section("tls-crypt", staticFixture()),
-			"192.0.2.9", "udp", ServerTrustAuto, "", true, false, false, 0, 3, nil, 0},
+			"192.0.2.9", "udp", ServerTrustAuto, "", true, false, false, 0, 2, nil, 0},
 		{"Proton TCP with hooks", "remote 192.0.2.9 443 tcp\n" + login + compatDNSHooks + proton + ca + section("tls-crypt", staticFixture()),
-			"192.0.2.9", "tcp", ServerTrustRemoteIPSAN, "", true, false, false, 0, 6, nil, 0},
+			"192.0.2.9", "tcp", ServerTrustRemoteIPSAN, "", true, false, false, 0, 5, nil, 0},
 		{"Proton exact name", "remote 192.0.2.9 443 tcp\n" + login + proton + ca,
-			"192.0.2.9", "tcp", ServerTrustCommonName, client.X509CommonName, true, false, false, 0, 3, nil, 0},
+			"192.0.2.9", "tcp", ServerTrustCommonName, client.X509CommonName, true, false, false, 0, 2, nil, 0},
 		{"Express UDP", "remote vpn.example.test\n" + express + mutualTLS + section("tls-auth", staticFixture()),
-			"vpn.example.test", "udp", ServerTrustAuto, client.X509CommonNamePrefix, false, true, false, 1300, 6, nil, 0},
+			"vpn.example.test", "udp", ServerTrustAuto, client.X509CommonNamePrefix, false, true, false, 1300, 5, nil, 0},
 		{"Express UDP with exit disabled", "remote vpn.example.test\nexplicit-exit-notify 0\n" + express + mutualTLS + section("tls-auth", staticFixture()),
-			"vpn.example.test", "udp", ServerTrustAuto, client.X509CommonNamePrefix, false, false, false, 1300, 6, nil, 0},
+			"vpn.example.test", "udp", ServerTrustAuto, client.X509CommonNamePrefix, false, false, false, 1300, 5, nil, 0},
 		{"Pritunl", "remote vpn.example.test\nremote-cert-tls server\n" + pritunl + mutualTLS,
 			"vpn.example.test", "udp", ServerTrustCommonName, client.X509CommonName, false, false, false, 0, 12,
 			[]string{"AES-128-GCM", "CHACHA20-POLY1305"}, 7 * 24 * time.Hour},
@@ -68,7 +68,8 @@ func TestCapabilityProfileImports(t *testing.T) {
 			end := cfg.Endpoints[0]
 			if end.Host != tc.host || end.Network != tc.network || end.VerifyX509Name.Mode != tc.identity ||
 				tc.identity == client.X509CommonName && end.VerifyX509Name.Value != opts.ServerName ||
-				end.ExpressVPNFragmentSize != tc.fragment || end.ExplicitExitNotify != tc.exit || end.UncompressedLZO != tc.stub ||
+				end.FragmentSize != tc.fragment || end.ExpressVPNFragmentSize != 0 ||
+				end.ExplicitExitNotify != tc.exit || end.UncompressedLZO != (tc.stub || tc.fragment != 0) ||
 				cfg.TLS.AllowPasswordOnly != tc.passwordOnly || cfg.RekeyInterval != tc.rekey || !slices.Equal(cfg.DataCiphers, tc.ciphers) {
 				t.Fatalf("unexpected endpoint or policy: %+v, password-only=%v, ciphers=%v, rekey=%v",
 					end, cfg.TLS.AllowPasswordOnly, cfg.DataCiphers, cfg.RekeyInterval)
@@ -168,8 +169,8 @@ func TestCapabilityPolicyRejectsUnsafeProfiles(t *testing.T) {
 		{"conflicting exact identity", "verify-x509-name override name\n", "verify-x509-name", cn, CodeConflict},
 		{"prefix without server usage", "verify-x509-name example name-prefix\n" + pki, "verify-x509-name", compat, CodeConflict},
 		{"prefix without CA", "verify-x509-name example name-prefix\nremote-cert-tls server\n", "verify-x509-name", compat, CodeConflict},
-		{"fragment without stub", "fragment 1300\n" + pki, "fragment", compat, CodeConflict},
-		{"fragment without tls-auth", fragments + pki, "fragment", compat, CodeConflict},
+		{"fragment without caller opt-in", "fragment 1300\n" + pki, "fragment", Options{AllowCompatHints: true}, CodeUnsupported},
+		{"fragment with fixed cipher", "fragment 1300\ncompat-fixed-aead AES-256-GCM\n" + pki, "fragment", compat, CodeConflict},
 		{"fragment over TCP", "remote vpn.example.test 443 tcp\n" + fragments + pki + section("tls-auth", staticFixture()), "remote", compat, CodeValue},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

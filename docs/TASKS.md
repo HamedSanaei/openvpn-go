@@ -59,6 +59,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M3-008 Rekey from either endpoint and bound previous-key overlap and TCP transmit handoff. [Session lifecycle](../internal/session/rekey.go)
 - [x] M3-009 Cover tampering, truncation, replay, key limits and rollover. [Data tests](../internal/data/channel_test.go)
 - [x] M3-010 Pass bidirectional traffic and rekey tests against OpenVPN 2.6.23. [Interop evidence](COMPATIBILITY_MATRIX.md#evidence-records)
+- [x] [B15](https://github.com/HamedSanaei/openvpn-go/issues/256) Support client session and inactivity deadlines across soft resets. [Policy](CONNECTION_POLICIES.md#session-expiry)
 - [x] [#255](https://github.com/HamedSanaei/openvpn-go/issues/255) Add optional per-generation byte and packet rekey thresholds to both roles and client profiles under FR-013. [Admission, cancellation and rollover](../server/rekey_usage_test.go) · [Thresholds and allocation benchmark](../internal/data/rekey_threshold_test.go) · [Reference-peer continuity](FEATURE_LEDGER.md)
 
 ## M4 — Profile parser
@@ -114,15 +115,24 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 
 ## Client and server SDK
 
+- [x] [B09](https://github.com/HamedSanaei/openvpn-go/issues/250) Share TCP MSS clamping across adapters, support explicit profile limits and verify both directions with an isolated OpenVPN peer. [Policy](CONNECTION_POLICIES.md#inner-packet-size-and-mss) · [Interop test](../tests/interop/mss_test.go)
+
 - [x] [A01](https://github.com/HamedSanaei/openvpn-go/issues/230) Define the server contract, inventory role-specific logic and enforce build dependencies. Verify both directions of shared data keys. [Decision and evidence](adr/0011-server-boundaries.md)
 - [x] [A02](https://github.com/HamedSanaei/openvpn-go/issues/231) Implement the single-session TCP and UDP experimental server slice in [ADR 0011](adr/0011-server-boundaries.md). Official Community 2.6.23 and 2.7.9 clients passed all 12 matrix combinations per version; Go-client and negative lifecycle/data tests are included. [Server tests](../server/basic_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A03](https://github.com/HamedSanaei/openvpn-go/issues/232) Add opt-in inbound authentication modes, caller-owned callback, pins/CRL/purpose policy, immutable leaf-derived or caller-mapped identity, duplicate-identity policy and rekey identity continuity without schema changes. [Auth tests](../server/auth_test.go) · [Multi-client tests](../server/multiclient_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A04](https://github.com/HamedSanaei/openvpn-go/issues/233) Implement bounded in-memory IPv4/IPv6 address pools, subnet/net30/p2p topologies, configurable gateways, dual-stack forwarding and exhaustion/rollback handling. [Pool tests](../server/pool_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A05](https://github.com/HamedSanaei/openvpn-go/issues/234) Bound server pre-authentication work with finite pending/session/rate budgets, outer control protection (`tls-auth`, `tls-crypt`, `tls-crypt-v2`) and stateless UDP HMAC cookies (`CookieAuto`/`CookieForced`). [Protection tests](../internal/control/server_protection_test.go) · [Admission tests](../server/admission_test.go) · [Interop harness](../tests/interop/server_test.go)
 - [x] [A06](https://github.com/HamedSanaei/openvpn-go/issues/235) Implement multi-client session lifecycle with stable internal/peer IDs, independent per-session queues, keepalive and soft-reset rekey (including key-ID rollover), stale session cleanup and transient listener error handling. [Multi-client tests](../server/multiclient_test.go) · [Interop harness](../tests/interop/server_test.go)
+- [x] [C01](https://github.com/HamedSanaei/openvpn-go/issues/258) Compare bounded batching with single-packet delivery under equal authenticated workloads. Record the [decision to retain the current API](PERFORMANCE_BENCHMARKS.md#tunnel-delivery-c01).
+- [x] [B06](https://github.com/HamedSanaei/openvpn-go/issues/247) Support opt-in authenticated client route and DNS updates under the [wire draft §8.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-8.4). Verify adapter rollback, stale generation isolation and rekey ordering. [Policy](TUNNEL.md#live-route-and-dns-updates) · [Constructed TLS peer](../tests/interop/push_update_test.go)
 - [x] [C09](https://github.com/HamedSanaei/openvpn-go/issues/266) Record [legacy exclusions and future request criteria](FEATURE_LEDGER.md#legacy-feature-exclusions-c09). Audit rejection coverage and extend [profile](../profile/compat_policy_test.go) and [client](../client/control_test.go) tests.
 - [x] [B07](https://github.com/HamedSanaei/openvpn-go/issues/248) Apply ordered client pull filters and route/DNS suppression across authenticated replies. Check profile inspection, precedence, mandatory options and Community server pushes. [Policy](TUNNEL.md#ordered-pull-filters) · [Peer tests](../tests/interop/pull_filter_test.go)
+- [x] [B08](https://github.com/HamedSanaei/openvpn-go/issues/249) Retain dual-stack assignments, exclusions, redirects and DNS leak prevention requests in the authenticated tunnel snapshot. Check bounded push parsing and adapter rejection before forwarding. [Adapter contract](TUNNEL.md#routing-and-dns-policy) · [Peer tests](../tests/interop/tunnel_metadata_test.go)
 - [x] [B12](https://github.com/HamedSanaei/openvpn-go/issues/253) Bound the client and server UDP data replay policy. Verify authenticated per-key decisions, control isolation and resource use across concurrent sessions. [Replay tests](../internal/data/replay_test.go) · [UDP loopback](../server/replay_test.go) · [Benchmarks](PERFORMANCE_BENCHMARKS.md#data-replay-windows)
+- [x] [B16](https://github.com/HamedSanaei/openvpn-go/issues/257) Add explicit client KU/EKU, certificate and TLS negotiation restrictions. Check unsupported controls, FIPS, default trust and certificate rejection before credentials. [Supported policy](PROFILE.md#tls-restrictions) · [Peer tests](../tests/interop/tls_policy_test.go)
+
+- [x] [#251](https://github.com/HamedSanaei/openvpn-go/issues/251) Support explicitly configured, bounded UDP fragmentation independently of provider, identity and uncompressed framing. [Reordering, expiry, overflow, replay and key change tests](../internal/session/framing_test.go)
+- [x] [#252](https://github.com/HamedSanaei/openvpn-go/issues/252) Allow explicit uncompressed stub framing and reject compressed records. [Real-peer traffic with and without fragmentation](COMPATIBILITY_MATRIX.md#client-fragmentation-and-uncompressed-framing)
 
 ## Requirement mapping
 
@@ -133,9 +143,16 @@ recording test evidence for a task.
 | Tasks | Requirement IDs |
 |---|---|
 | A01 | NFR-001, NFR-002, NFR-004, NFR-015, FR-011–FR-013, SEC-004 |
+| #251–#252 | FR-011–FR-014, FR-016, FR-023, SEC-004–SEC-006, NFR-012 |
+| B09 | FR-014, FR-016, FR-020a, FR-023 |
+| C01 | FR-020, NFR-001, NFR-005, SEC-005, SEC-008, SEC-010 |
+| B06 | FR-013, FR-017, FR-020, FR-023, FR-025, SEC-002, SEC-003, SEC-005, SEC-006 |
 | C09 | FR-006, FR-011, FR-023, SEC-001, SEC-006 |
 | B07 | FR-011, FR-013, FR-014, FR-023, SEC-002, SEC-003, SEC-005, SEC-006 |
+| B08 | FR-020, FR-023, FR-024, SEC-002, SEC-003, SEC-005, NFR-004 |
+| B15 | FR-013, FR-017, FR-023, NFR-012 |
 | B12 | FR-010, FR-012, FR-013, SEC-004, NFR-012 |
+| B16 | FR-005, FR-006, FR-014, FR-023, SEC-001, SEC-002, SEC-007, SEC-009 |
 | M1-001–M1-002, M1-010 | NFR-002, NFR-009 |
 | M1-003–M1-005 | FR-017, FR-019, FR-020, NFR-001, NFR-004 |
 | M1-006–M1-009 | FR-002, FR-003, FR-017, SEC-003, SEC-005, SEC-010 |

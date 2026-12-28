@@ -31,6 +31,30 @@ The `fragment` ceiling limits the OpenVPN UDP payload. The tunnel MTU
 and UDP fragment ceiling can therefore differ. TLS exporter derivation
 and allowed AEAD ciphers remain mandatory.
 
+## Generic client framing
+
+For [#251](https://github.com/HamedSanaei/openvpn-go/issues/251) and
+[#252](https://github.com/HamedSanaei/openvpn-go/issues/252), allow the
+same authenticated reassembly under ordinary TLS verification. Keep the
+ExpressVPN entry point and its verification requirements intact. Require
+local authorization for each format and TLS exporter DATA_V2. Never use
+a push to select another format or a compression algorithm.
+
+Before fragmentation, encode the complete IP packet or keepalive once.
+With no stub, preserve all bytes. For `comp-lzo no`, prepend `fa`. For
+`compress stub`, move the initial octet to the end and put `fb` in the
+vacated position. For `compress stub-v2`, the only supported inputs are
+IPv4, IPv6 and keepalive. None begins with `50` (hex). Reject incoming
+escapes and compressed envelopes, including any escape that would
+otherwise unwrap to IP. TAP frames remain out of scope.
+
+Limit the fragment payload to the selected UDP ceiling or transport
+budget less 24 bytes of DATA_V2 and four bytes of fragment header,
+rounded down to a multiple of four. Bound each receive set to the
+effective tunnel MTU plus at most one marker. The original per-session
+set count, lifetime and key-generation rules apply to every format.
+Reserve the same worst-case memory in the session manager.
+
 ## Evidence
 
 Requirements FR-006, FR-011–FR-013, FR-016, SEC-001, SEC-004, SEC-006
@@ -41,4 +65,6 @@ live interoperability observations.
 
 - [OpenVPN 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/)
 - [OpenVPN fragment wire fields](https://build.openvpn.net/doxygen/fragment_8h.html)
+- [OpenVPN framing flags](https://openvpn.github.io/openvpn/comp_8h.html)
+- [Generated-peer framing results](../COMPATIBILITY_MATRIX.md#client-fragmentation-and-uncompressed-framing)
 - [Redacted interoperability results](../EXTERNAL_INTEROP.md#expressvpn)

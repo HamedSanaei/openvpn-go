@@ -131,6 +131,9 @@ func (p *parser) loadTLS() error {
 		}
 	}
 	p.cfg.TLS.AllowPasswordOnly = passwordOnly
+	if !tlscontrol.ValidClientChain(p.cfg.TLS.Policy, p.cfg.TLS.Certificate) {
+		return p.cert.loc.diagnostic(CodeConflict)
+	}
 	if err := p.loadTrust(); err != nil {
 		return err
 	}

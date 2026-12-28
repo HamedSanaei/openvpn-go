@@ -45,7 +45,13 @@ type TLSConfig struct {
 	MinVersion, MaxVersion uint16
 	// RequireServerUsage requires explicit leaf KU and server-auth EKU.
 	RequireServerUsage bool
+	// Policy adds restrictions to verified TLS. All fields default to zero.
+	Policy TLSPolicy
 }
+
+// TLSPolicy restricts the control channel and certificate chains.
+// See docs/PROFILE.md for the supported OpenVPN policy subset.
+type TLSPolicy = tlscontrol.ClientPolicy
 
 // Credentials enables username/password authentication inside verified TLS.
 type Credentials struct {
@@ -158,6 +164,10 @@ func controlInfo(active *connection) (ControlInfo, bool) {
 		return ControlInfo{}, false
 	}
 	info, keyID := link.Info()
+	if active.acknowledged != nil {
+		// Soft resets replace key metadata independently of adapter state.
+		info.Tunnel = *active.acknowledged
+	}
 	format := DataFormatV2
 	if info.DataV1 {
 		format = DataFormatV1
@@ -247,6 +257,9 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		if cfg.TLS.MaxVersion != 0 {
 			settings.MaxVersion = cfg.TLS.MaxVersion
 		}
+		if err := tlscontrol.ApplyClientPolicy(settings, &trust, tlsSettings.Policy, tlsSettings.Certificate); err != nil {
+			return nil, configError("TLS policy")
+		}
 	}
 
 	// Validate the common setting even when no TLS session is configured.
@@ -259,12 +272,16 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		ReplayPolicy:  cfg.ReplayPolicy,
 		MaxPacketSize: cfg.MaxPacketSize, RekeyInterval: cfg.RekeyInterval, HandshakeLimit: cfg.HandshakeTimeout,
 		RekeyBytes: cfg.RekeyBytes, RekeyPackets: cfg.RekeyPackets,
+		SessionTimeout: cfg.SessionTimeout, InactiveTimeout: cfg.InactiveTimeout, InactiveBytes: cfg.InactiveBytes,
 		TunnelMTU: cfg.TunnelMTU, ReceiveQueueSize: cfg.ReceiveQueueSize,
 	}
 	if cfg.HandshakeLimiter != nil {
 		limits.AcquireHandshake = cfg.HandshakeLimiter.acquire
 	}
 	for i, endpoint := range cfg.Endpoints {
+		if cfg.PushUpdate && (endpoint.FixedAEAD != "" || endpoint.ClassicKM2) {
+			return nil, configError("push update")
+		}
 		protection, wireDigest := common, digest
 		mode := cfg.Control.Mode
 		if len(cfg.EndpointControls) != 0 {
@@ -284,8 +301,8 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 				cfg.Credentials == nil && auth.Credentials == nil) {
 			return nil, configError("ExpressVPN data framing policy")
 		}
-		if endpoint.UncompressedLZO && (settings == nil || endpoint.FixedAEAD != "") {
-			return nil, configError("uncompressed LZO framing policy")
+		if endpoint.hasFraming() && settings == nil {
+			return nil, configError("data framing policy")
 		}
 		offer := ciphers
 		if fixed := endpoint.FixedAEAD; fixed != "" {
@@ -302,8 +319,7 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 			offer = []string{fixed}
 		}
 		if endpoint.ClassicKM2 {
-			if settings == nil || fips140.Enabled() ||
-				endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO {
+			if settings == nil || fips140.Enabled() {
 				return nil, configError("classic KM2 policy")
 			}
 			classicOffer, err := crypt.ClassicDataCiphers(cfg.DataCiphers)
@@ -333,18 +349,44 @@ func prepareHandshakes(cfg Config) ([]handshakeFunc, error) {
 		}
 		opts.TLS = tlscontrol.Options{TLS: peer, Digest: wireDigest, Ciphers: offer, PushPolicy: cfg.PushPolicy,
 			Interaction: auth, ExitNotify: (cfg.ExplicitExitNotify || endpoint.ExplicitExitNotify) && strings.HasPrefix(endpoint.Network, "udp"),
-			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD, FixedDataV1: endpoint.FixedAEADDataV1,
+			TunnelMTU: opts.TunnelMTU, FixedAEAD: endpoint.FixedAEAD,
 			ClassicKM2: endpoint.ClassicKM2, DataCipherFallback: endpoint.DataCipherFallback,
-			AllowLZOStub: endpoint.ExpressVPNFragmentSize != 0 || endpoint.UncompressedLZO, AdvertiseDNS: cfg.AdvertiseDNS,
-			AdvertiseAuthTemp: cfg.Retry.AuthRetry != AuthRetryNone}
+			AdvertiseDNS:      cfg.AdvertiseDNS,
+			AdvertiseAuthTemp: cfg.Retry.AuthRetry != AuthRetryNone, PushUpdate: cfg.PushUpdate}
 		opts.Protection = protection
-		opts.FragmentSize = endpoint.ExpressVPNFragmentSize
+		endpoint.setDataFraming(&opts)
 		if err := session.ValidatePacketBudget(opts, strings.HasPrefix(endpoint.Network, "udp")); err != nil {
 			return nil, configError("data frame size")
 		}
 		handshakes[i] = openHandshake(opts, user)
 	}
 	return handshakes, nil
+}
+
+func (e Endpoint) setDataFraming(opts *session.Options) {
+	opts.TLS.Network = e.Network
+	opts.TLS.FixedDataV1 = e.FixedAEADDataV1
+	opts.TLS.Framing = tlscontrol.Framing(e.StubFraming)
+	if e.ExpressVPNFragmentSize != 0 || e.UncompressedLZO {
+		opts.TLS.Framing = tlscontrol.LZOStub
+	}
+	opts.FragmentSize = e.fragmentSize()
+	opts.MSSFix = e.MSSFix
+}
+
+func (e Endpoint) validMSSFix() bool {
+	var opts session.Options
+	e.setDataFraming(&opts)
+	if e.Network == "udp" && e.MSSFix.Mode == tunnel.MSSMTU {
+		// Before DNS either family can be selected. Cover the larger
+		// header unless an IPv4 literal or local bind pins the family.
+		addr, _ := netip.ParseAddr(e.Host)
+		if !addr.Unmap().Is4() && !e.LocalAddress.Unmap().Is4() {
+			opts.TLS.Network = "udp6"
+		}
+	}
+	_, ok := opts.MSSMTU()
+	return ok
 }
 
 func (p ControlProtection) prepare(authDigest string) (control.Protection, string, error) {

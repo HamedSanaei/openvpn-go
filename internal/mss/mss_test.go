@@ -1,4 +1,4 @@
-package xray
+package mss
 
 import (
 	"bytes"
@@ -52,12 +52,19 @@ func TestMSSClamp(t *testing.T) {
 			// then consists of the upper-layer length and protocol number.
 			binary.BigEndian.PutUint16(tcp[16:], ^tcpSum(tcp))
 			before := bytes.Clone(packet)
+			clamped, changed := ClampCopy(packet, 1300)
+			if changed != (tc.want != 0) || !bytes.Equal(packet, before) {
+				t.Fatal("incorrect change or modified borrowed packet")
+			}
 			offset, value := mssChange(packet, 1300)
 			if value != tc.want {
 				t.Fatalf("replacement = %d, want %d", value, tc.want)
 			}
 			if offset != 0 {
-				setMSS(packet, offset, value)
+				Clamp(packet, 1300)
+				if !bytes.Equal(clamped, packet) {
+					t.Fatal("copy and in-place clamp disagree")
+				}
 				if !bytes.Equal(before[:ipHeader], packet[:ipHeader]) ||
 					binary.BigEndian.Uint16(tcp[option+2:]) != tc.want || tcpSum(tcp) != 0xffff {
 					t.Fatal("invalid TCP checksum or changed IP header")
@@ -67,6 +74,70 @@ func TestMSSClamp(t *testing.T) {
 			}
 		})
 	}
+}
+
+func synACK() []byte {
+	p := make([]byte, 48)
+	p[0], p[3], p[9] = 0x45, 48, 6
+	p[32], p[33] = 0x70, 0x12
+	copy(p[40:], []byte{2, 4, 5, 180, 1, 1, 1, 0})
+	binary.BigEndian.PutUint16(p[36:], ^tcpSum(p[20:]))
+	return p
+}
+
+func TestMSSMalformedAndUnrelated(t *testing.T) {
+	packet := synACK()
+	Clamp(packet, 1200)
+	if binary.BigEndian.Uint16(packet[42:]) != 1160 || tcpSum(packet[20:]) != 0xffff {
+		t.Fatal("invalid SYN-ACK clamp")
+	}
+	check := func(p []byte, mtu int) {
+		t.Helper()
+		before := bytes.Clone(p)
+		Clamp(p, mtu)
+		if !bytes.Equal(before, p) {
+			t.Fatal("unexpected packet mutation")
+		}
+	}
+	for _, mtu := range []int{-1, 0, 40, 60, 67, 1500, 65536} {
+		check(synACK(), mtu)
+	}
+	for n := range len(packet) {
+		p := synACK()
+		p[3] = byte(n)
+		check(p[:n], 1200)
+	}
+	for _, tc := range []struct {
+		offset int
+		value  []byte
+	}{
+		{0, []byte{0x44}}, {0, []byte{0x4f}}, {3, []byte{47}},
+		{7, []byte{1}}, {9, []byte{17}}, {9, []byte{1}},
+		{32, []byte{0x40}}, {32, []byte{0xf0}}, {33, []byte{0x10}}, {33, []byte{6}},
+		{40, []byte{0}}, {41, []byte{3}}, {42, []byte{4, 0}},
+		{44, []byte{2, 4, 5, 180}}, {44, []byte{3, 0}}, {44, []byte{3, 5}},
+		{44, []byte{19, 4}}, {44, []byte{29, 4}}, {47, []byte{3}},
+	} {
+		p := synACK()
+		copy(p[tc.offset:], tc.value)
+		check(p, 1200)
+	}
+	v6 := make([]byte, 76)
+	v6[0], v6[5], v6[6], v6[40], v6[41] = 0x60, 36, 60, 6, 255
+	copy(v6[48:], synACK()[20:])
+	check(v6, 1200)
+}
+
+func FuzzMSSClamp(f *testing.F) {
+	f.Add(synACK(), 1200)
+	f.Add([]byte{0x60}, 1280)
+	f.Fuzz(func(t *testing.T, packet []byte, mtu int) {
+		dst := bytes.Clone(packet)
+		Clamp(dst, mtu)
+		if _, changed := ClampCopy(dst, mtu); changed {
+			t.Fatal("non-idempotent clamp")
+		}
+	})
 }
 
 func tcpSum(payload []byte) uint16 {

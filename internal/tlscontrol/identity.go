@@ -41,7 +41,7 @@ func PeerConfig(base *tls.Config, serverName, mode, value string, requireUsage b
 func PeerConfigWithTrust(base *tls.Config, serverName, mode, value string, requireUsage bool, trust ServerTrust) *tls.Config {
 	cfg := base.Clone()
 	cfg.ServerName = serverName
-	if mode == "" && !requireUsage && len(trust.pins) == 0 && len(trust.crls) == 0 {
+	if mode == "" && !requireUsage && len(trust.pins) == 0 && len(trust.crls) == 0 && !trust.policy.checksCertificates() {
 		return cfg
 	}
 	explicitName := mode == "name" || mode == "subject" || mode == "common-name-prefix"
@@ -81,7 +81,11 @@ func PeerConfigWithTrust(base *tls.Config, serverName, mode, value string, requi
 }
 
 func serverUsage(leaf *x509.Certificate) bool {
-	if leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 || !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) {
+	return signingUsage(leaf) && slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth)
+}
+
+func signingUsage(leaf *x509.Certificate) bool {
+	if leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
 		return false
 	}
 	for _, extension := range leaf.Extensions {

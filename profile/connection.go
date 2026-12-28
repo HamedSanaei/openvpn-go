@@ -27,6 +27,10 @@ type connection struct {
 	localSourceSet bool
 	pollTimeout    time.Duration
 	mtu            int
+	mssFix         tunnel.MSSFix
+	mssLoc         location
+	mssBare        bool
+	localMSS       bool
 	exit           bool
 	exitSet        bool
 	fixedAEAD      string
@@ -52,6 +56,7 @@ func (p *parser) openConnection(loc location) error {
 	block := p.defaults
 	block.localProtection, block.localDirection = false, false
 	block.localBindSet, block.localSourceSet = false, false
+	block.localMSS = false
 	p.block, p.blockLoc = &block, loc
 	return nil
 }
@@ -74,6 +79,39 @@ func (p *parser) connection() *connection {
 		return p.block
 	}
 	return &p.defaults
+}
+
+func (p *parser) applyMSSFix(loc location, args []string) error {
+	c := p.connection()
+	if c.localMSS {
+		return loc.diagnostic(CodeConflict)
+	}
+	if p.opts.legacy == legacyProton && (len(args) != 1 || args[0] != "0") {
+		return loc.diagnostic(CodeUnsupported)
+	}
+	fix := tunnel.MSSFix{Mode: tunnel.MSSMTU, Max: 1492}
+	if len(args) > 0 {
+		n, ok := uintValue(args[0], 16)
+		if !ok || !tunnel.ValidMTU(int(n)) {
+			return loc.diagnostic(CodeValue)
+		}
+		fix = tunnel.MSSFix{Mode: tunnel.MSSPayload, Max: int(n)}
+		if len(args) == 2 {
+			switch args[1] {
+			case "mtu":
+				fix.Mode = tunnel.MSSMTU
+			case "fixed":
+				fix.Mode = tunnel.MSSFixed
+			default:
+				return loc.diagnostic(CodeValue)
+			}
+		}
+		if n == 0 {
+			fix = tunnel.MSSFix{}
+		}
+	}
+	c.mssFix, c.mssLoc, c.mssBare, c.localMSS = fix, loc, len(args) == 0, true
+	return nil
 }
 
 func (p *parser) applyConnection(loc location, args []string) error {
@@ -277,22 +315,28 @@ func (p *parser) appendEndpoint(e client.Endpoint, loc location, c connection) e
 		}
 	}
 	e.VerifyX509Name = p.identity
-	if p.fragment != 0 {
+	if p.opts.legacy == legacyExpress {
 		e.ExpressVPNFragmentSize = p.fragment
 		if c.protection == nil || c.protection.loc.name != "tls-auth" {
-			if p.opts.legacy == 0 {
-				return p.fragmentLoc.diagnostic(CodeConflict)
-			}
 			return (location{name: "tls-auth"}).diagnostic(CodeRequired)
 		}
-	} else if p.lzoStub.line != 0 {
-		if c.fixedAEAD != "" {
-			return p.lzoStub.diagnostic(CodeConflict)
+	} else {
+		if c.fixedAEAD != "" && p.fragment != 0 {
+			return p.fragmentLoc.diagnostic(CodeConflict)
 		}
-		e.UncompressedLZO = true
+		if c.fixedAEAD != "" && p.framingLoc.line != 0 {
+			return p.framingLoc.diagnostic(CodeConflict)
+		}
+		e.FragmentSize = p.fragment
+		e.StubFraming = p.stubFraming
+		e.UncompressedLZO = p.framingLoc.name == "comp-lzo"
 	}
 	e.LocalAddress, e.LocalPort = c.localAddress, c.localPort
 	e.TunnelMTU = c.mtu
+	e.MSSFix = c.mssFix
+	if c.mssBare && p.fragment != 0 {
+		e.MSSFix = tunnel.MSSFix{Mode: tunnel.MSSPayload, Max: p.fragment}
+	}
 	e.ExplicitExitNotify = c.exit || p.fragment != 0 && !c.exitSet
 	e.ServerPollTimeout = c.pollTimeout
 	if c.bindMode == "bind" && e.LocalPort == 0 {
@@ -303,6 +347,12 @@ func (p *parser) appendEndpoint(e client.Endpoint, loc location, c connection) e
 	}
 	checked, err := e.Validated()
 	if err != nil {
+		if c.mssLoc.line != 0 {
+			e.MSSFix = tunnel.MSSFix{}
+			if _, other := e.Validated(); other == nil {
+				return c.mssLoc.diagnostic(CodeValue)
+			}
+		}
 		return loc.diagnostic(CodeValue)
 	}
 	p.cfg.Endpoints = append(p.cfg.Endpoints, checked)

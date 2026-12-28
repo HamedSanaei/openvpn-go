@@ -71,12 +71,20 @@ guarantees.
   `route-nopull`, byte limits or mandatory protocol and security checks.
   Prefixes are literal text. Applications requiring an address allow-list
   must check the canonical tunnel snapshot before forwarding packets.
-- Under route `PushAccept`, a `redirect-gateway` advisory may be empty or
+- [Live route and DNS updates](TUNNEL.md#live-route-and-dns-updates)
+  require explicit client opt-in and the active authenticated TLS reader.
+  Apply the same policy to removals and replacements. Treat each snapshot
+  as a new adapter generation and keep the host leak policy active across
+  rollback. Updates cannot change keys, identity, framing or packet limits.
+- Under route `PushAccept`, one `redirect-gateway` or `redirect-private` request may be empty or
   contain one occurrence of each supported flag. The recognized flags are
   `local`, `autolocal`, `def1`, `bypass-dhcp`, `bypass-dns`,
   `block-local`, `ipv6` and `!ipv4`. This parser treats `local` and
   `autolocal` as mutually exclusive and requires `ipv6` with `!ipv4`.
-  The advisory does not create a route. [Community 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Community 2.7.9 manual](https://github.com/OpenVPN/openvpn/blob/v2.7.9/doc/man-sections/vpn-network-options.rst)
+  The snapshot retains these flags without creating a route. A simultaneous
+  `bypass-dns` and `block-outside-dns` fails negotiation. Adapters must
+  authorize pre-VPN gateway exclusions and enforce required DNS protections
+  before acknowledging setup. [Adapter contract](TUNNEL.md#routing-and-dns-policy) · [Community 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) · [Community 2.7 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/)
 - Retry transport timeouts and I/O loss with bounded per-attempt resources.
   Treat a UDP packet rejected before authentication as an input drop.
   Authentication failure from a verified peer is terminal by default and
@@ -92,7 +100,12 @@ guarantees.
 Use standard Go TLS, X.509, randomness, AES, HMAC and AEAD primitives.
 Introduce ChaCha20-Poly1305 only through a reviewed maintained Go module
 if required by the chosen toolchain. Use TLS 1.2 and 1.3 under Go's secure
-cipher defaults. Control wrappers and AEAD tag/nonce formatting follow the
+cipher defaults. A [client TLS policy](PROFILE.md#tls-restrictions) may
+limit TLS 1.2 to ECDHE AEAD suites, select one exchange group, require
+specific leaf usages or restrict certificate signatures and public keys.
+Revocation and certificate restrictions must pass on the same verified
+server path. TLS 1.3 suite selection remains with Go. Control wrappers and
+AEAD tag/nonce formatting follow the
 [protocol baseline](PROTOCOL_BASELINE.md). Disable compression, non-AEAD
 data ciphers, replays without verification, SHA-1 certificate signatures
 and automatic fallback to legacy key derivation. HMAC-SHA1 for an explicitly

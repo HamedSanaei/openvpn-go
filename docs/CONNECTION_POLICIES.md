@@ -200,9 +200,12 @@ for ordinary IPv6; TCP retains the 65,535-byte frame limit. These are
 absolute ceilings, not path MTU guarantees. Custom packet transports
 retain their configured limit unless they expose a smaller positive
 `PacketSizeLimit() int`. The legacy UDP fragment path budgets each
-encrypted fragment separately, including its four-byte fragment header and
-the uncompressed LZO marker, and bounds the reassembled packet by the
-configured packet limit and 32-fragment capacity. A configured IPv6 tunnel
+encrypted fragment separately, including its four-byte fragment header.
+The inner limit is bounded by the configured packet limit and 32 aligned
+fragment payloads. Subtract one byte per whole packet from the available
+wire capacity for `comp-lzo no` or `compress stub`, including when
+fragmentation is disabled. Valid TUN packets incur no `stub-v2` overhead.
+A configured IPv6 tunnel
 requires a ceiling of at least 1280. `ControlInfo.Tunnel.MTU` and
 `ControlInfo.MaxTunnelPacketSize` both report the same effective inner
 ceiling. Packets above that ceiling are dropped by forwarding. Oversized
@@ -225,8 +228,56 @@ For example, an outer MTU of 1500 yields an inner ceiling of 1448 or
 1428 bytes. TCP transport adds a two-byte frame length and uses the
 outer TCP stack's segmentation and PMTU handling.
 
-`xray.Options.MSSMTU` or `ovpn-xray -mss-mtu` optionally lowers existing
+Set `client.Endpoint.MSSFix` to a `tunnel.MSSFix` to lower existing TCP
+MSS options on complete SYN and SYN-ACK packets in both directions for
+any client tunnel adapter. The zero value and profiles without `mssfix`
+preserve packet contents. [OpenVPN 2.6 manual](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/)
+
+| Profile | Mode | Meaning of Max |
+|---|---|---|
+| `mssfix 0` | `MSSDisabled` | Zero disables this endpoint policy. |
+| `mssfix N` | `MSSPayload` | UDP payload including the encrypted OpenVPN frame. |
+| `mssfix N mtu` | `MSSMTU` | Full UDP datagram including the base IP header. Subtract 28 bytes on IPv4 and 48 on IPv6 before accounting for OpenVPN. |
+| `mssfix N fixed` | `MSSFixed` | Inner IP size on UDP or TCP. |
+
+A bare directive uses the configured `fragment` payload limit or
+`1492 mtu`. UDP-derived modes subtract 24 bytes for DATA_V2 or 21 for
+DATA_V1, one byte for uncompressed LZO or swap stub framing, and four
+bytes for fragmentation. Plain TUN and stub-v2 use no marker byte. They also respect the aligned single
+fragment limit. TCP transport rejects UDP-derived modes. A custom UDP
+transport that conceals the peer family should specify `udp6` for IPv6.
+Allow separately for proxy headers and IP extensions.
+
+Limits above 65535 or leaving less than 68 bytes of inner budget are
+invalid. Each connection caps its result at the effective inner MTU,
+then subtracts 40 for inner IPv4 or 60 for inner IPv6. Optional headers
+are excluded per RFC 6691. This policy never increases an MSS or adds
+a missing option. It leaves IP fragments, authenticated TCP headers and
+malformed option lists alone. Adjusting the MSS leaves the tunnel MTU
+and non-TCP traffic unchanged.
+
+`xray.Options.MSSMTU` or `ovpn-xray -mss-mtu` independently lowers existing
 TCP MSS options on complete IPv4 and IPv6 SYN and SYN-ACK packets in
 both directions. The adapter uses the lower of that ceiling and the
-generation's known MTU and updates the TCP checksum. Fragments and TCP
+generation's known MTU and updates the TCP checksum. If both policies
+apply, the lower ceiling wins. Fragments and TCP
 authentication options are left intact. [RFC 1191](https://www.rfc-editor.org/rfc/rfc1191) · [RFC 8201](https://www.rfc-editor.org/rfc/rfc8201) · [RFC 6691](https://www.rfc-editor.org/rfc/rfc6691)
+
+## Session expiry
+
+Set `client.Config.SessionTimeout` for an absolute limit and
+`InactiveTimeout` with optional `InactiveBytes` for an activity threshold.
+Use whole seconds through 4294967295. Zero disables the corresponding
+local timer. A positive byte threshold needs a positive interval.
+The authenticated initial push can request the same limits via
+`session-timeout` and `inactive`, subject to pull filters. Local and
+peer inactivity windows are independent. The first expiry ends the session.
+
+Timers begin when the data channel opens. Each window restarts when
+combined successful outbound and accepted inbound tunnel bytes reach its
+threshold. Excess bytes do not carry over. Control messages, keepalives,
+rejected packets and key rotations do not count. The existing maintenance
+tick checks expiry, so delivery of the terminal error can lag the deadline.
+A late packet cannot restart an expired window. Soft resets preserve
+the timers. A new connection gets new windows. `Run` returns
+`client.CodeSessionExpired` without failover or an automatic retry.
