@@ -11,6 +11,7 @@ references beside the affected requirement or behavior.
 | Client live updates (B06, FR-025) | [OpenVPN wire draft §6.7](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-6.7) and [§8.4](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html#section-8.4) | Public capability, replacement and removal semantics. The option subset, queue limit and rollback policy are project decisions. The synthetic peer uses project-generated certificates and independently constructed key-method fields and control commands. | [TLS fixture](../tests/interop/push_update_test.go) · [Adapter contract](TUNNEL.md#live-route-and-dns-updates) |
 | UDP data replay policy (B12, FR-012) | OpenVPN [2.6](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) and [2.7](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/) manuals, `--replay-window`, and [wire draft §§6–7](https://openvpn.github.io/openvpn-rfc/openvpn-wire-protocol.html) | Public protocol facts. Bounds and zero-value defaults are local API choices. Tests generate packet IDs, times and authenticated frames with project helpers. | [Security model](SECURITY_MODEL.md#bounds-and-cryptographic-policy) · [Replay tests](../internal/data/replay_test.go) |
 | Session expiry (B15, FR-017) | [Community manual](https://openvpn.net/community-docs/community-articles/openvpn-2-7-manual/), session-timeout, inactive and ping-timer-rem | Independently authored clock tests and generated PKI. Separate local and peer windows protect application policy. | [Peer evidence](../tests/interop/expiry_test.go) |
+| Qualification fixtures (C05) | [RFC 5280 validity](https://www.rfc-editor.org/rfc/rfc5280#section-4.1.2.5) and the existing manual references above | Generated server leaves and pins, independently authored timer and malformed push cases. No external test code. | [Coverage and peer versions](../tests/interop/README.md#c05-negotiation-and-framing-matrix) |
 | Optional rekey thresholds (FR-013, #255) | [OpenVPN 2.6 manual, Data Channel Renegotiation](https://openvpn.net/community-docs/community-articles/openvpn-2-6-manual/) | Public semantics of `reneg-bytes` and `reneg-pkts`. The `reneg-packets` alias and precise counter policy are project choices. Independently authored tests reuse synthetic PKI and generated packets. | [Feature ledger](FEATURE_LEDGER.md) · [Peer checks](../tests/interop/data_test.go) |
 | Initial scaffold and project documents | Project-authored at commit `5b4dafc1a80198e6dca4f5eee57834ee19a4de7a` | MIT | Initial Git commit and [LICENSE](../LICENSE) |
 | M0 specifications and policy | Independently authored for this project, 2026-11-26 | MIT | [M0 decision](adr/0006-m0-governance-and-scope.md) and [baseline](PROTOCOL_BASELINE.md) |
@@ -129,6 +130,14 @@ The beta archives carry the MIT license, Go and module notices,
 available module patent terms and the SPDX inventory. The separate
 reviewer verifies provenance and rights for the release revision.
 [SPDX inventory](sbom.spdx.json) · [Release policy](RELEASE.md)
+
+Run `python3 tools/release_audit.py --check docs/sbom.spdx.json` with the
+pinned Go toolchain. The [audit](../tools/release_audit.py) checks both
+SDK roles, profile, transport, tunnel and the inspector and Xray commands
+against the [reviewed inventory](../tools/release-audit.json) for all four
+targets. The SPDX file describes runtime dependencies. The exact source
+commit, artifact hashes and independent decisions belong to the
+[candidate record](RELEASE.md#sdk-candidate-evidence).
 
 Review every direct addition and the transitive modules it introduces
 before merging.

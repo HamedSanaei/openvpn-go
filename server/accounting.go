@@ -59,6 +59,9 @@ type SessionSnapshot struct {
 	RXBytes   uint64
 	TXPackets uint64
 	TXBytes   uint64
+	// Rekeys counts successful data-key promotions on this session, excluding
+	// initial key installation, failed exchanges and reconnects.
+	Rekeys uint64
 
 	// Drop counters are cumulative fixed-size counters for packet-local data
 	// failures, identity/authorization failures and bounded queue or shutdown
@@ -214,6 +217,7 @@ func sessionSnapshotLocked(session *serverSession) SessionSnapshot {
 		RXBytes:              session.rxBytes.Load(),
 		TXPackets:            session.txPackets.Load(),
 		TXBytes:              session.txBytes.Load(),
+		Rekeys:               session.rekeys.Load(),
 		InvalidPayloadDrops:  session.invalidPayloadDrops.Load(),
 		SourceOwnershipDrops: session.sourceOwnershipDrops.Load(),
 		AuthenticationDrops:  session.authenticationDrops.Load(),

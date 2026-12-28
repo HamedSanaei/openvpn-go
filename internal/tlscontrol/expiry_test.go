@@ -24,3 +24,19 @@ func TestSessionTimersPush(t *testing.T) {
 		t.Fatalf("filter/disabled timers: %v", err)
 	}
 }
+
+func TestPushTimerWidthsAndEscapedSeparators(t *testing.T) {
+	p := pushState{allowed: []string{"AES-256-GCM"}}
+	ok, err := p.add([]byte(pushBase + ",ping 65535,ping-restart 65535,session-timeout 4294967295,inactive 4294967295 18446744073709551615"))
+	if !ok || err != nil || p.PingInterval != 65535*time.Second || p.PingTimeout != 65535*time.Second ||
+		p.SessionTimeout != 4294967295*time.Second || p.InactiveTimeout != 4294967295*time.Second || p.InactiveBytes != ^uint64(0) {
+		t.Fatalf("timer boundary lost precision: %v", err)
+	}
+	for _, option := range []string{"ping 65536", "ping-exit 0.5", "ping-restart 65536", "inactive 0.5", "inactive 4294967296", "session-timeout 1.9",
+		"inactive 2 18446744073709551616", "ping 1\\,route 10.1.0.1", "route 10.2.0.1\\,ping 1", "route \"10.1.0.1,route 10.2.0.2\""} {
+		candidate := pushState{allowed: []string{"AES-256-GCM"}}
+		if done, err := candidate.add([]byte(pushBase + "," + option)); done || err != ErrNegotiation {
+			t.Errorf("accepted %q: %v", option, err)
+		}
+	}
+}

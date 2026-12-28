@@ -24,7 +24,8 @@ func newUpdatePush(t testing.TB, policy tunnel.PushPolicy, extra string) *pushSt
 
 func TestPushUpdateKeepsRoutingRestrictions(t *testing.T) {
 	p := newUpdatePush(t, tunnel.PushPolicy{}, ",route 10.7.0.8 default net_gateway,redirect-private local,block-outside-dns")
-	for _, change := range []string{"redirect-gateway", "-block-outside-dns", "inactive 10", "compress stub-v2"} {
+	for _, change := range []string{"redirect-gateway", "-block-outside-dns", "inactive 10", "compress stub-v2",
+		"route 10.1.1.1\\,-dns", "dhcp-option DNS 10.6.0.1\\,route 10.2.0.1"} {
 		if err := p.updates.stage(p.Tunnel, []byte(change), p.policy); err != ErrNegotiation {
 			t.Fatalf("accepted %s: %v", change, err)
 		}

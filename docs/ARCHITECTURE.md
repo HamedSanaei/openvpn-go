@@ -2,14 +2,16 @@
 
 ## Architectural style
 
-Use a layered, ports-and-adapters design. The public API describes client behavior and packet boundaries. Internal packages implement protocol details. Platform-specific tunnel devices and application integrations remain adapters outside the protocol core.
+The client and experimental server share packet boundaries and protocol
+primitives. Each role has its own public lifecycle. Platform-specific
+tunnel devices and application integrations live outside the protocol core.
 
 ## Package map
 
 ```text
 openvpn-go/
   client/                 Public client lifecycle and configuration
-  server/                 Single-session server configuration contract (A01)
+  server/                 Experimental multi-client listener, sessions and accounting
   profile/                Public OVPN parser and validation
   transport/              Public packet transport contract; UDP/TCP adapters
   tunnel/                 Public packet I/O contract for the embedding app
@@ -25,6 +27,7 @@ openvpn-go/
     testkit/               Fake transports and deterministic test fixtures
   cmd/ovpn-inspect/        Diagnostic profile/packet inspection CLI
   integrations/xray/       Optional adapter; never imported by core packages
+  integrations/tun/        Optional Linux Layer 3 TUN for application-owned devices
   tests/interop/           Real OpenVPN server/client interoperability tests
   tests/fuzz/              Fuzz targets for untrusted input
   docs/                    Specifications, ADRs, security and roadmap
@@ -33,10 +36,13 @@ openvpn-go/
 ## Dependency direction
 
 [ADR 0011](adr/0011-server-boundaries.md) defines the client and server
-import graph, resource ownership and the single-session implementation plan.
+import graph and the original single-session plan. The current multi-client
+lifecycle is described [below](#experimental-server-api).
 The SDK build checks these boundaries with `go test -count=1 ./tests/architecture`.
 
 - client depends on transport, tunnel and internal packages.
+- server has its own admission and session registry and shares protocol
+  packages with the client. Neither role imports the other.
 - profile returns client configuration and shares validators with the
   internal packages. The client has no dependency on the profile grammar.
 - transport defines the packet transport port; concrete UDP/TCP adapters implement it.
@@ -74,6 +80,8 @@ Use standard or established cryptographic primitives. Implement protocol-specifi
 
 ## Data flow
 
+The outbound client path connects a caller-owned packet device to the remote server.
+
 ```mermaid
 flowchart TD
   App[Embedding application / 3x-ui adapter] --> Tunnel[Packet tunnel interface]
@@ -110,6 +118,7 @@ flowchart TD
 | `Client.Connect(ctx)` | Try endpoints in candidate order under the retry policy. Each attempt has distinct dial and handshake deadlines. An authenticated session takes ownership of its transport. |
 | `Client.State()`, `Client.ActiveEndpoint()` and `Client.ControlInfo()` | Concurrent-safe snapshots. Only an authenticated session publishes the active endpoint and its negotiated settings. |
 | `Client.Run(ctx, tunnel.PacketConn)` | Start one bidirectional forwarding run on an authenticated session. Two bounded packet buffers support one worker per direction. Join both workers before reconnecting or returning. The embedding application retains ownership of its tunnel. |
+| `Client.RunConfigured(ctx, device, configure)` | Acknowledge each tunnel configuration before forwarding. Return a rollback even on partial setup failure. With `Config.PushUpdate` enabled, a non-nil callback is required. |
 | `Client.Close()` | Cancel in-flight dial, handshake and forwarding, release the owned session, join operations and permanently close the client. Concurrent Close calls share one result. |
 | `client.Error` | Return a redacted operation and error code. Use `errors.As` to inspect the code and `errors.Is` for canceled, timed-out or closed operations. |
 | `transport.SocketDialer` | Provide native UDP datagrams or TCP length-framed packets. Both use a 16 KiB default limit. An oversized TCP input closes the stream. UDP drops the offending datagram and preserves the next boundary. |
@@ -119,6 +128,25 @@ tunnel ports permit concurrent reading and writing, retain no caller buffer,
 and discard a packet when the destination is too short. Cancellation before
 any TCP frame bytes are read or written leaves the stream usable. An
 interrupted partial frame closes it.
+
+`TunnelGeneration.Number` identifies the adapter configuration. Use
+`Connection` to correlate it with connection reports. A live update advances
+only `Number`, a reconnect advances both and a soft rekey advances neither.
+[Replacement and rollback](TUNNEL.md#live-route-and-dns-updates) ·
+[Client API](../client/doc.go) · [Migration guide](MIGRATION.md)
+
+## Experimental server API
+
+| Entry point | Contract |
+|---|---|
+| `server.NewTCP(cfg, listener)`, `server.NewUDP(cfg, socket)` | Validate configuration and take ownership of the transport only on success. Supply callbacks before constructing the server. |
+| `Server.Start(ctx, device)` | Run once with a borrowed, cancelable `tunnel.PacketConn`. Session exits leave admission running. On shutdown or fatal failure the server joins workers before returning. |
+| `Server.Sessions()`, `Server.Stats()` | Return detached session records and aggregate server counters respectively. A pending reservation can appear before activation. |
+| `Server.DisconnectSession(id)`, `Server.DisconnectUser(userID)` | Return whether one request was accepted or how many were accepted. Observe final accounting or record removal for completion. |
+| `Server.Close()` | Idempotently stop admission and sessions, close the owned transport and wait for cleanup. The application closes the device after `Start` returns. |
+
+See the [configuration contract](../server/doc.go), [accounting API](../server/accounting.go)
+and [3x-ui ownership and policy guide](INTEGRATIONS.md#3x-ui-integration-paths).
 
 ## M2 control session
 

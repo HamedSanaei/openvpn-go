@@ -51,6 +51,9 @@ The ordinary unit suite runs without a server.
 
 ## A11/A12 native server and real adapter qualification
 
+For the C06 multi-peer workload, isolated reference client commands and
+independent server telemetry, see [server load testing](../../docs/SERVER_LOAD.md).
+
 The optional Linux TUN adapter is tested without privileges using packet
 boundaries, cancellation, close and concurrency fixtures. The privileged
 real-TUN test is opt-in:
@@ -108,7 +111,7 @@ sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" \
     mount -t tmpfs tmpfs /run && mkdir -p /run/netns &&
     ip link set lo up &&
     exec go test -v -race -count=1 -timeout=15m \
-      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestAES192GCMOpenVPN$|^TestInteractiveAuthenticationOpenVPN$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$" ./tests/interop'
+      -run "^TestNativeServerOpenVPN|^TestNativeServerGoClientRealAdapter$|^TestNativeServerExampleExecutableAdapter$|^TestAES192GCMOpenVPN$|^TestInteractiveAuthenticationOpenVPN$|^TestControlOpenVPN26$|^TestDataOpenVPN26$|^TestDataIPv6OpenVPN26$|^TestDataRekeyOpenVPN26$|^TestTLSAuthVariantsOpenVPN26$|^TestNegotiationPolicyOpenVPN26$|^TestNativeUDPFrameLimitInAuthenticatedMTU$|^TestCommunity27EpochPolicy$|^TestPullFiltersOpenVPN$|^TestRekeyUsageOpenVPN$|^TestOpenVPNMSSFix$|^TestUDPFragmentAndStubOpenVPN$|^TestProfileTLSPolicyOpenVPN$|^TestSessionExpiryOpenVPN$|^TestTunnelMetadataOpenVPN$|^TestPushUpdateAuthenticatedRekeyAndDNS$|^TestServerTrustAndExternalIdentity$|^TestPinnedCertificateValidityOpenVPN$" ./tests/interop'
 ```
 
 Repeat with the pinned 2.7.9 executable and `OPENVPN_INTEROP_VERSION=2.7.9`.
@@ -121,6 +124,26 @@ unpinned peer. Capture the exact commit, timestamps, Go/kernel versions,
 peer digests, test names/subtests, PASS/FAIL/SKIP status and cleanup result in
 the compatibility matrix. A zero-match `-run` is not a passing qualification;
 a skipped privileged suite is never counted as a PASS.
+
+## C05 negotiation and framing matrix
+
+Use the full selector above on **each** modern peer and the legacy command
+below on **each** historical peer. Both sets use disposable PKI and generated
+credentials. Run the local cases with
+`go test -race ./client ./profile ./internal/tlscontrol ./internal/session ./internal/mss ./internal/data ./tests/interop`.
+Record each required subtest separately. A rejection case passes only on the
+specified failure. A positive connection or traffic case must also succeed.
+
+| Requirement | Pinned peer coverage | Independent or negative coverage |
+| --- | --- | --- |
+| Cipher agreement | 2.6.23 and 2.7.9 `TestAES192GCMOpenVPN` and `TestNegotiationPolicyOpenVPN26`. 2.4.12 and 2.5.11 `TestLegacyCommunityAEADPolicy`. | Exercise no common cipher and explicit fallback. No CBC negotiation. |
+| Server purpose, name, revocation and pin lifetime | 2.6.23 and 2.7.9 `TestProfileTLSPolicyOpenVPN`, `TestServerTrustAndExternalIdentity`, `TestPinnedCertificateValidityOpenVPN`. | Matching pins still reject expired and future leaves before the credential callback. Include wrong name, KU/EKU, wrong pin, revoked and stale CRL. |
+| SCRV1, CRV1 and OPEN_URL | 2.6.23 and 2.7.9 `TestInteractiveAuthenticationOpenVPN`. 2.4.12 and 2.5.11 `TestLegacyInteractiveAuthentication`. | Incorrect replies, cancellation and token reuse. The 2.4 management peer cannot perform OPEN_URL. Exclude that case from its pass count. |
+| Push parsing and live changes | 2.6.23 and 2.7.9 `TestPullFiltersOpenVPN` and `TestTunnelMetadataOpenVPN`. | `TestPullFilterContinuation` checks filtering across parts. `TestPushTimerWidthsAndEscapedSeparators` and `TestPushUpdateKeepsRoutingRestrictions` reject unsupported separator escapes in typed values. `TestPushUpdateAuthenticatedRekeyAndDNS` uses an independent TLS peer. No claim of a stock live-update sender. |
+| IPv6 prefixes and lifecycle | 2.6.23 and 2.7.9 `TestDataIPv6OpenVPN26`, `TestTunnelMetadataOpenVPN`, `TestSessionExpiryOpenVPN`, `TestRekeyUsageOpenVPN`. | `TestPushTimerWidthsAndEscapedSeparators` checks exact maximum values and rejects fractions or overflow before conversion. |
+| MSS budgets and checksums | 2.6.23 and 2.7.9 `TestOpenVPNMSSFix`. | `TestMSSBudget`, `TestMSSFragmentFramingBudget`, `TestMSSClamp`, `TestMSSMalformedAndUnrelated` cover underflow, markers, IPv4/IPv6 and malformed headers. |
+| Fragmentation, replay and compression | 2.6.23 and 2.7.9 `TestUDPFragmentAndStubOpenVPN`, `TestNegotiationPolicyOpenVPN26`. | `TestFragmentFramingCapacityAndSequenceWrap`, `TestFragmentRekeyDoesNotJoinGenerations` and `TestStubFramingRejectsCompressedAndEscapedTUN`. Only uncompressed forms are supported. |
+| Legacy exclusions and epoch negotiation | 2.7.9 `TestCommunity27EpochPolicy` verifies negotiation and unsolicited selection rejection. | [C09 exclusions](../../docs/FEATURE_LEDGER.md#legacy-feature-exclusions-c09) include unsupported static keys and legacy algorithms. No epoch traffic support. |
 
 ## Compare OpenVPN 3 Core with OpenVPN Go
 
@@ -194,7 +217,7 @@ peer="$(bash tests/interop/build-peer.sh "$version" "$lab")"
 go mod download
 sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
   OPENVPN_LEGACY_BIN="$peer" OPENVPN_LEGACY_VERSION="$version" \
-  unshare --net sh -c 'ip link set lo up && exec go test -race -v -count=1 -run "^TestLegacyCommunityAEADPolicy$" ./tests/interop'
+  unshare --net sh -c 'ip link set lo up && exec go test -race -v -count=1 -run "^TestLegacyCommunityAEADPolicy$|^TestLegacyInteractiveAuthentication$" ./tests/interop'
 ~~~
 
 The legacy test first verifies that the strict default still rejects the
@@ -215,8 +238,7 @@ management `client-auth` dynamic CRV1 username change/response and temporary
 `TEMP` backoff on 2.4/2.5, and management `client-pending-auth` OPEN_URL on
 2.5. OpenVPN 2.4 lacks `client-pending-auth`, so legacy OPEN_URL is recorded
 as SKIP and covered by the independently authored protocol fixtures plus real
-2.6.23/2.7.9 tests. Add `^TestLegacyInteractiveAuthentication$` to the legacy
-`-run` regex above to execute it.
+2.6.23/2.7.9 tests. The legacy selector includes both suites.
 
 Run the explicit modern AES-192-GCM and B04/B05 interactive authentication
 qualification with either pinned 2.6.23 or 2.7.9 peer:

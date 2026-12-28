@@ -701,11 +701,14 @@ exit 1
 		}
 	})
 
+	// Give deferred management decisions the same headroom as OPEN_URL.
+	// The short rollover fixture can expire a pending decision before
+	// client-auth-nt arrives on 2.5. Keep the static rekey case separate.
 	t.Run("dynamic_crv1_management", func(t *testing.T) {
 		renamed := base64.StdEncoding.EncodeToString([]byte("renamed-user"))
 		mgmtPort := freeManagementPort(t)
 		port, echo, _ := startLegacyDataPeer(t, f, version, "tcp", "AES-256-GCM", "AES-256-GCM:AES-128-GCM",
-			"--management", "127.0.0.1", strconv.Itoa(mgmtPort), "--management-client-auth")
+			"--management", "127.0.0.1", strconv.Itoa(mgmtPort), "--management-client-auth", "--reneg-sec", "30")
 		conn := dialLegacyManagement(t, mgmtPort)
 		var mu sync.Mutex
 		var seen []string
@@ -745,7 +748,7 @@ exit 1
 	t.Run("temporary_auth_failure_management", func(t *testing.T) {
 		mgmtPort := freeManagementPort(t)
 		port, echo, _ := startLegacyDataPeer(t, f, version, "tcp", "AES-256-GCM", "AES-256-GCM:AES-128-GCM",
-			"--management", "127.0.0.1", strconv.Itoa(mgmtPort), "--management-client-auth")
+			"--management", "127.0.0.1", strconv.Itoa(mgmtPort), "--management-client-auth", "--reneg-sec", "30")
 		conn := dialLegacyManagement(t, mgmtPort)
 		var mu sync.Mutex
 		attempts := 0
@@ -782,8 +785,6 @@ exit 1
 			t.Skip("OpenVPN 2.4 has no client-pending-auth management command; covered by protocol fixtures")
 		}
 		mgmtPort := freeManagementPort(t)
-		// The shared legacy fixture renegotiates after two seconds; defer the
-		// initial OPEN_URL handoff past that timer so it is not mistaken for rekey.
 		port, echo, _ := startLegacyDataPeer(t, f, version, "tcp", "AES-256-GCM", "AES-256-GCM:AES-128-GCM",
 			"--management", "127.0.0.1", strconv.Itoa(mgmtPort), "--management-client-auth", "--reneg-sec", "30")
 		conn := dialLegacyManagement(t, mgmtPort)

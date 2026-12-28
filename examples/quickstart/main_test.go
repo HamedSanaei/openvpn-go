@@ -1,10 +1,28 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/hamedsanaei/openvpn-go/client"
 )
+
+func TestObserveTunnelGeneration(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	g := client.TunnelGeneration{Number: 2, Connection: 1, Reason: client.TunnelPushUpdate}
+	release, err := observeTunnel(ctx, g)
+	if err != nil || release == nil {
+		t.Fatalf("live update was not acknowledged with a rollback: %v", err)
+	}
+	cancel()
+	release()
+	if release, err := observeTunnel(ctx, g); release != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled setup returned rollback=%t err=%v", release != nil, err)
+	}
+}
 
 func TestLoadConfigBuildsExplicitVerifiedEndpoint(t *testing.T) {
 	dir := t.TempDir()

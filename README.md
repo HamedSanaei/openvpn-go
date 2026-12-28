@@ -5,10 +5,16 @@
 [![Docs](https://img.shields.io/badge/docs-repository%20docs-2f81f7.svg)](docs/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-An independent, modular Go implementation of the OpenVPN client protocol.
-A pure-Go OpenVPN client implementation with no CGO, OpenSSL, or external OpenVPN runtime dependency.
+Embed an OpenVPN [client](#client-api) or an experimental multi-client
+[server](#server-api-experimental) in a Go application. The protocol core
+uses pure Go and needs no CGO, OpenSSL or external OpenVPN daemon.
 
-> **Status:** M6 engineering checks and the M7 Xray adapter passed. The beta candidate awaits independent review and release approval.
+> **Release status** — The [beta plan](docs/RELEASE.md) covers the client,
+> profile inspector and Linux Xray adapter. Independent review and release
+> approval remain open. The native server is available for evaluation.
+> Production capacity remains unverified.
+
+[Migration guide](docs/MIGRATION.md) · [Supported modes and limits](docs/COMPATIBILITY_MATRIX.md) · [3x-ui embedding](docs/INTEGRATIONS.md#3x-ui-integration-paths)
 
 ## Quick Start
 
@@ -21,6 +27,16 @@ cd openvpn-go
 go run ./examples/quickstart -profile ./client.ovpn -credentials ./auth.txt
 ```
 
+Omit `-credentials` for certificate-only authentication. The quickstart
+connects, reports the negotiated settings and discards packets. It leaves
+the host network untouched. With a compatible exporter peer, add
+`-push-update` to observe new configuration generations after
+[live route and DNS changes](docs/TUNNEL.md#live-route-and-dns-updates).
+The example reports route and exclusion counts, keeps DNS details private
+and leaves the separate DNS capability advertisement disabled.
+Stop with Ctrl-C. For an inbound listener, follow the
+[isolated Linux server example](examples/server/README.md#isolated-linux-lab-run).
+
 From another Go module, install the package and adapt the
 [`examples/quickstart`](examples/quickstart) code into your application:
 
@@ -28,15 +44,21 @@ From another Go module, install the package and adapt the
 go get github.com/hamedsanaei/openvpn-go
 ```
 
-The minimum embedding flow is:
+After loading a verified profile into `cfg`, an application with a
+preconfigured packet device can use the original client flow.
 
 ```go
-root, err := os.OpenRoot(filepath.Dir(profilePath))
-// ... open profilePath and parse it with profile.Parse(file, profile.Options{Root: root})
-// cfg.TLS contains the verified CA/client identity and cfg.Endpoints the ordered remotes.
-c, err := client.New(cfg)
-// ... connect and read ControlInfo ...
-err = c.Run(ctx, device) // device is your caller-owned tunnel.PacketConn
+func forward(ctx context.Context, cfg client.Config, device tunnel.PacketConn) error {
+	c, err := client.New(cfg)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	if err := c.Connect(ctx); err != nil {
+		return err
+	}
+	return c.Run(ctx, device)
+}
 ```
 
 `profile.Parse` validates the profile before any network activity. Supply
@@ -102,7 +124,10 @@ The project does **not** claim a production capacity number until the 24h/72h so
 
 ## Explicit non-goals for the first release
 
-- Production server release qualification. The `server` package currently implements the experimental bounded A02–A12 server slices (including the optional Linux TUN adapter and isolated qualification harness): TCP/UDP TLS 1.2/1.3, exporter keys, DATA_V2, an optional ordered explicit `Config.DataCiphers` allow-list (empty preserves AES-256-GCM, AES-128-GCM and CHACHA20-POLY1305; AES-192-GCM is explicit-only; validated/runtime-filtered and detached before socket ownership), explicit opt-in authentication modes (`CertificateOnly` default, `CertificateAndPassword`, `OptionalCertificateAndPassword`, `PasswordOnly`) via a caller-owned concurrency-safe context-aware callback, additive leaf pins, construction-time CRL snapshots, optional explicit client-purpose checks, duplicate-identity policy (`DuplicateReject` default, `DuplicateAllow`), immutable identity continuity across soft-reset rekeys, bounded in-memory IPv4/IPv6 address pools (`subnet`, `net30`, `p2p`, dual-stack, preserving a single usable slot when fixed `ClientIP`/`ClientIPv6` is configured), outer control protection (`plain`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`) with stateless UDP cookies (`CookieAuto` default, `CookieForced`, `CookieDisabled`) and global pre-verification UDP crypto rate limiting, finite pending/session/rate budgets, persistent multi-client `Start` lifecycle (running until explicit shutdown or unrecoverable transport/tunnel error, deliberately replacing the A02 single-session return and 15 s global admission window with per-candidate timeouts and bounded persistent admission) with independent keepalive, key-ID rollover rekey and transient listener error resilience, authenticated IPv4/IPv6 inner-packet validation and current-owner source routing with bounded queue/drop accounting, validated typed route/DNS/redirect `PUSH_REPLY` generation with bounded continuation, detached session snapshots with monotonic payload and explicit drop counters, targeted session/user disconnect, a caller-owned admission/rekey policy hook, opt-in authenticated UDP outer source-endpoint migration (`AllowUDPFloat`, default disabled) for established DATA_V2 sessions, and a panic-safe exactly-once final accounting callback. Server-side classic key method 2, DATA_V1, compression, epoch, client-side server-endpoint migration, TCP/multipath migration, continuous CRL reloading, an embedded database/panel policy, host route/DNS/NAT provisioning and production capacity qualification remain separate roadmap work. The optional Linux TUN adapter and isolated native-server qualification harness are integration/evidence layers only; they do not add panel or database responsibilities to the SDK.
+- Production qualification of the [experimental server](#server-api-experimental).
+  See the [server contract](server/doc.go) for authentication modes, bounded
+  admission, address pools, UDP float, rekey and accounting.
+- AEAD epoch data channels, DCO and client-side server endpoint migration.
 - TAP / layer-2 bridging.
 - Legacy compression.
 - Weak or obsolete non-AEAD data ciphers.
@@ -173,6 +198,7 @@ interface connects to the local packet source and sink.
 ## Repository map
 
 - client/: public client lifecycle and configuration API.
+- server/: experimental multi-client TCP and UDP server API.
 - profile/: public OVPN profile parsing and validation.
 - transport/: public transport contracts and standard dialers.
 - tunnel/: packet-oriented tunnel interfaces.
@@ -226,6 +252,12 @@ caller-owned `tunnel.PacketConn` to `Client.Run` to exchange IP packets.
 `Client.Close` cancels I/O and releases the session. The embedding
 application configures its own tunnel interface and routes.
 [Architecture and lifecycle contract](docs/ARCHITECTURE.md#m1-public-api)
+
+Use `Client.RunConfigured` when host settings must be acknowledged before
+forwarding. A non-nil configurator is required with `Config.PushUpdate`.
+Review the [tunnel configuration contract](docs/TUNNEL.md#transactional-reconnect)
+and [session expiry behavior](docs/CONNECTION_POLICIES.md#session-expiry)
+before enabling these policies.
 
 `Client.Connect` tries the configured candidates under `Config.Retry`.
 `Client.Run` reconnects after transport loss while forwarding. Use

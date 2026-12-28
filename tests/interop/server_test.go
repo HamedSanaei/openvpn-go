@@ -761,11 +761,16 @@ func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) 
 
 func startNativeTestServerFull(t *testing.T, network string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn) {
 	t.Helper()
+	return startNativeTestServerAt(t, network, "127.0.0.1:0", cfg)
+}
+
+func startNativeTestServerAt(t *testing.T, network, address string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn) {
+	t.Helper()
 	var server *openserver.Server
 	var port uint16
 	var err error
 	if network == "tcp" {
-		listener, listenErr := net.Listen("tcp4", "127.0.0.1:0")
+		listener, listenErr := net.Listen("tcp4", address)
 		if listenErr != nil {
 			t.Fatal(listenErr)
 		}
@@ -776,7 +781,7 @@ func startNativeTestServerFull(t *testing.T, network string, cfg openserver.Conf
 			t.Fatal(err)
 		}
 	} else {
-		socket, listenErr := net.ListenPacket("udp4", "127.0.0.1:0")
+		socket, listenErr := net.ListenPacket("udp4", address)
 		if listenErr != nil {
 			t.Fatal(listenErr)
 		}
