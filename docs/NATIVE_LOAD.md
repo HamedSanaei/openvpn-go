@@ -1,5 +1,8 @@
 # Native load and lifecycle evidence
 
+For OpenVPN Community or Go clients driving the Go server, see the
+[multi-peer server harness](SERVER_LOAD.md). It uses a separate report schema.
+
 Run from a clean Linux checkout on a dedicated lab host. The test starts
 a signed Community peer with generated certificates and sends synthetic
 packets over a loopback-only Linux network namespace. It also creates a

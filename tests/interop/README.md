@@ -51,6 +51,9 @@ The ordinary unit suite runs without a server.
 
 ## A11/A12 native server and real adapter qualification
 
+For the C06 multi-peer workload, isolated reference client commands and
+independent server telemetry, see [server load testing](../../docs/SERVER_LOAD.md).
+
 The optional Linux TUN adapter is tested without privileges using packet
 boundaries, cancellation, close and concurrency fixtures. The privileged
 real-TUN test is opt-in:
