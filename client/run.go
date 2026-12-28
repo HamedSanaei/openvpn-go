@@ -366,10 +366,17 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 	case <-done:
 		// Both workers may be blocked on the device. Other shutdown signals
 		// can precede a typed transport failure, so preserve their ordering.
-		if errors.Is(status.Err(), session.ErrSessionExpired) {
+		cause := status.Err()
+		code := packetErrorCode(cause, CodeNetwork)
+		if peerTerminal(code) || code == CodeProtocol {
 			cancel()
+			result = <-results
+			if result.err.Code == CodeCanceled {
+				result = forwardError("session", cause, true)
+			}
+		} else {
+			result = <-results
 		}
-		result = <-results
 	case next := <-active.updates:
 		update = &next
 		stopReads()
