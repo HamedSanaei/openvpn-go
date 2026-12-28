@@ -86,3 +86,47 @@ func TestProfileTLSPolicyOpenVPN(t *testing.T) {
 		})
 	}
 }
+
+// A matching pin narrows the allowed chain. It never extends leaf validity.
+func TestPinnedCertificateValidityOpenVPN(t *testing.T) {
+	peer := interopPeer(t)
+	for _, state := range []string{"current", "expired", "future"} {
+		t.Run(state, func(t *testing.T) {
+			now := time.Now()
+			pki := testkit.NewPKIWithServer(t, func(leaf *x509.Certificate) {
+				switch state {
+				case "expired":
+					leaf.NotAfter = now.Add(-time.Minute)
+				case "future":
+					leaf.NotBefore = now.Add(time.Minute)
+				}
+			})
+			f := makePKIFixture(t, peer, pki)
+			port := f.start(t, "tcp", "tls", true)
+			cfg := f.config(pki, "tcp", "tls", port, false)
+			cfg.TLS.ServerFingerprints = []string{pki.ServerFingerprint()}
+			var calls atomic.Int32
+			cfg.Authentication.Credentials = func(context.Context) (client.Credentials, error) {
+				calls.Add(1)
+				return client.Credentials{Username: username, Password: password}, nil
+			}
+			c, err := client.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			err = c.Connect(t.Context())
+			_, active := c.ActiveEndpoint()
+			if state == "current" {
+				if err != nil || !active || calls.Load() != 1 {
+					t.Fatalf("current pin: err=%v active=%v calls=%d", err, active, calls.Load())
+				}
+				return
+			}
+			assertInteropCode(t, err, client.CodeCertificate)
+			if active || calls.Load() != 0 || c.Stats().Connections != 0 {
+				t.Fatalf("invalid certificate reached credentials or published a session")
+			}
+		})
+	}
+}

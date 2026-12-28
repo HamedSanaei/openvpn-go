@@ -129,6 +129,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] [B07](https://github.com/HamedSanaei/openvpn-go/issues/248) Apply ordered client pull filters and route/DNS suppression across authenticated replies. Check profile inspection, precedence, mandatory options and Community server pushes. [Policy](TUNNEL.md#ordered-pull-filters) · [Peer tests](../tests/interop/pull_filter_test.go)
 - [x] [B08](https://github.com/HamedSanaei/openvpn-go/issues/249) Retain dual-stack assignments, exclusions, redirects and DNS leak prevention requests in the authenticated tunnel snapshot. Check bounded push parsing and adapter rejection before forwarding. [Adapter contract](TUNNEL.md#routing-and-dns-policy) · [Peer tests](../tests/interop/tunnel_metadata_test.go)
 - [x] [B12](https://github.com/HamedSanaei/openvpn-go/issues/253) Bound the client and server UDP data replay policy. Verify authenticated per-key decisions, control isolation and resource use across concurrent sessions. [Replay tests](../internal/data/replay_test.go) · [UDP loopback](../server/replay_test.go) · [Benchmarks](PERFORMANCE_BENCHMARKS.md#data-replay-windows)
+- [x] [C05](https://github.com/HamedSanaei/openvpn-go/issues/262) Map [pinned peer tests and independent negative fixtures](../tests/interop/README.md#c05-negotiation-and-framing-matrix) and verify certificate validity even for matching pins.
 - [x] [B16](https://github.com/HamedSanaei/openvpn-go/issues/257) Add explicit client KU/EKU, certificate and TLS negotiation restrictions. Check unsupported controls, FIPS, default trust and certificate rejection before credentials. [Supported policy](PROFILE.md#tls-restrictions) · [Peer tests](../tests/interop/tls_policy_test.go)
 
 - [x] [#251](https://github.com/HamedSanaei/openvpn-go/issues/251) Support explicitly configured, bounded UDP fragmentation independently of provider, identity and uncompressed framing. [Reordering, expiry, overflow, replay and key change tests](../internal/session/framing_test.go)
@@ -152,6 +153,7 @@ recording test evidence for a task.
 | B08 | FR-020, FR-023, FR-024, SEC-002, SEC-003, SEC-005, NFR-004 |
 | B15 | FR-013, FR-017, FR-023, NFR-012 |
 | B12 | FR-010, FR-012, FR-013, SEC-004, NFR-012 |
+| C05 | FR-006, FR-011, FR-013, FR-014, FR-017, FR-023, FR-024, FR-025, SEC-001, SEC-006 |
 | B16 | FR-005, FR-006, FR-014, FR-023, SEC-001, SEC-002, SEC-007, SEC-009 |
 | M1-001–M1-002, M1-010 | NFR-002, NFR-009 |
 | M1-003–M1-005 | FR-017, FR-019, FR-020, NFR-001, NFR-004 |

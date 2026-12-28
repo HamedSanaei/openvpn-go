@@ -146,7 +146,7 @@ jobs:
           path: evidence/
 
   legacy:
-    name: Legacy AEAD policy OpenVPN ${{ matrix.version }}
+    name: Legacy AEAD and authentication OpenVPN ${{ matrix.version }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -169,7 +169,7 @@ jobs:
           sudo apt-get install -y build-essential pkg-config libssl-dev libcap-ng-dev
           peer="$(OPENVPN_BUILD_JOBS=4 bash tests/interop/build-peer.sh "$OPENVPN_LEGACY_VERSION" "$RUNNER_TEMP/openvpn")"
           echo "OPENVPN_LEGACY_BIN=$peer" >> "$GITHUB_ENV"
-      - name: Record the isolated AEAD negotiation
+      - name: Record isolated AEAD and authentication cases
         run: |
           go mod download
           mkdir -p evidence
@@ -178,7 +178,7 @@ jobs:
           test "$version_status" -le 1
           sudo env PATH="$PATH" GOTOOLCHAIN=local GOMODCACHE="$(go env GOMODCACHE)" GOPROXY=off \
             OPENVPN_LEGACY_BIN="$OPENVPN_LEGACY_BIN" OPENVPN_LEGACY_VERSION="$OPENVPN_LEGACY_VERSION" \
-            unshare --net sh -c 'ip link set lo up && exec go test -race -json -count=1 -timeout 2m -run "^TestLegacyCommunityAEADPolicy$" ./tests/interop' \
+            unshare --net sh -c 'ip link set lo up && exec go test -race -json -count=1 -timeout 5m -run "^TestLegacyCommunityAEADPolicy$|^TestLegacyInteractiveAuthentication$" ./tests/interop' \
             | tee evidence/legacy.jsonl
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
