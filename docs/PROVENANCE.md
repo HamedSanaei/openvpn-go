@@ -131,6 +131,14 @@ available module patent terms and the SPDX inventory. The separate
 reviewer verifies provenance and rights for the release revision.
 [SPDX inventory](sbom.spdx.json) · [Release policy](RELEASE.md)
 
+Run `python3 tools/release_audit.py --check docs/sbom.spdx.json` with the
+pinned Go toolchain. The [audit](../tools/release_audit.py) checks both
+SDK roles, profile, transport, tunnel and the inspector and Xray commands
+against the [reviewed inventory](../tools/release-audit.json) for all four
+targets. The SPDX file describes runtime dependencies. The exact source
+commit, artifact hashes and independent decisions belong to the
+[candidate record](RELEASE.md#sdk-candidate-evidence).
+
 Review every direct addition and the transitive modules it introduces
 before merging.
 
