@@ -848,7 +848,8 @@ func runLoadWindow(t *testing.T, settings loadSettings, tunnels []loadTunnel, ec
 	return sample
 }
 
-func readLoadResources(t *testing.T, sample *loadSample) {
+// The return value reports whether all three kernel UDP counters were read.
+func readLoadResources(t *testing.T, sample *loadSample) bool {
 	t.Helper()
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
@@ -876,23 +877,28 @@ func readLoadResources(t *testing.T, sample *loadSample) {
 				names = strings.Fields(line)
 				continue
 			}
+			var inputOK, receiveOK, sendOK bool
 			for i, value := range strings.Fields(line) {
 				if i >= len(names) {
 					break
 				}
-				count, _ := strconv.ParseUint(value, 10, 64)
+				count, parseErr := strconv.ParseUint(value, 10, 64)
 				switch names[i] {
 				case "InErrors":
+					inputOK = parseErr == nil
 					sample.KernelUDPErrors = count
 				case "RcvbufErrors":
+					receiveOK = parseErr == nil
 					sample.KernelUDPReadDrops = count
 				case "SndbufErrors":
+					sendOK = parseErr == nil
 					sample.KernelUDPWriteDrops = count
 				}
 			}
-			break
+			return inputOK && receiveOK && sendOK
 		}
 	}
+	return false
 }
 
 func processLoadCPU(t *testing.T) float64 {

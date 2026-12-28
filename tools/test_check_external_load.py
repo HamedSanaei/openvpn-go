@@ -290,6 +290,9 @@ class ExternalLoadGateTest(unittest.TestCase):
                                 started_at=iso(start), finished_at=iso(end), cpu_seconds=1.0, fds=5,
                                 goroutines=5, gomaxprocs=2, heap_bytes=256, rss_bytes=512,
                                 allocations=2, allocated_bytes=64,
+                                udp_rcvbuf_requested_bytes=0, udp_rcvbuf_effective_bytes=212992,
+                                kernel_udp_receive_buffer_errors=0, kernel_udp_send_buffer_errors=0,
+                                kernel_udp_input_errors=0,
                                 server=counters(1000 if i < 4 else 1000*warmup, 2 if i == 2 else 0)))
             start = end
         samples[-1]["total"] = counters(3000 + 1000*warmup, 2)
@@ -323,8 +326,24 @@ class ExternalLoadGateTest(unittest.TestCase):
         with self.assertRaisesRegex(check_external_load.InvalidEvidence, "server-only"):
             self.check_go_server(samples)
 
+    def test_go_server_requires_stable_socket_evidence_even_when_all_echoes_match(self):
+        samples = self.go_server_case()
+        for sample in samples:
+            sample.update(udp_rcvbuf_requested_bytes=1048576, udp_rcvbuf_effective_bytes=2097152)
+        self.assertEqual(self.check_go_server(samples)["peer"]["udp_rcvbuf_effective_bytes"], 2097152)
+        for key in ("kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors", "kernel_udp_input_errors"):
+            bad = copy.deepcopy(samples)
+            bad[0][key] = 3
+            with self.assertRaisesRegex(check_external_load.InvalidEvidence, key):
+                self.check_go_server(bad)
+            del bad[0][key]
+            with self.assertRaisesRegex(check_external_load.InvalidEvidence, key):
+                self.check_go_server(bad)
+
     def test_go_server_rejects_incomplete_or_unrelated_evidence(self):
         for change in (
+            lambda s: s[0].pop("udp_rcvbuf_requested_bytes"),
+            lambda s: s[1].update(udp_rcvbuf_effective_bytes=1),
             lambda s: s.pop(), lambda s: s.pop(1), lambda s: s[1].update(final=True),
             lambda s: s[1].update(profile_sha256="f"*64), lambda s: s[0].update(pause_us=10),
             lambda s: s[1].update(started_at=iso(BASE)), lambda s: s[0].update(rss_bytes=0),

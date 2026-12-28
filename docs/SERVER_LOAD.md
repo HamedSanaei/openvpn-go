@@ -109,6 +109,18 @@ OPENVPN_LOAD_WARMUP=10 OPENVPN_LOAD_REKEY=30 OPENVPN_LOAD_PAUSE_US=1000 OPENVPN_
   "$out/interop.test" -test.v -test.run '^TestServerLoad$' -test.timeout=12m
 ```
 
+Leave `OPENVPN_SERVER_LOAD_RCVBUF` unset for the kernel default. For a
+controlled UDP comparison, set it on the server to a positive byte count
+up to 64 MiB, for example `1048576`. This changes only the test listener.
+Compare `udp_rcvbuf_requested_bytes` (zero for default) with
+`udp_rcvbuf_effective_bytes` as reported by the socket. Linux can clamp
+the request and reports buffer space including overhead. Server
+`kernel_udp_*` fields are interval deltas from the network namespace.
+The initial baseline precedes client admission. The driver reports
+cumulative namespace counters. Use dedicated namespaces and never add
+the two sets together if they share a namespace. Any server namespace
+UDP input or socket buffer errors invalidate this comparison.
+
 After the readiness message, transfer only the disposable
 `server.jsonl.client.ovpn` over a private channel. Keep it mode 0600 and
 outside the checkout. The server waits up to five minutes for all peers.

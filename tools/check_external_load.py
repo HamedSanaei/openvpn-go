@@ -873,16 +873,14 @@ def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: 
         if timestamp(warmup, "finished_at") > timestamp(rows[0], "started_at"):
             raise InvalidEvidence("warmup overlaps measured traffic")
         driver = [warmup, *rows]
-    for row in driver:
-        if (count(row, "connections") != sessions or row["sent"] != row["received"]
-                or row["session_write_successes"] != row["sent"] or row["delivered_to_application"] != row["received"]
-                or row["unmatched_responses"]):
-            raise InvalidEvidence("client stage mismatch, loss or reconnect")
-
     samples = read_jsonl(path, "Go server telemetry")
     sums = dict.fromkeys(SERVER_TOTALS, 0)
     first = samples[0]
     rekey = count(first, "rekey_seconds", 3600)
+    requested = count(first, "udp_rcvbuf_requested_bytes", 64 << 20)
+    effective = count(first, "udp_rcvbuf_effective_bytes")
+    if not effective:
+        raise InvalidEvidence("missing effective server UDP receive buffer")
     previous = timestamp(first, "started_at")
     tolerance = dt.timedelta(seconds=CLOCK_TOLERANCE_SECONDS)
     if abs(previous - timestamp(driver[0], "started_at")) > tolerance:
@@ -898,6 +896,13 @@ def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: 
                 or count(sample, "rekey_seconds") != rekey
                 or any(count(sample, k) != settings[k] for k in ("sessions", "windows", "window_seconds", "warmup_seconds", "pause_us"))):
             raise InvalidEvidence("server profile or workload mismatch")
+        if (count(sample, "udp_rcvbuf_requested_bytes") != requested
+                or count(sample, "udp_rcvbuf_effective_bytes") != effective):
+            raise InvalidEvidence("server UDP receive buffer changed")
+        for key in ("kernel_udp_receive_buffer_errors", "kernel_udp_send_buffer_errors", "kernel_udp_input_errors"):
+            errors = count(sample, key)
+            if errors:
+                raise InvalidEvidence(f"server namespace sample {index} recorded {key}={errors}")
         end = timestamp(sample, "finished_at")
         if timestamp(sample, "started_at") != previous or end <= previous:
             raise InvalidEvidence("noncontiguous server intervals")
@@ -924,6 +929,12 @@ def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: 
     check_server_counts(total, sessions, final=True)
     if any(count(total, k) != value for k, value in sums.items()):
         raise InvalidEvidence("server samples disagree with final totals")
+    for row in driver:
+        if (count(row, "connections") != sessions or row["sent"] != row["received"]
+                or row["session_write_successes"] != row["sent"] or row["delivered_to_application"] != row["received"]
+                or row["unmatched_responses"]):
+            raise InvalidEvidence("client stage mismatch, loss or reconnect")
+
     packets = sum(row["received"] for row in driver)
     size = sum(row["payload_bytes"] for row in driver) + 28 * packets
     if not (sums["authenticated_to_tunnel"] == sums["transport_writes"] == packets
@@ -943,6 +954,7 @@ def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: 
     if rekey and settings["windows"] * settings["window_seconds"] >= 2 * rekey and not total["min_peer_rekeys"]:
         raise InvalidEvidence("missing per-peer server rekey")
     return {"kind": "go-server", "samples": len(samples), "rekey_seconds": rekey, "cpu_seconds": cpu,
+            "udp_rcvbuf_requested_bytes": requested, "udp_rcvbuf_effective_bytes": effective,
             "started_at": first["started_at"], "finished_at": samples[-1]["finished_at"], "including_warmup": total}
 
 

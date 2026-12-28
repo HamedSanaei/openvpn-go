@@ -13,8 +13,11 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"strconv"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	"github.com/hamedsanaei/openvpn-go/server"
@@ -122,7 +125,34 @@ func serveLoadEcho(ctx context.Context, app transport.PacketConn, progress *fina
 	}
 }
 
-func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, progress *finalWindowProgress, onClose func(server.SessionSnapshot)) (*server.Server, uint16, func() error) {
+// Requested is zero when the lab keeps the kernel default. Linux can cap
+// and double a request, so always read back the actual socket setting.
+type ServerLoadUDPBuffer struct {
+	Requested int `json:"udp_rcvbuf_requested_bytes"`
+	Effective int `json:"udp_rcvbuf_effective_bytes"`
+}
+
+func loadUDPBuffer(fd int, value string, set bool) (*ServerLoadUDPBuffer, error) {
+	var b ServerLoadUDPBuffer
+	if set {
+		n, err := strconv.ParseUint(value, 10, 32)
+		if err != nil || n == 0 || n > 64<<20 {
+			return nil, errors.New("OPENVPN_SERVER_LOAD_RCVBUF must be 1..67108864 bytes")
+		}
+		b.Requested = int(n)
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, b.Requested); err != nil {
+			return nil, fmt.Errorf("set SO_RCVBUF: %w", err)
+		}
+	}
+	n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("SO_RCVBUF unavailable (value=%d, error=%v)", n, err)
+	}
+	b.Effective = n
+	return &b, nil
+}
+
+func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, address string, progress *finalWindowProgress, onClose func(server.SessionSnapshot)) (*server.Server, uint16, func() error, *ServerLoadUDPBuffer) {
 	t.Helper()
 	cfg := nativeServerConfig(t, pki)
 	cfg.Gateway, cfg.ClientIP = netip.MustParsePrefix("10.49.0.1/22"), netip.Addr{}
@@ -135,7 +165,21 @@ func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, addre
 		cfg.RekeyInterval = -1
 	}
 	cfg.OnSessionClosed = onClose
-	srv, port, app, wait := startNativeTestServerAt(t, settings.network, address, cfg)
+	var buffer *ServerLoadUDPBuffer
+	srv, port, app, wait := startNativeTestServerAt(t, settings.network, address, cfg, func(conn *net.UDPConn) error {
+		raw, err := conn.SyscallConn()
+		if err != nil {
+			return err
+		}
+		value, set := os.LookupEnv("OPENVPN_SERVER_LOAD_RCVBUF")
+		var optionErr error
+		if err := raw.Control(func(fd uintptr) {
+			buffer, optionErr = loadUDPBuffer(int(fd), value, set)
+		}); err != nil {
+			return err
+		}
+		return optionErr
+	})
 	done := make(chan error, 1)
 	go func() { done <- serveLoadEcho(t.Context(), app, progress) }()
 	t.Cleanup(func() {
@@ -148,7 +192,7 @@ func startLoadServer(t *testing.T, settings loadSettings, pki testkit.PKI, addre
 			t.Error("load echo did not stop")
 		}
 	})
-	return srv, port, wait
+	return srv, port, wait, buffer
 }
 
 // Close reports transport cleanup only. Start carries a late listener error,
@@ -186,6 +230,7 @@ func connectLoadPeers(t *testing.T, settings loadSettings, pki testkit.PKI, port
 }
 
 type serverLoadRow struct {
+	*ServerLoadUDPBuffer
 	Schema int                `json:"server_load_schema"`
 	Client string             `json:"client"`
 	Go     string             `json:"go_version"`
@@ -219,7 +264,7 @@ func serverLoadDriver(sample loadSample, community bool) (json.RawMessage, error
 func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.File) {
 	t.Helper()
 	pki := nativeLoadPKI(t, settings)
-	srv, port, _ := startLoadServer(t, settings, pki, "127.0.0.1:0", nil, nil)
+	srv, port, _, buffer := startLoadServer(t, settings, pki, "127.0.0.1:0", nil, nil)
 	tunnels := connectLoadPeers(t, settings, pki, port, peer)
 	initial := waitNativeSessions(t, srv, "all server load peers", func(sessions []server.SessionSnapshot) bool {
 		for _, s := range sessions {
@@ -262,7 +307,7 @@ func runServerLoad(t *testing.T, settings loadSettings, peer string, output *os.
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := enc.Encode(serverLoadRow{1, clientVersion, runtime.Version(), runtime.GOARCH, runtime.GOMAXPROCS(0), driver, counts}); err != nil {
+		if err := enc.Encode(serverLoadRow{buffer, 1, clientVersion, runtime.Version(), runtime.GOARCH, runtime.GOMAXPROCS(0), driver, counts}); err != nil {
 			t.Fatal(err)
 		}
 		if err := output.Sync(); err != nil {

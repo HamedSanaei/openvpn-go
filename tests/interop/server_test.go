@@ -761,11 +761,11 @@ func startNativeTestServer(t *testing.T, network string, cfg openserver.Config) 
 
 func startNativeTestServerFull(t *testing.T, network string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn) {
 	t.Helper()
-	srv, port, app, _ := startNativeTestServerAt(t, network, "127.0.0.1:0", cfg)
+	srv, port, app, _ := startNativeTestServerAt(t, network, "127.0.0.1:0", cfg, nil)
 	return srv, port, app
 }
 
-func startNativeTestServerAt(t *testing.T, network, address string, cfg openserver.Config) (*openserver.Server, uint16, transport.PacketConn, func() error) {
+func startNativeTestServerAt(t *testing.T, network, address string, cfg openserver.Config, configureUDP func(*net.UDPConn) error) (*openserver.Server, uint16, transport.PacketConn, func() error) {
 	t.Helper()
 	var server *openserver.Server
 	var port uint16
@@ -787,6 +787,12 @@ func startNativeTestServerAt(t *testing.T, network, address string, cfg openserv
 			t.Fatal(listenErr)
 		}
 		port = uint16(socket.LocalAddr().(*net.UDPAddr).Port)
+		if configureUDP != nil {
+			if err := configureUDP(socket.(*net.UDPConn)); err != nil {
+				_ = socket.Close()
+				t.Fatal(err)
+			}
+		}
 		server, err = openserver.NewUDP(cfg, socket)
 		if err != nil {
 			_ = socket.Close()

@@ -12,11 +12,69 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	"github.com/hamedsanaei/openvpn-go/profile"
 	"github.com/hamedsanaei/openvpn-go/server"
 )
+
+func TestServerLoadUDPBuffer(t *testing.T) {
+	// An unbound socket exercises Linux's actual limit and accounting rules
+	// without listening for traffic or requiring any host configuration.
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	effective := func() int {
+		n, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	initial := effective()
+	for _, invalid := range []string{"", "0", "-1", "+1", "1.5", " 1", "1K", "67108865", "4294967296"} {
+		if _, err := loadUDPBuffer(fd, invalid, true); err == nil {
+			t.Fatalf("accepted invalid receive buffer %q", invalid)
+		}
+	}
+	b, err := loadUDPBuffer(fd, "", false)
+	if err != nil || b.Requested != 0 || b.Effective != initial || effective() != initial {
+		t.Fatalf("default buffer: %+v, %v", b, err)
+	}
+	b, err = loadUDPBuffer(fd, "4096", true)
+	if err != nil || b.Requested != 4096 || b.Effective != effective() {
+		t.Fatalf("configured buffer: %+v, %v", b, err)
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4096); err != nil || b.Effective != effective() {
+		t.Fatalf("buffer request did not match kernel behavior: %+v, %v", b, err)
+	}
+	if _, err := loadUDPBuffer(-1, "", false); err == nil {
+		t.Fatal("accepted unavailable SO_RCVBUF")
+	}
+}
+
+func TestServerLoadKernelUDPDelta(t *testing.T) {
+	before := loadSample{KernelUDPErrors: 11, KernelUDPReadDrops: 3, KernelUDPWriteDrops: 4}
+	after := loadSample{KernelUDPErrors: 14, KernelUDPReadDrops: 5, KernelUDPWriteDrops: 4}
+	row := make(map[string]any)
+	if err := recordKernelUDPDelta(row, before, after); err != nil ||
+		row["kernel_udp_input_errors"] != uint64(3) || row["kernel_udp_receive_buffer_errors"] != uint64(2) ||
+		row["kernel_udp_send_buffer_errors"] != uint64(0) {
+		t.Fatalf("kernel UDP deltas: %v, %v", row, err)
+	}
+	for _, field := range []*uint64{&after.KernelUDPErrors, &after.KernelUDPReadDrops, &after.KernelUDPWriteDrops} {
+		keep := *field
+		*field = 0
+		if err := recordKernelUDPDelta(row, before, after); err == nil {
+			t.Fatal("accepted a kernel UDP counter reset")
+		}
+		*field = keep
+	}
+}
 
 func TestServerLoadDelta(t *testing.T) {
 	start := serverLoadBaseline{sessions: []server.SessionSnapshot{

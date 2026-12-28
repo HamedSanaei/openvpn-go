@@ -68,6 +68,21 @@ func (p *finalWindowProgress) complete(peers []server.SessionSnapshot, required 
 	return len(peers) > 0 && len(p.peers) == len(peers)
 }
 
+// These counters cover the whole network namespace, not just the lab socket.
+func recordKernelUDPDelta(row map[string]any, before, after loadSample) error {
+	for key, pair := range map[string][2]uint64{
+		"kernel_udp_input_errors":          {before.KernelUDPErrors, after.KernelUDPErrors},
+		"kernel_udp_receive_buffer_errors": {before.KernelUDPReadDrops, after.KernelUDPReadDrops},
+		"kernel_udp_send_buffer_errors":    {before.KernelUDPWriteDrops, after.KernelUDPWriteDrops},
+	} {
+		if pair[1] < pair[0] {
+			return fmt.Errorf("%s reset", key)
+		}
+		row[key] = pair[1] - pair[0]
+	}
+	return nil
+}
+
 func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	t.Helper()
 	endpoint, err := netip.ParseAddrPort(os.Getenv("OPENVPN_SERVER_LOAD_LISTEN"))
@@ -82,7 +97,11 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	pki := testkit.NewPKIForDuration(t, planned+2*time.Hour)
 	finals := make(chan server.SessionSnapshot, settings.sessions)
 	progress := &finalWindowProgress{window: uint32(settings.windows), peers: make(map[netip.Addr][2]time.Time)}
-	srv, _, wait := startLoadServer(t, settings, pki, endpoint.String(), progress, func(s server.SessionSnapshot) {
+	var previous loadSample
+	if settings.network == "udp" && !readLoadResources(t, &previous) {
+		t.Fatal("server kernel UDP counter baseline unavailable")
+	}
+	srv, _, wait, buffer := startLoadServer(t, settings, pki, endpoint.String(), progress, func(s server.SessionSnapshot) {
 		select {
 		case finals <- s:
 		default: // A replacement is already fatal. Never block server shutdown.
@@ -135,7 +154,9 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 			t.Fatal(err)
 		}
 		var resources loadSample
-		readLoadResources(t, &resources)
+		if !readLoadResources(t, &resources) && buffer != nil {
+			t.Fatal("server kernel UDP counters unavailable")
+		}
 		cpuNow := processLoadCPU(t)
 		var current runtime.MemStats
 		runtime.ReadMemStats(&current)
@@ -154,6 +175,14 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 		}
 		if resources.RSS == 0 {
 			t.Fatal("server RSS unavailable")
+		}
+		if buffer != nil {
+			row["udp_rcvbuf_requested_bytes"] = buffer.Requested
+			row["udp_rcvbuf_effective_bytes"] = buffer.Effective
+			if err := recordKernelUDPDelta(row, previous, resources); err != nil {
+				t.Fatal(err)
+			}
+			previous = resources
 		}
 		if final {
 			// Never persist a completion marker before validating the run.
