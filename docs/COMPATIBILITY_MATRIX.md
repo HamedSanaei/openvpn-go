@@ -876,3 +876,13 @@ timings and status details are in the
   policy and production capacity qualification remain unsupported/out of scope.
   No 3x-ui or schema changes were made. These results are not production
   certification.
+
+## Pinned leaf validity (C05)
+
+The Linux/amd64 Go 1.26.11 race run of `TestPinnedCertificateValidityOpenVPN`
+passed all three TCP cases against both Community 2.6.23 and 2.7.9.
+The Go client connected with a matching current leaf and requested credentials
+once. Matching expired and future leaves returned `CodeCertificate` with no
+credential request or connected session. `TestServerTrustAndExternalIdentity`
+also passed on both peers. The [C05 matrix](../tests/interop/README.md#c05-negotiation-and-framing-matrix)
+identifies the separate generated and live cases.
