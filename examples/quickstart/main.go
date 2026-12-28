@@ -35,7 +35,7 @@ func run() error {
 	certPath := flag.String("cert", "", "client certificate for an explicit remote")
 	keyPath := flag.String("key", "", "client private key for an explicit remote")
 	credentialsPath := flag.String("credentials", "", "file containing username and password on two lines")
-	pushUpdate := flag.Bool("push-update", false, "observe live route and DNS updates on modern TLS sessions")
+	pushUpdate := flag.Bool("push-update", false, "report configuration generations for live route and DNS updates")
 	useSystemRoots := flag.Bool("system-roots", false, "also trust the operating-system root store")
 	flag.Parse()
 

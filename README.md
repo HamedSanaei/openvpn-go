@@ -30,7 +30,10 @@ go run ./examples/quickstart -profile ./client.ovpn -credentials ./auth.txt
 Omit `-credentials` for certificate-only authentication. The quickstart
 connects, reports the negotiated settings and discards packets. It leaves
 the host network untouched. With a compatible exporter peer, add
-`-push-update` to observe [live route and DNS changes](docs/TUNNEL.md#live-route-and-dns-updates).
+`-push-update` to observe new configuration generations after
+[live route and DNS changes](docs/TUNNEL.md#live-route-and-dns-updates).
+The example reports route and exclusion counts, keeps DNS details private
+and leaves the separate DNS capability advertisement disabled.
 Stop with Ctrl-C. For an inbound listener, follow the
 [isolated Linux server example](examples/server/README.md#isolated-linux-lab-run).
 
