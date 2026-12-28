@@ -141,7 +141,7 @@ finished=$started
 write_manifest running
 set +e
 timeout --signal=TERM --kill-after=10 "${wall}s" \
-    go test -timeout="${wall}s" -run '^TestExternalNativeLoad$' -v ./tests/interop > "$out/test.log" 2>&1
+    go test -count=1 -timeout="${wall}s" -run '^TestExternalNativeLoad$' -v ./tests/interop > "$out/test.log" 2>&1
 test_status=$?
 set -e
 finished=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
@@ -150,7 +150,9 @@ write_manifest "$test_status"
 cat >&2 <<EOF
 External load test exit status: $test_status (outer wall limit ${wall}s)
 Evidence directory: $out
-Copy the peer monitor JSONL to $out/peer-monitor.jsonl, then run:
+For Community, copy the peer monitor JSONL to $out/peer-monitor.jsonl and run:
   python3 tools/check_external_load.py "$out" --max-loss-ppm ${OPENVPN_LOAD_MAX_LOSS_PPM:-10000}
+For the Go server, after successful server shutdown run:
+  python3 tools/check_external_load.py "$out" --server-telemetry /path/to/server.jsonl
 EOF
 exit "$test_status"

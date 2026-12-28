@@ -126,6 +126,7 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	enc := json.NewEncoder(out)
+	sequence := 0
 	emit := func(sessions []server.SessionSnapshot, final bool) {
 		now := time.Now()
 		after := serverLoadBaseline{sessions: sessions, stats: srv.Stats(), final: final}
@@ -138,8 +139,12 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 		cpuNow := processLoadCPU(t)
 		var current runtime.MemStats
 		runtime.ReadMemStats(&current)
+		sequence++
 		row := map[string]any{
-			"server_telemetry_schema": 1, "profile_sha256": digest, "network": settings.network,
+			"server_telemetry_schema": 2, "sequence": sequence,
+			"windows": settings.windows, "window_seconds": int(settings.duration / time.Second),
+			"warmup_seconds": int(settings.warmup / time.Second), "pause_us": int(settings.pause / time.Microsecond),
+			"profile_sha256": digest, "network": settings.network,
 			"go_version": runtime.Version(), "goarch": runtime.GOARCH, "gomaxprocs": runtime.GOMAXPROCS(0),
 			"sessions": settings.sessions, "rekey_seconds": int(settings.rekey / time.Second),
 			"started_at": last.UTC(), "finished_at": now.UTC(), "final": final, "server": counts,
@@ -147,11 +152,22 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 			"allocated_bytes": current.TotalAlloc - mem.TotalAlloc, "rss_bytes": resources.RSS,
 			"heap_bytes": resources.Heap, "goroutines": resources.Goroutines, "fds": resources.FDs,
 		}
-		if enc.Encode(row) != nil || out.Sync() != nil {
-			t.Fatal("failed to write server telemetry")
-		}
 		if resources.RSS == 0 {
 			t.Fatal("server RSS unavailable")
+		}
+		if final {
+			// Never persist a completion marker before validating the run.
+			total, err := first.delta(after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := total.validate(settings); err != nil {
+				t.Fatal(err)
+			}
+			row["total"] = total
+		}
+		if enc.Encode(row) != nil || out.Sync() != nil {
+			t.Fatal("failed to write server telemetry")
 		}
 		baseline, last, cpu, mem = after, now, cpuNow, current
 	}
@@ -186,11 +202,4 @@ func serveExternalLoad(t *testing.T, settings loadSettings, out *os.File) {
 		t.Fatal("insufficient per-peer traffic in final driver window")
 	}
 	emit(closed, true)
-	total, err := first.delta(baseline)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := total.validate(settings); err != nil {
-		t.Fatal(err)
-	}
 }

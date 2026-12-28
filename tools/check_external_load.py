@@ -2,8 +2,8 @@
 """Validate an external two-host load run before calling it a pass.
 
 The gate accepts a run directory produced by tests/interop/external-load.sh and
-requires the peer evidence collected by tests/interop/peer_evidence.py. It
-keeps the native-load comparison gate unchanged.
+requires either the Community peer monitor or explicit Go server telemetry.
+The Go server mode reconciles all traffic, including a separate warmup.
 """
 
 from __future__ import annotations
@@ -249,8 +249,9 @@ def validate_cleanup(path: Path) -> dict:
     return cleanup
 
 
-def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
-    if len(rows) != settings["windows"]:
+def validate_rows(rows: list[dict], settings: dict, *, warmup: bool = False) -> tuple[list[dict], dict]:
+    duration = settings["warmup_seconds" if warmup else "window_seconds"]
+    if len(rows) != (1 if warmup else settings["windows"]):
         raise InvalidEvidence("complete ordered window set is required")
     aggregate = {
         "sent": 0, "received": 0, "payload_bytes": 0, "queue_drops": 0,
@@ -260,7 +261,7 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
     previous_finish = None
     previous_client = {}
     client_resets = set()
-    for index, row in enumerate(rows, 1):
+    for index, row in enumerate(rows, 0 if warmup else 1):
         if count(row, "window", 2000) != index:
             raise InvalidEvidence("non-consecutive window set")
         if row.get("run_id") != settings["run_id"]:
@@ -270,7 +271,7 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         for key, expected in (
             ("sessions", settings["sessions"]),
             ("window_packets", settings["batch"]),
-            ("configured_seconds", settings["window_seconds"]),
+            ("configured_seconds", duration),
             ("warmup_seconds", settings["warmup_seconds"]),
             ("expected_windows", settings["windows"]),
             ("pause_us", settings["pause_us"]),
@@ -289,8 +290,8 @@ def validate_rows(rows: list[dict], settings: dict) -> tuple[list[dict], dict]:
         previous_finish = finished
         seconds = number(row, "seconds")
         utc_seconds = (finished - started).total_seconds()
-        duration_tolerance = max(0.05, min(1.0, settings["window_seconds"] * 0.01))
-        if utc_seconds < settings["window_seconds"] * 0.99 or seconds < settings["window_seconds"] * 0.99:
+        duration_tolerance = max(0.05, min(1.0, duration * 0.01))
+        if utc_seconds < duration * 0.99 or seconds < duration * 0.99:
             raise InvalidEvidence("measurement window is shorter than configured")
         if abs(utc_seconds - seconds) > duration_tolerance:
             raise InvalidEvidence("reported window duration does not match UTC elapsed time")
@@ -824,7 +825,102 @@ def validate_monitor(path: Path, rows: list[dict], environment: dict) -> dict:
     }
 
 
-def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None) -> tuple[dict, int]:
+SERVER_DROPS = {
+    "invalid_tunnel_input", "route_miss", "udp_float", "udp_queue_full", "udp_queue_shutdown",
+    "invalid_payload", "source_ownership", "authentication", "inbound_queue", "outbound_queue",
+    "early_rekey", "forwarding_write", "shutdown_queue",
+}
+SERVER_TOTALS = ("authenticated_to_tunnel", "transport_writes", "authenticated_bytes", "written_bytes", "rekeys")
+
+
+def check_server_counts(counters: dict, sessions: int, *, final: bool = False) -> None:
+    drops = counters.get("drops") if isinstance(counters, dict) else None
+    if not isinstance(drops, dict) or drops.keys() != SERVER_DROPS or any(count(drops, k) for k in drops):
+        raise InvalidEvidence("missing, unknown or nonzero server drop counters")
+    for stage, suffix in (("authenticated_to_tunnel", "delivered"), ("transport_writes", "writes")):
+        low = count(counters, "min_peer_" + suffix)
+        high = count(counters, "max_peer_" + suffix)
+        packets = count(counters, stage)
+        if low > high or (final and not low) or not low * (sessions - 1) + high <= packets <= high * (sessions - 1) + low:
+            raise InvalidEvidence("inconsistent per-peer server packet bounds")
+    if count(counters, "min_peer_rekeys") * sessions > count(counters, "rekeys"):
+        raise InvalidEvidence("inconsistent per-peer server rekeys")
+
+
+def validate_go_server(path: Path, directory: Path, rows: list[dict], settings: dict) -> dict:
+    sessions = settings["sessions"]
+    if sessions < 2 or settings["stage_schema"] != 1 or settings["drop_schema"] != 1:
+        raise InvalidEvidence("Go server comparison requires multiple peers and full client counters")
+    driver = rows
+    if settings["warmup_seconds"]:
+        warmup = read_object(directory / "metrics.jsonl.warmup.json", "warmup")
+        validate_rows([warmup], settings, warmup=True)
+        if timestamp(warmup, "finished_at") > timestamp(rows[0], "started_at"):
+            raise InvalidEvidence("warmup overlaps measured traffic")
+        driver = [warmup, *rows]
+    for row in driver:
+        if (count(row, "connections") != sessions or row["sent"] != row["received"]
+                or row["session_write_successes"] != row["sent"] or row["delivered_to_application"] != row["received"]
+                or row["unmatched_responses"]):
+            raise InvalidEvidence("client stage mismatch, loss or reconnect")
+
+    samples = read_jsonl(path, "Go server telemetry")
+    sums = dict.fromkeys(SERVER_TOTALS, 0)
+    first = samples[0]
+    rekey = count(first, "rekey_seconds", 3600)
+    previous = timestamp(first, "started_at")
+    tolerance = dt.timedelta(seconds=CLOCK_TOLERANCE_SECONDS)
+    if abs(previous - timestamp(driver[0], "started_at")) > tolerance:
+        raise InvalidEvidence("server and driver start times differ")
+    cpu = 0.0
+    for index, sample in enumerate(samples, 1):
+        final = index == len(samples)
+        if (count(sample, "server_telemetry_schema") != 2 or count(sample, "sequence") != index
+                or sample.get("final") is not final or ("total" in sample) != final):
+            raise InvalidEvidence("incomplete or unordered Go server telemetry")
+        if (sample.get("network") != settings["network"] or sample.get("profile_sha256") != settings["source"]["profile_sha256"]
+                or count(sample, "rekey_seconds") != rekey
+                or any(count(sample, k) != settings[k] for k in ("sessions", "windows", "window_seconds", "warmup_seconds", "pause_us"))):
+            raise InvalidEvidence("server profile or workload mismatch")
+        end = timestamp(sample, "finished_at")
+        if timestamp(sample, "started_at") != previous or end <= previous:
+            raise InvalidEvidence("noncontiguous server intervals")
+        if not final and abs((end - previous).total_seconds() - settings["window_seconds"]) > CLOCK_TOLERANCE_SECONDS:
+            raise InvalidEvidence("missing server interval")
+        previous = end
+        if not all(count(sample, k) for k in ("rss_bytes", "heap_bytes", "goroutines", "fds", "gomaxprocs")):
+            raise InvalidEvidence("missing server resource evidence")
+        count(sample, "allocations")
+        count(sample, "allocated_bytes")
+        cpu += number(sample, "cpu_seconds")
+        counters = sample.get("server")
+        check_server_counts(counters, sessions)
+        for k in sums:
+            sums[k] += count(counters, k)
+    if end + tolerance < timestamp(driver[-1], "finished_at") or cpu <= 0:
+        raise InvalidEvidence("server measurements do not cover driver traffic")
+    # The last row can span the UDP dead-peer timeout, but the measured
+    # workload must still have periodic samples up to its last interval.
+    if timestamp(driver[-1], "finished_at") - timestamp(samples[-1], "started_at") > dt.timedelta(
+            seconds=settings["window_seconds"]) + tolerance:
+        raise InvalidEvidence("missing server samples during the workload")
+    total = samples[-1]["total"]
+    check_server_counts(total, sessions, final=True)
+    if any(count(total, k) != value for k, value in sums.items()):
+        raise InvalidEvidence("server samples disagree with final totals")
+    packets = sum(row["received"] for row in driver)
+    size = sum(row["payload_bytes"] for row in driver) + 28 * packets
+    if not (sums["authenticated_to_tunnel"] == sums["transport_writes"] == packets
+            and sums["authenticated_bytes"] == sums["written_bytes"] == size):
+        raise InvalidEvidence("server and driver packet or byte totals differ")
+    if rekey and settings["windows"] * settings["window_seconds"] >= 2 * rekey and not total["min_peer_rekeys"]:
+        raise InvalidEvidence("missing per-peer server rekey")
+    return {"kind": "go-server", "samples": len(samples), "rekey_seconds": rekey, "cpu_seconds": cpu,
+            "started_at": first["started_at"], "finished_at": samples[-1]["finished_at"], "including_warmup": total}
+
+
+def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None,
+             server_path: Path | None = None) -> tuple[dict, int]:
     if not 0 <= max_loss_ppm <= MAX_LOSS_PPM:
         raise InvalidEvidence(f"loss budget must be between 0 and {MAX_LOSS_PPM} ppm")
     environment_path = directory / "metrics.jsonl.environment.json"
@@ -844,7 +940,14 @@ def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None) -> t
         key: cleanup["after_cleanup"][key] - cleanup["initial"][key]
         for key in ("heap_bytes", "stack_bytes", "rss_bytes", "fds", "goroutines")
     }
-    peer = validate_monitor(monitor_path, rows, settings)
+    if server_path is None:
+        peer = validate_monitor(monitor_path, rows, settings)
+        note = "Peer counter deltas are approximate sampled bounds. Adjacent windows may share boundary samples."
+    else:
+        peer = validate_go_server(server_path, directory, rows, settings)
+        max_loss_ppm = 0
+        aggregate["stage_evidence"]["attribution"] = "reconciled"
+        note = "Go server totals include warmup. Driver aggregates cover measured windows only."
 
     unmatched = aggregate["sent"] - aggregate["received"]
     loss_ppm = unmatched * 1_000_000 / aggregate["sent"]
@@ -876,7 +979,7 @@ def evaluate(directory: Path, max_loss_ppm: int, monitor_path: Path | None) -> t
         "peer": peer,
         "notes": [
             "PASS_SHORT is scoped to this response evidence set and is not a capacity, long-duration or release qualification.",
-            "Peer counter deltas are approximate sampled bounds; adjacent windows may share boundary samples.",
+            note,
             "A pass does not prove zero drops, no leak or peer headroom.",
         ],
     }
@@ -890,13 +993,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run_directory", type=Path)
     parser.add_argument("--max-loss-ppm", type=int, default=DEFAULT_MAX_LOSS_PPM)
-    parser.add_argument("--peer-monitor", type=Path)
+    evidence = parser.add_mutually_exclusive_group()
+    evidence.add_argument("--peer-monitor", type=Path)
+    evidence.add_argument("--server-telemetry", type=Path, help="require exact Go server accounting including warmup")
     parser.add_argument("--write-result", type=Path)
     args = parser.parse_args()
     if not 0 <= args.max_loss_ppm <= MAX_LOSS_PPM:
         parser.error(f"loss budget must be between 0 and {MAX_LOSS_PPM} ppm")
     try:
-        result, code = evaluate(args.run_directory, args.max_loss_ppm, args.peer_monitor)
+        result, code = evaluate(args.run_directory, args.max_loss_ppm, args.peer_monitor, args.server_telemetry)
     except InvalidEvidence as error:
         result, code = {"schema": SCHEMA, "status": "INVALID", "reason": str(error)}, 2
     except (KeyError, OSError, OverflowError, TypeError, ValueError) as error:
