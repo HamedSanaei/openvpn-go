@@ -8,31 +8,41 @@ import (
 
 	"github.com/hamedsanaei/openvpn-go/internal/session"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
+	"github.com/hamedsanaei/openvpn-go/internal/tlscontrol"
 	"github.com/hamedsanaei/openvpn-go/transport"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 )
 
-type expiringLink struct{ metadataLink }
+type expiringLink struct {
+	updateTestLink
+	cause error
+}
 
 func (e expiringLink) Err() error {
 	select {
 	case <-e.done:
-		return session.ErrSessionExpired
+		return e.cause
 	default:
 		return nil
 	}
 }
 
 func TestSessionExpiryDuringDeviceIOAndSetup(t *testing.T) {
-	for _, setup := range []bool{false, true} {
+	for _, tc := range []struct {
+		setup bool
+		cause error
+		want  ErrorCode
+	}{{false, session.ErrSessionExpired, CodeSessionExpired}, {true, session.ErrSessionExpired, CodeSessionExpired}, {false, tlscontrol.ErrNegotiation, CodeProtocol}} {
+		setup := tc.setup
 		synctest.Test(t, func(t *testing.T) {
 			local, peer := testkit.PacketPipe(1, 64)
 			defer peer.Close()
 			done := make(chan struct{})
 			c := retryClient(t, fallbackEndpoints[:1], RetryPolicy{MaxAttempts: UnlimitedAttempts},
 				testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) { return local, nil }))
+			c.config.PushUpdate = tc.want == CodeProtocol
 			c.handshakes[0] = func(_ context.Context, _ Endpoint, raw transport.PacketConn) (tunnel.PacketConn, error) {
-				return expiringLink{metadataLink{PacketConn: raw, done: done}}, nil
+				return expiringLink{updateTestLink{metadataLink{PacketConn: raw, done: done}, make(chan tunnel.Configuration)}, tc.cause}, nil
 			}
 			if err := c.Connect(t.Context()); err != nil {
 				t.Fatal(err)
@@ -68,7 +78,7 @@ func TestSessionExpiryDuringDeviceIOAndSetup(t *testing.T) {
 			synctest.Wait()
 			select {
 			case err := <-stopped:
-				assertCode(t, err, CodeSessionExpired)
+				assertCode(t, err, tc.want)
 				if c.Stats().Attempts != 1 || rolledBack == setup || errors.Is(err, ErrTunnelCleanup) != setup {
 					t.Fatalf("setup=%v, rollback=%v, attempts=%d, err=%v", setup, rolledBack, c.Stats().Attempts, err)
 				}
@@ -79,7 +89,7 @@ func TestSessionExpiryDuringDeviceIOAndSetup(t *testing.T) {
 					t.Fatal(err)
 				}
 			default:
-				t.Fatal("expiry did not join the forwarding workers")
+				t.Fatal("session exit did not join the forwarding workers")
 			}
 		})
 	}

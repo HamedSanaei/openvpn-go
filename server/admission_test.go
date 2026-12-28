@@ -1093,7 +1093,20 @@ func TestProtectedUDPPreAuthCryptoBudgetAndActiveSessionIsolation(t *testing.T) 
 			loadStartedAt := time.Now()
 			go func() {
 				defer loadFinished.Store(true)
+				// Keep the producer active across both round trips even on a
+				// fast in-memory socket. One burst per tick still exceeds the
+				// configured refill rate without racing the fixed input cap.
+				tick := time.NewTicker(5 * time.Millisecond)
+				defer tick.Stop()
 				for i := 0; i < maxLoadPackets; i++ {
+					if i > 0 && i%cfg.AdmissionBurst == 0 {
+						select {
+						case <-loadCtx.Done():
+							loadDone <- nil
+							return
+						case <-tick.C:
+						}
+					}
 					if loadCtx.Err() != nil {
 						loadDone <- nil
 						return
