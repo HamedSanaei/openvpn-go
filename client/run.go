@@ -346,8 +346,15 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 		readCtx, stopReads = context.WithCancel(ctx)
 		defer stopReads()
 	}
-	deviceWriteCtx, stopDeviceWrites := context.WithCancel(readCtx)
-	defer stopDeviceWrites()
+	status, _ := active.link.(sessionStatus)
+	var done <-chan struct{}
+	deviceWriteCtx := readCtx
+	var stopDeviceWrites context.CancelFunc
+	if status != nil {
+		done = status.Done()
+		deviceWriteCtx, stopDeviceWrites = context.WithCancel(readCtx)
+		defer stopDeviceWrites()
+	}
 	results := make(chan forwardingError, 2)
 	var workers sync.WaitGroup
 	workers.Go(func() {
@@ -356,11 +363,6 @@ func (c *Client) forwardSession(ctx context.Context, device tunnel.PacketConn, a
 	workers.Go(func() {
 		results <- forward(readCtx, ctx, active.link, device, outbound, false, &c.sent, &active.sent, &c.packetDrops)
 	})
-	status, _ := active.link.(sessionStatus)
-	var done <-chan struct{}
-	if status != nil {
-		done = status.Done()
-	}
 	var result forwardingError
 	var update *tunnel.Configuration
 	select {
