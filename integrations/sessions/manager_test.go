@@ -634,3 +634,121 @@ func TestReservationReleaseExactlyOnceAcrossCycles(t *testing.T) {
 		t.Fatalf("reused lease retained reservations: %+v", usage)
 	}
 }
+
+// TestHighLogicalConcurrencyAdmissionAndCleanup exercises simulated high
+// logical session concurrency (256 simultaneous leases without real encrypted
+// network sessions) to verify admission bounds, capacity rejection, concurrent
+// teardown, zero leaked reservations and lease reuse.
+func TestHighLogicalConcurrencyAdmissionAndCleanup(t *testing.T) {
+	const capacity = 256
+	const extra = 32
+	cfg := managerTestConfig(t)
+	adapter := AdapterReservation{BufferBytes: 4096, FileDescriptors: 1}
+	perLease, err := leaseUsage(cfg, transport.DefaultPacketSize, adapter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewWithResources(
+		Limits{Sessions: capacity, PacketBytes: capacity * transport.DefaultPacketSize},
+		ResourceLimits{
+			BufferBytes:     capacity * perLease.BufferBytes,
+			FileDescriptors: capacity * perLease.FileDescriptors,
+		},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	entered := make(chan struct{}, capacity)
+	release := make(chan struct{})
+	factory := func(ctx context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+		return nil, nil, errManagerTestStop
+	}
+
+	type attempt struct {
+		lease *Lease
+		err   error
+	}
+	start := make(chan struct{})
+	results := make(chan attempt, capacity+extra)
+	for i := range capacity + extra {
+		id := fmt.Sprintf("tenant-%03d", i)
+		go func() {
+			<-start
+			lease, err := m.StartWithResources(t.Context(), id, cfg, adapter, factory)
+			results <- attempt{lease, err}
+		}()
+	}
+	close(start)
+
+	admitted := make([]*Lease, 0, capacity)
+	rejected := 0
+	for range capacity + extra {
+		got := <-results
+		switch {
+		case got.err == nil:
+			admitted = append(admitted, got.lease)
+		case errors.Is(got.err, ErrCapacity):
+			rejected++
+		default:
+			t.Fatalf("unexpected admission error: %v", got.err)
+		}
+	}
+	if len(admitted) != capacity || rejected != extra {
+		t.Fatalf("admission = (admitted=%d, rejected=%d), want (%d, %d)", len(admitted), rejected, capacity, extra)
+	}
+	for range capacity {
+		select {
+		case <-entered:
+		case <-time.After(10 * time.Second):
+			t.Fatal("simulated leases did not enter device factory")
+		}
+	}
+	usage := m.Usage()
+	if usage.Sessions != capacity ||
+		usage.PacketBytes != capacity*transport.DefaultPacketSize ||
+		usage.BufferBytes != capacity*perLease.BufferBytes ||
+		usage.FileDescriptors != capacity*perLease.FileDescriptors {
+		t.Fatalf("saturated usage = %+v", usage)
+	}
+
+	// Concurrently stop half the leases and release the other half.
+	var wg sync.WaitGroup
+	waitCtx, waitCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer waitCancel()
+	for i, lease := range admitted {
+		if i%2 == 0 {
+			wg.Go(func() { lease.Stop() })
+		}
+	}
+	close(release)
+	wg.Wait()
+	for _, lease := range admitted {
+		if _, err := lease.Wait(waitCtx); err != nil {
+			t.Fatalf("lease wait failed: %v", err)
+		}
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("high-concurrency cleanup retained reservations: %+v", usage)
+	}
+
+	// Verify identifiers and full capacity are reusable after cleanup.
+	reused, err := m.StartWithResources(waitCtx, "tenant-000", cfg, adapter, func(context.Context) (tunnel.PacketConn, client.TunnelConfigurer, error) {
+		return nil, nil, errManagerTestStop
+	})
+	if err != nil {
+		t.Fatalf("re-admission after high-concurrency cleanup: %v", err)
+	}
+	if _, err := reused.Wait(waitCtx); err != nil {
+		t.Fatal(err)
+	}
+	if usage := m.Usage(); usage != (Usage{}) {
+		t.Fatalf("post-reuse usage = %+v", usage)
+	}
+}
