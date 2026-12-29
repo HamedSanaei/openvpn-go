@@ -335,3 +335,217 @@ func TestNativeUDPOversizedDatagramsDoNotTerminateAdmissionOrSession(t *testing.
 		}
 	}
 }
+
+func TestUDPDispatcherNativeAddrPortDispatchMigrateAndRelease(t *testing.T) {
+	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverConn.Close()
+
+	client1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client1.Close()
+
+	client2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client2.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	disp := newUDPDispatcher(ctx, serverConn, transport.DefaultPacketSize)
+	unbound := make(chan net.Addr, 4)
+	disp.onUnbound = func(_ []byte, remote net.Addr) {
+		unbound <- remote
+	}
+	loopDone := make(chan error, 1)
+	go func() { loopDone <- disp.readLoop() }()
+	defer func() {
+		cancel()
+		_ = serverConn.Close()
+		<-loopDone
+	}()
+
+	peer, ok := disp.registerPeer(client1.LocalAddr())
+	if !ok {
+		t.Fatal("failed to register native UDP peer")
+	}
+	defer peer.Close()
+
+	// Bound read via ReadFromUDPAddrPort + byAddrPort fast path.
+	if _, err := client1.WriteToUDP([]byte("bound-one"), serverConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	readCtx, readCancel := context.WithTimeout(ctx, 2*time.Second)
+	n, err := peer.ReadPacket(readCtx, buf)
+	readCancel()
+	if err != nil || string(buf[:n]) != "bound-one" {
+		t.Fatalf("bound read = (%q, %v)", buf[:n], err)
+	}
+
+	// Outbound write via WriteToUDPAddrPort + lock-free endpoint snapshot.
+	if err := peer.WritePacket(ctx, []byte("reply-one")); err != nil {
+		t.Fatal(err)
+	}
+	_ = client1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = client1.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "reply-one" {
+		t.Fatalf("client1 reply = (%q, %v)", buf[:n], err)
+	}
+
+	// Migrate endpoint and verify both byAddrPort and atomic endpoint update.
+	changed, committed := disp.migratePeer(peer, client2.LocalAddr(), ctx)
+	if !changed || !committed {
+		t.Fatalf("migratePeer = (%t, %t)", changed, committed)
+	}
+	if _, err := client2.WriteToUDP([]byte("bound-two"), serverConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	readCtx, readCancel = context.WithTimeout(ctx, 2*time.Second)
+	n, err = peer.ReadPacket(readCtx, buf)
+	readCancel()
+	if err != nil || string(buf[:n]) != "bound-two" {
+		t.Fatalf("migrated bound read = (%q, %v)", buf[:n], err)
+	}
+	if err := peer.WritePacket(ctx, []byte("reply-two")); err != nil {
+		t.Fatal(err)
+	}
+	_ = client2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, _, err = client2.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "reply-two" {
+		t.Fatalf("client2 reply = (%q, %v)", buf[:n], err)
+	}
+
+	// Old client1 endpoint must now be treated as unbound.
+	if _, err := client1.WriteToUDP([]byte("now-unbound"), serverConn.LocalAddr().(*net.UDPAddr)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case from := <-unbound:
+		if from.String() != client1.LocalAddr().String() {
+			t.Fatalf("unbound remote = %v, want %v", from, client1.LocalAddr())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("old migrated endpoint did not route to onUnbound")
+	}
+
+	// Closing peer releases both peers and byAddrPort maps cleanly.
+	_ = peer.Close()
+	disp.mu.Lock()
+	peersLen, apLen := len(disp.peers), len(disp.byAddrPort)
+	disp.mu.Unlock()
+	if peersLen != 0 || apLen != 0 {
+		t.Fatalf("dispatcher maps retained entries after close: peers=%d byAddrPort=%d", peersLen, apLen)
+	}
+
+	// Verify dual-stack [::] socket normalizes IPv4-mapped IPv6 peers consistently
+	// across ReadFromUDPAddrPort, byAddrPort lookup and WriteToUDPAddrPort.
+	t.Run("dual_stack_ipv4_mapped_peer", func(t *testing.T) {
+		dualConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6zero})
+		if err != nil {
+			t.Skipf("dual-stack IPv6 UDP unavailable: %v", err)
+		}
+		defer dualConn.Close()
+		dualPort := dualConn.LocalAddr().(*net.UDPAddr).Port
+
+		v4Client, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v4Client.Close()
+
+		dCtx, dCancel := context.WithCancel(t.Context())
+		defer dCancel()
+		dualDisp := newUDPDispatcher(dCtx, dualConn, transport.DefaultPacketSize)
+		dualUnbound := make(chan net.Addr, 2)
+		dualDisp.onUnbound = func(_ []byte, remote net.Addr) { dualUnbound <- remote }
+		dualDone := make(chan error, 1)
+		go func() { dualDone <- dualDisp.readLoop() }()
+		defer func() {
+			dCancel()
+			_ = dualConn.Close()
+			<-dualDone
+		}()
+
+		dstV4 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: dualPort}
+		if _, err := v4Client.WriteToUDP([]byte("hello-dual"), dstV4); err != nil {
+			t.Fatal(err)
+		}
+		var discovered net.Addr
+		select {
+		case discovered = <-dualUnbound:
+		case <-time.After(2 * time.Second):
+			t.Fatal("dual-stack socket did not report unbound IPv4 peer")
+		}
+		dualPeer, ok := dualDisp.registerPeer(discovered)
+		if !ok {
+			t.Fatalf("failed to register dual-stack IPv4 peer %v", discovered)
+		}
+		defer dualPeer.Close()
+
+		if _, err := v4Client.WriteToUDP([]byte("bound-dual"), dstV4); err != nil {
+			t.Fatal(err)
+		}
+		rCtx, rCancel := context.WithTimeout(dCtx, 2*time.Second)
+		n, err := dualPeer.ReadPacket(rCtx, buf)
+		rCancel()
+		if err != nil || string(buf[:n]) != "bound-dual" {
+			t.Fatalf("dual-stack bound read = (%q, %v)", buf[:n], err)
+		}
+		if err := dualPeer.WritePacket(dCtx, []byte("reply-dual")); err != nil {
+			t.Fatalf("dual-stack WriteToUDPAddrPort failed: %v", err)
+		}
+		_ = v4Client.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, _, err = v4Client.ReadFromUDP(buf)
+		if err != nil || string(buf[:n]) != "reply-dual" {
+			t.Fatalf("dual-stack client reply = (%q, %v)", buf[:n], err)
+		}
+	})
+}
+
+func BenchmarkUDPDispatcherNativeWritePacket(b *testing.B) {
+	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer serverConn.Close()
+	sinkConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sinkConn.Close()
+	go func() {
+		var buf [2048]byte
+		for {
+			if _, _, err := sinkConn.ReadFromUDPAddrPort(buf[:]); err != nil {
+				return
+			}
+		}
+	}()
+	ctx, cancel := context.WithCancel(b.Context())
+	defer cancel()
+	disp := newUDPDispatcher(ctx, serverConn, transport.DefaultPacketSize)
+	peer, ok := disp.registerPeer(sinkConn.LocalAddr())
+	if !ok {
+		b.Fatal("registerPeer failed")
+	}
+	defer peer.Close()
+	payload := make([]byte, 1400)
+	if err := peer.WritePacket(ctx, payload); err != nil {
+		b.Fatal(err)
+	}
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		if err := peer.WritePacket(ctx, payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.StopTimer()
+}

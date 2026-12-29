@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -29,36 +30,67 @@ type udpQueueCounters struct {
 type udpDispatcher struct {
 	ctx        context.Context
 	socket     net.PacketConn
+	udpConn    *net.UDPConn
 	limit      int
 	queueSize  int
 	onUnbound  func(packet []byte, remote net.Addr)
 	mu         sync.Mutex
 	peers      map[string]*udpPeer
+	byAddrPort map[netip.AddrPort]*udpPeer
 	writeGate  chan struct{}
 	queueDrops *udpQueueCounters
+}
+
+type udpEndpoint struct {
+	remote      net.Addr
+	addrPort    netip.AddrPort
+	hasAddrPort bool
+	stopped     bool
 }
 
 type udpPeer struct {
 	dispatcher *udpDispatcher
 	key        string
 	remote     net.Addr
+	addrPort   netip.AddrPort
+	hasAddr    bool
+	endpoint   atomic.Pointer[udpEndpoint]
 	queue      chan []byte
 	closed     chan struct{}
-	// stopped is protected by dispatcher.mu together with key, remote and
-	// dispatcher.peers. It synchronizes stop with endpoint enqueue and
-	// migration so no producer can enqueue after final queue drain.
+	// stopped is protected by dispatcher.mu together with key, remote,
+	// addrPort and dispatcher.peers/byAddrPort. It synchronizes stop with
+	// endpoint enqueue and migration so no producer can enqueue after final
+	// queue drain.
 	stopped  bool
 	stopOnce sync.Once
 	once     sync.Once
+
+	// Per-peer write cancellation watcher reused while WritePacket holds
+	// dispatcher.writeGate. Avoids per-packet AfterFunc/channel allocations
+	// and redundant SetWriteDeadline calls on un-interrupted writes.
+	writeMu           sync.Mutex
+	writeWatchChan    <-chan struct{}
+	writeWatchStop    func() bool
+	writeWatchGen     uint64
+	writeActive       bool
+	writeInterrupting bool
+	writeInterrupted  chan struct{}
 }
 
 func newUDPDispatcher(ctx context.Context, socket net.PacketConn, limit int) *udpDispatcher {
+	udpConn, _ := socket.(*net.UDPConn)
+	var byAddrPort map[netip.AddrPort]*udpPeer
+	if udpConn != nil {
+		byAddrPort = make(map[netip.AddrPort]*udpPeer, 16)
+	}
 	return &udpDispatcher{
 		ctx:        ctx,
 		socket:     socket,
+		udpConn:    udpConn,
 		limit:      limit,
 		queueSize:  control.DefaultDataQueueSize,
 		peers:      make(map[string]*udpPeer, 16),
+		byAddrPort: byAddrPort,
 		writeGate:  make(chan struct{}, 1),
 		queueDrops: &udpQueueCounters{},
 	}
@@ -70,7 +102,15 @@ func (d *udpDispatcher) readLoop() error {
 	buffer := make([]byte, transport.MaxPacketSize+1)
 	var backoff time.Duration
 	for d.ctx.Err() == nil {
-		n, remote, err := d.socket.ReadFrom(buffer)
+		var n int
+		var remote net.Addr
+		var ap netip.AddrPort
+		var err error
+		if d.udpConn != nil {
+			n, ap, err = d.udpConn.ReadFromUDPAddrPort(buffer)
+		} else {
+			n, remote, err = d.socket.ReadFrom(buffer)
+		}
 		if err != nil {
 			if d.ctx.Err() != nil {
 				return nil
@@ -96,6 +136,24 @@ func (d *udpDispatcher) readLoop() error {
 			return err
 		}
 		backoff = 0
+		if d.udpConn != nil {
+			if n <= 0 || n > d.limit || !ap.IsValid() {
+				continue // empty, oversized or truncated datagram
+			}
+			ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+			d.mu.Lock()
+			peer := d.byAddrPort[ap]
+			if peer != nil {
+				peer.enqueueLocked(buffer[:n])
+				d.mu.Unlock()
+				continue
+			}
+			d.mu.Unlock()
+			if d.onUnbound != nil {
+				d.onUnbound(buffer[:n], net.UDPAddrFromAddrPort(ap))
+			}
+			continue
+		}
 		if n <= 0 || n > d.limit || remote == nil {
 			continue // empty, oversized or truncated datagram
 		}
@@ -125,6 +183,9 @@ func (d *udpDispatcher) registerPeer(remote net.Addr) (*udpPeer, bool) {
 		return nil, false
 	}
 	d.peers[key] = peer
+	if d.byAddrPort != nil && peer.hasAddr {
+		d.byAddrPort[peer.addrPort] = peer
+	}
 	d.mu.Unlock()
 	return peer, true
 }
@@ -133,6 +194,9 @@ func (d *udpDispatcher) release(peer *udpPeer) {
 	d.mu.Lock()
 	if d.peers[peer.key] == peer {
 		delete(d.peers, peer.key)
+	}
+	if d.byAddrPort != nil && peer.hasAddr && d.byAddrPort[peer.addrPort] == peer {
+		delete(d.byAddrPort, peer.addrPort)
 	}
 	d.mu.Unlock()
 }
@@ -230,9 +294,23 @@ func (d *udpDispatcher) migratePeerKey(peer *udpPeer, target net.Addr, key strin
 		return false, false
 	}
 	delete(d.peers, peer.key)
+	if d.byAddrPort != nil && peer.hasAddr && d.byAddrPort[peer.addrPort] == peer {
+		delete(d.byAddrPort, peer.addrPort)
+	}
+	ap, hasAddr := udpAddrPort(target)
 	peer.key = key
 	peer.remote = target
+	peer.addrPort = ap
+	peer.hasAddr = hasAddr
+	peer.endpoint.Store(&udpEndpoint{
+		remote:      target,
+		addrPort:    ap,
+		hasAddrPort: hasAddr,
+	})
 	d.peers[key] = peer
+	if d.byAddrPort != nil && hasAddr {
+		d.byAddrPort[ap] = peer
+	}
 	return true, true
 }
 
@@ -271,13 +349,24 @@ func newUDPPeerWithQueue(dispatcher *udpDispatcher, remote net.Addr, key string,
 	if queueSize <= 0 {
 		queueSize = control.DefaultDataQueueSize
 	}
-	return &udpPeer{
-		dispatcher: dispatcher,
-		key:        key,
-		remote:     cloneAddr(remote),
-		queue:      make(chan []byte, queueSize),
-		closed:     make(chan struct{}),
+	cloned := cloneAddr(remote)
+	ap, hasAddr := udpAddrPort(cloned)
+	p := &udpPeer{
+		dispatcher:       dispatcher,
+		key:              key,
+		remote:           cloned,
+		addrPort:         ap,
+		hasAddr:          hasAddr,
+		queue:            make(chan []byte, queueSize),
+		closed:           make(chan struct{}),
+		writeInterrupted: make(chan struct{}, 1),
 	}
+	p.endpoint.Store(&udpEndpoint{
+		remote:      cloned,
+		addrPort:    ap,
+		hasAddrPort: hasAddr,
+	})
+	return p
 }
 
 func (p *udpPeer) enqueue(packet []byte) {
@@ -357,16 +446,10 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 	if err := p.ready(ctx); err != nil {
 		return err
 	}
-	if deadline, has := ctx.Deadline(); has {
-		if err := p.dispatcher.socket.SetWriteDeadline(deadline); err != nil {
-			return err
-		}
-	} else if err := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err != nil {
-		return err
-	}
-	p.dispatcher.mu.Lock()
-	if p.stopped {
-		p.dispatcher.mu.Unlock()
+	// Endpoint replacements publish a new immutable snapshot under
+	// dispatcher.mu; an in-flight write may finish with the old snapshot.
+	ep := p.endpoint.Load()
+	if ep == nil || ep.stopped {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -375,24 +458,21 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 		}
 		return net.ErrClosed
 	}
-	// Endpoint replacements publish a new immutable address pointer under
-	// dispatcher.mu; an in-flight write may finish with the old snapshot.
-	remote := p.remote
-	p.dispatcher.mu.Unlock()
-	if remote == nil {
+	if ep.remote == nil && (!ep.hasAddrPort || p.dispatcher.udpConn == nil) {
 		return net.ErrClosed
 	}
-	done := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		defer close(done)
-		_ = p.dispatcher.socket.SetWriteDeadline(time.Now())
-	})
-	n, err := p.dispatcher.socket.WriteTo(packet, remote)
-	if !stop() {
-		<-done
+	watching := p.startWriteWatch(ctx)
+	var n int
+	var err error
+	if p.dispatcher.udpConn != nil && ep.hasAddrPort {
+		n, err = p.dispatcher.udpConn.WriteToUDPAddrPort(packet, ep.addrPort)
+	} else {
+		n, err = p.dispatcher.socket.WriteTo(packet, ep.remote)
 	}
-	if resetErr := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err == nil && resetErr != nil {
-		err = resetErr
+	if watching && p.stopWriteWatch() {
+		if resetErr := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err == nil && resetErr != nil {
+			err = resetErr
+		}
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -407,6 +487,115 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 		return io.ErrShortWrite
 	}
 	return nil
+}
+
+func (p *udpPeer) isClosed() bool {
+	select {
+	case <-p.closed:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *udpPeer) clearWriteWatch() {
+	p.writeMu.Lock()
+	oldStop := p.writeWatchStop
+	p.writeWatchStop = nil
+	p.writeWatchChan = nil
+	p.writeWatchGen++
+	p.writeMu.Unlock()
+	if oldStop != nil {
+		oldStop()
+	}
+}
+
+func (p *udpPeer) clearIdleWriteWatch() {
+	p.writeMu.Lock()
+	if p.writeActive || p.writeWatchStop == nil {
+		p.writeMu.Unlock()
+		return
+	}
+	oldStop := p.writeWatchStop
+	p.writeWatchStop = nil
+	p.writeWatchChan = nil
+	p.writeWatchGen++
+	p.writeMu.Unlock()
+	oldStop()
+}
+
+func (p *udpPeer) startWriteWatch(ctx context.Context) bool {
+	doneCh := ctx.Done()
+	if doneCh == nil {
+		p.clearWriteWatch()
+		return false
+	}
+	p.writeMu.Lock()
+	if p.writeWatchChan == doneCh {
+		p.writeActive = true
+		p.writeInterrupting = false
+		p.writeMu.Unlock()
+		return true
+	}
+	oldStop := p.writeWatchStop
+	p.writeWatchStop = nil
+	p.writeWatchChan = doneCh
+	p.writeWatchGen++
+	gen := p.writeWatchGen
+	p.writeActive = true
+	p.writeInterrupting = false
+	p.writeMu.Unlock()
+
+	if oldStop != nil {
+		oldStop()
+	}
+	stop := context.AfterFunc(ctx, func() {
+		p.writeMu.Lock()
+		if p.writeWatchGen != gen {
+			p.writeMu.Unlock()
+			return
+		}
+		p.writeWatchChan = nil
+		p.writeWatchStop = nil
+		if !p.writeActive {
+			p.writeMu.Unlock()
+			return
+		}
+		p.writeInterrupting = true
+		p.writeMu.Unlock()
+
+		_ = p.dispatcher.socket.SetWriteDeadline(time.Now())
+		p.writeInterrupted <- struct{}{}
+	})
+	p.writeMu.Lock()
+	if p.writeWatchGen == gen && p.writeWatchChan == doneCh {
+		p.writeWatchStop = stop
+	}
+	p.writeMu.Unlock()
+	return true
+}
+
+func (p *udpPeer) stopWriteWatch() bool {
+	var oldStop func() bool
+	p.writeMu.Lock()
+	p.writeActive = false
+	interrupting := p.writeInterrupting
+	p.writeInterrupting = false
+	if p.isClosed() && p.writeWatchStop != nil {
+		oldStop = p.writeWatchStop
+		p.writeWatchStop = nil
+		p.writeWatchChan = nil
+		p.writeWatchGen++
+	}
+	p.writeMu.Unlock()
+	if oldStop != nil {
+		oldStop()
+	}
+	if interrupting {
+		<-p.writeInterrupted
+		return true
+	}
+	return false
 }
 
 func (p *udpPeer) ready(ctx context.Context) error {
@@ -428,12 +617,14 @@ func (p *udpPeer) ready(ctx context.Context) error {
 func (p *udpPeer) stop() {
 	p.stopOnce.Do(func() {
 		p.dispatcher.mu.Lock()
-		defer p.dispatcher.mu.Unlock()
 		p.stopped = true
+		p.endpoint.Store(&udpEndpoint{stopped: true})
 		close(p.closed)
 		if n := drainPacketChan(p.queue); n != 0 {
 			p.dispatcher.queueDrops.shutdown.Add(uint64(n))
 		}
+		p.dispatcher.mu.Unlock()
+		p.clearIdleWriteWatch()
 	})
 }
 
@@ -443,6 +634,25 @@ func (p *udpPeer) Close() error {
 		p.dispatcher.release(p)
 	})
 	return nil
+}
+
+func udpAddrPort(addr net.Addr) (netip.AddrPort, bool) {
+	u, ok := addr.(*net.UDPAddr)
+	if !ok || u == nil || u.Port <= 0 || u.Port > 65535 {
+		return netip.AddrPort{}, false
+	}
+	ip, ok := netip.AddrFromSlice(u.IP)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	ip = ip.Unmap()
+	if u.Zone != "" {
+		if ip.Is4() {
+			return netip.AddrPort{}, false
+		}
+		ip = ip.WithZone(u.Zone)
+	}
+	return netip.AddrPortFrom(ip, uint16(u.Port)), true
 }
 
 func addrKey(addr net.Addr) string {
