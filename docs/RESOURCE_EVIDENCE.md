@@ -117,3 +117,32 @@ The long-mode seeded impairment rerun still reproduces an intermittent seed-29 K
   shipped beta implementation. Sustained 64–1,000-session capacity, 256-session
   4-hour runs and physical-NIC qualification remain open outside beta scope.
   [Transport decision](TRANSPORT_OPTIMIZATION.md#decision) · [DCO ADR](adr/0008-linux-data-offload.md#pre-beta-decision-for-v010-beta-2026-12-14)
+
+## 2026-12-30 efficiency and scalability follow-up
+
+- **Budgeted microbenchmarks (`make bench` + `tools/check_benchmarks.py`):**
+  Baseline `9c05f234a1d8d30845c36916b0cb7a62d66f890b` exceeded the
+  `BenchmarkReconnect` budget (`58` vs `55` allocs/op) due to an unconditional
+  child cancel context in `client/run.go`. Gating it on `sessionStatus`
+  restored all seven budgeted benchmarks to **PASS** (`BenchmarkReconnect`
+  `54` allocs/op, `3,326 B/op`).
+- **Hot-path allocation and UDP contention fixes:** Reusable serialized
+  `control.WriteDeadline` contexts, cached `ctx.Done()`-keyed socket watchers
+  in `transport/socket.go`, embedded 2-byte TCP frame header buffer in
+  `transport/tcp.go`, and `ReadFromUDPAddrPort`/`WriteToUDPAddrPort` +
+  lock-free `atomic.Pointer[udpEndpoint]` in `server/udp.go` reduced
+  alternating 16-session loopback allocations by **75.2%** on UDP (`42.56 -> 10.55`
+  allocs/echo) and **76.1%** on TCP (`39.56 -> 9.47` allocs/echo), eliminated
+  `udpDispatcher.mu` outbound write contention, and reduced cancellable
+  `BenchmarkSocketEcho` allocations to `0` on both UDP and TCP.
+- **Bounded validation & open hardware gates:** All root and
+  `integrations/netstack` unit, `-race`, `go vet`, `make fuzz-smoke`, and
+  77 Python evidence-validator tests passed on Linux/amd64 Go 1.27.5
+  (`CGO_ENABLED=0`). Default 212 KiB `SO_RCVBUF` still hit 1 kernel
+  `RcvbufErrors` drop at 32 simultaneous UDP sessions on the 4-core Surface,
+  while `OPENVPN_SERVER_LOAD_RCVBUF=1048576` (Linux-clamped to `425,984 B`)
+  passed 32 sessions / 64 rekeys / 241,896 echoes with 0 drops (**PASS_SHORT**).
+  Community-peer runs, independent two-host tests, 64–1,000-session capacity,
+  and 4h/24h/72h soaks are **NOT RUN**; `#115`, `#120`, `#212`, `#213`, and
+  `#263` remain open.
+  [Detailed alternating A-B measurements](PERFORMANCE_BENCHMARKS.md#2026-12-30-bounded-efficiency-and-scalability-hardening)

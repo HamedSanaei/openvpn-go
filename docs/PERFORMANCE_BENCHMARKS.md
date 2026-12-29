@@ -237,3 +237,129 @@ Repeat the matrix for TCP and for a longer 4-hour 256-session stage only after
 the short stage is stable. The historical 256-session loss cause remains
 unproven; do not write capacity or production-readiness claims from these
 commands until the authorized evidence is collected and reviewed.
+
+## 2026-12-30 bounded efficiency and scalability hardening
+
+### Environment and limitations
+
+- **Baseline commit:** `9c05f234a1d8d30845c36916b0cb7a62d66f890b` (clean `main`).
+- **Candidate:** branch `perf/scalability-and-resource-efficiency` (same-tree
+  Linux ext4 copies built and executed side by side).
+- **Host:** Microsoft Surface, Windows 11 Pro (`10.0.26300`), 11th Gen Intel
+  Core i7-1185G7 @ 3.00 GHz (**4 physical cores / 8 logical processors**),
+  31.8 GiB host RAM.
+- **Guest / kernel:** WSL2 Ubuntu Linux `6.6.114.1-microsoft-standard-WSL2`
+  x86_64, 8 logical CPUs visible, 15 GiB RAM allocated to WSL2.
+- **Toolchain & build:** `go version go1.27.5 linux/amd64` (`GOTOOLCHAIN=local`,
+  `CGO_ENABLED=0`, `GOMAXPROCS=4` to leave host headroom).
+- **Peers:** Go client to Go server over loopback (`AES-256-GCM`, TLS 1.3).
+  No pinned OpenVPN Community binary (`OPENVPN_INTEROP_BIN`) or passwordless
+  privileged namespace was available on this host, so Community-peer runs,
+  independent-host runs and 4h/24h/72h soaks are **NOT RUN**.
+- **Thermal caveat:** Continuous multi-minute load on this four-core Surface
+  caused visible CPU frequency throttling and high wall-clock variance across
+  repeated runs. Wall-clock throughput and tail-latency differences smaller
+  than measurement variability are classified as **INCONCLUSIVE / NO CONCLUSIVE
+  IMPROVEMENT**, whereas deterministic allocation, byte-allocation and
+  regression-gate metrics are repeatable.
+
+### Confirmed bottlenecks, implemented fixes and rejected proposals
+
+1. **`BenchmarkReconnect` allocation regression (`client/run.go`):** Baseline
+   `9c05f234` failed `tools/check_benchmarks.py` (`58` vs `55` allocs/op)
+   because `forwardSession` allocated a child `context.WithCancel(readCtx)` even
+   when `active.link` did not implement `sessionStatus`. Gating that child
+   context on `status != nil` restores `BenchmarkReconnect` to `54` allocs/op
+   (**PASS**) without changing real-session loss handling.
+2. **Server UDP dispatch contention and per-packet allocations (`server/udp.go`):**
+   Profiles of 16-session UDP load on `9c05f234` showed `udpDispatcher.mu` as
+   the #1 user mutex hotspot (`22.81 ms` delay) because `udpPeer.WritePacket`
+   locked `d.mu` on every outbound packet while `readLoop` held `d.mu` across
+   `bytes.Clone`, plus `841k` allocations in `readLoop` (`ReadFrom` +
+   `addrKey`) and `1.08M` allocations in `WritePacket` (`make(chan struct{})` +
+   `context.AfterFunc` + redundant per-packet `SetWriteDeadline`). Native
+   `*net.UDPConn` dispatch now uses `ReadFromUDPAddrPort` / `WriteToUDPAddrPort`
+   with a synchronized `byAddrPort` index, lock-free `atomic.Pointer[udpEndpoint]`
+   snapshots for writes, and a reusable per-peer write cancellation watcher.
+3. **Per-packet `context.WithTimeout` / `context.AfterFunc` storm (`internal/control/deadline.go`, `internal/session/session.go`, `server/session.go`, `transport/socket.go`, `transport/tcp.go`):**
+   Over 55% of allocations on `9c05f234` came from creating a fresh
+   `context.WithTimeout` and `context.AfterFunc` on every packet write/read,
+   plus a 2-byte heap-escaping TCP frame header array. Added a bounded
+   serialized `control.WriteDeadline` (embedding a stdlib `*cancelCtx` so
+   downstream `AfterFunc` attaches without spawning goroutines, retiring on
+   timeout/cancellation), cached `ctx.Done()`-keyed watchers in
+   `transport/socket.go` (cleaned up on close/context switch), and moved
+   `tcpConn.header [2]byte` onto the read-gated struct.
+4. **Early-rekey drop hygiene (`internal/session/early_data.go`):** Cleared
+   rejected packet buffers on error paths in `receiveDuringRekey`.
+5. **Rejected proposals:**
+   - No duplicate socket-buffer option added to `server.Config` because callers
+     already own the `net.PacketConn` passed to `server.NewUDP` and
+     `TestServerLoad` already exposes validated `OPENVPN_SERVER_LOAD_RCVBUF`.
+   - No global `sync.Pool`, no new benchmark/session-manager framework, and no
+     production UDP batching (`#117`) or Linux DCO (`#118`).
+
+### Alternating baseline vs candidate results (3 rounds A-B-A-B-A-B, `GOMAXPROCS=4`)
+
+#### Budgeted microbenchmarks (`make bench` + `tools/check_benchmarks.py`)
+
+| Benchmark | Baseline (`9c05f234`) | Candidate | Status |
+|---|---:|---:|---|
+| `BenchmarkReconnect` | 58 allocs/op, 3,709 B/op (limit 55) | **54 allocs/op**, 3,326 B/op (limit 55) | **FAIL -> PASS** |
+| `BenchmarkIdleClient` | 154 allocs/op, 15,590 idle-B/client | 154 allocs/op, 15,590 idle-B/client | **PASS** |
+| `BenchmarkDataRoundTrip` (3 ciphers) | 2 allocs/op, 3,072 B/op | 2 allocs/op, 3,072 B/op | **PASS** |
+| `BenchmarkDiscardUnauthenticated` | 1 alloc/op, 1,536 B/op | 1 alloc/op, 1,536 B/op | **PASS** |
+| `BenchmarkManagerStartStop` | 155 allocs/op, 19,344 B/op | 155 allocs/op, 19,344 B/op | **PASS** |
+
+Note: One thermally throttled run immediately after continuous 5-minute load
+temporarily spiked `BenchmarkManagerStartStop` wall-clock time (`286 µs > 200 µs`)
+with unchanged allocations (`155 allocs/op`, `19,345 B/op`); cool runs measured
+`60.9–62.8 µs` (**PASS**).
+
+#### Transport & server microbenchmarks (3 alternating rounds, medians)
+
+| Benchmark | Baseline | Candidate | Change | Classification |
+|---|---:|---:|---|---|
+| `BenchmarkSocketEcho/tcp4/{64,256,1400}/cancellable` | 7 allocs/op, 306 B/op | **0 allocs/op, 0 B/op** | -100% allocs | **PASS** (wall-clock `ns/op` INCONCLUSIVE on throttled Surface) |
+| `BenchmarkSocketEcho/udp4/{64,256,1400}/cancellable` | 6 allocs/op, 308–312 B/op | **0 allocs/op, 6 B/op** | -100% allocs | **PASS** (wall-clock `ns/op` INCONCLUSIVE on throttled Surface) |
+| `BenchmarkUDPFloatBoundTraffic/float_disabled` | 24 allocs/op, 5,760 B/op | **6 allocs/op, 4,728 B/op** | -75.0% allocs, -17.9% B/op | **PASS** |
+| `BenchmarkUDPFloatBoundTraffic/float_enabled` | 24 allocs/op, 5,761 B/op | **6 allocs/op, 4,728 B/op** | -75.0% allocs, -17.9% B/op | **PASS** |
+| `BenchmarkUDPDispatcherNativeWritePacket` (new) | NOT MEASURED | **0 allocs/op, 0 B/op**, 11.1 µs/op | baseline not present | **PASS** |
+
+#### 16-session `TestServerLoad` (Go-to-Go, mixed 64/256/1400/1400, 10 s measured + 2 s warmup, rekey 5 s, 3 alternating A-B rounds)
+
+| Metric | UDP Baseline (`9c05f234`) | UDP Candidate | UDP Assessment | TCP Baseline (`9c05f234`) | TCP Candidate | TCP Assessment |
+|---|---:|---:|---|---:|---:|---|
+| Allocations / echo | 42.56 (±0.06) | **10.55 (±0.10)** | **-75.2%** | 39.56 (±0.14) | **9.47 (±0.04)** | **-76.1%** |
+| Allocated B / echo | 9,537 (±11) | **7,448 (±20)** | **-21.9%** | 8,605 (±26) | **6,569 (±8)** | **-23.7%** |
+| Driver CPU s (10 s window) | 31.66 (±0.71) | **29.72 (±0.29)** | **-6.1%** | 31.22 (±4.99) | **21.58 (±4.02)** | **-30.9%** |
+| CPU s / Gbit | 29.74 (±5.23) | 27.07 (±10.14) | NO CONCLUSIVE IMPROVEMENT (thermal variance) | 29.52 (±19.08) | 14.73 (±6.85) | -50.1% (high thermal variance) |
+| Throughput (Mbit/s) | 108.1 (±19.3) | 109.8 (±35.6) | NO CONCLUSIVE IMPROVEMENT (thermal variance) | 105.8 (±35.8) | 146.4 (±21.5) | +38.5% (high thermal variance) |
+| RSS (MiB) | 27.38 (±0.37) | 27.87 (±0.36) | +1.8% (within variance) | 27.34 (±0.71) | 26.88 (±0.22) | -1.7% (within variance) |
+| Heap / session (KiB) | 426 (±88) | 502 (±64) | within GC-phase variance | 392 (±50) | 434 (±82) | within GC-phase variance |
+| Goroutines / session | 19.31 (±0.00) | 19.31 (±0.00) | 0.0% (309 total, bounded) | 19.31 (±0.00) | 19.31 (±0.00) | 0.0% (309 total, bounded) |
+| Open FDs | 24 | 24 | unchanged | 40 | 40 | unchanged |
+| p50 / p95 / p99 (ms) | 1.19 / 5.44 / 8.83 | 0.88 / 5.78 / 13.50 | p99 NO CONCLUSIVE IMPROVEMENT (±6.9–10.4 ms thermal variance) | 0.88 / 5.78 / 15.24 | 0.61 / 2.33 / 4.02 | lower median, ±6.2–9.7 ms thermal variance |
+| Packet loss | 0 / 0 | 0 / 0 | **PASS_SHORT** | 0 / 0 | 0 / 0 | **PASS_SHORT** |
+| Server rekeys completed | 32 / 32 | 32 / 32 | **PASS_SHORT** | 32 / 32 | 32 / 32 | **PASS_SHORT** |
+
+#### Safe Surface concurrency ramp & packet-size matrix (candidate, Go-to-Go loopback)
+
+| Stage | Network | Workload | Sessions | Effective `SO_RCVBUF` | Sent / Recv | Loss (`RcvbufErrors` delta) | Allocs / echo | p99 | Rekeys | Classification |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| Small | UDP | mixed (5 s) | 2 | 212,992 B | 20,032 / 20,032 | 0 (0) | 10.4 | 1.12 ms | 2 | **PASS_SHORT** |
+| Moderate | UDP | mixed (5 s) | 8 | 212,992 B | 60,836 / 60,836 | 0 (0) | 10.5 | 2.97 ms | 8 | **PASS_SHORT** |
+| Medium (default buf) | UDP | mixed (1 s w0) | 32 | 212,992 B | 39,296 / 39,295 | 1 (1) | 10.3 | 3.78 ms | 0 | **FAIL** (kernel `SO_RCVBUF` overflow; 0 app/queue drops) |
+| Medium (`RCVBUF=1M`) | UDP | mixed (10 s) | 32 | 425,984 B (clamped) | 241,896 / 241,896 | 0 (0) | 10.7 | 23.30 ms | 64 | **PASS_SHORT** |
+| Small / Mod / Med | TCP | mixed (5 s) | 2 / 8 / 32 | n/a | 21,628 / 68,052 / 254,512 | 0 | 9.4–9.5 | 0.94 / 2.79 / 4.27 ms | 2 / 8 / 32 | **PASS_SHORT** |
+| Sizes (8 sess, 5 s) | UDP | 64 / 256 / 1400 | 8 | 212,992 B | 78,292 / 66,256 / 85,708 | 0 (0) | 10.3 | 0.83 / 1.83 / 1.62 ms | 0 | **PASS_SHORT** |
+| Sizes (8 sess, 5 s) | TCP | 64 / 256 / 1400 | 8 | n/a | 86,716 / 75,740 / 63,452 | 0 | 9.3 | 0.65 / 1.52 / 6.14 ms | 0 | **PASS_SHORT** |
+| High concurrency | UDP/TCP | 64–1,000 sess, 4h–72h | >= 64 | — | — | — | — | — | — | **NOT RUN** (stopped at 32 sessions on 4-core Surface; requires dedicated independent hosts) |
+
+### Remaining qualification requirements (issues stay open)
+
+- `#263`: Independent two-host capacity ramps, Community-client runs and 24h/72h soaks remain **NOT RUN**.
+- `#212`: Sustained 256-session 4-hour qualification against independent peers remains **NOT RUN**.
+- `#213`: Controlled multi-hour rekey and drop qualification against pinned Community peers remains **NOT RUN** on this host.
+- `#115`: Multi-session scalability beyond simulated high-concurrency admission (`TestHighLogicalConcurrencyAdmissionAndCleanup`, 256 simulated leases) requires live encrypted multi-host qualification.
+- `#120`: Dedicated calibrated hardware throughput and sustained-load regression baselines remain **NOT RUN**.
