@@ -271,28 +271,32 @@ commands until the authorized evidence is collected and reviewed.
    when `active.link` did not implement `sessionStatus`. Gating that child
    context on `status != nil` restores `BenchmarkReconnect` to `54` allocs/op
    (**PASS**) without changing real-session loss handling.
-2. **Server UDP dispatch contention and per-packet allocations (`server/udp.go`):**
+2. **Server UDP dispatch contention and per-packet endpoint allocations (`server/udp.go`):**
    Profiles of 16-session UDP load on `9c05f234` showed `udpDispatcher.mu` as
    the #1 user mutex hotspot (`22.81 ms` delay) because `udpPeer.WritePacket`
    locked `d.mu` on every outbound packet while `readLoop` held `d.mu` across
    `bytes.Clone`, plus `841k` allocations in `readLoop` (`ReadFrom` +
-   `addrKey`) and `1.08M` allocations in `WritePacket` (`make(chan struct{})` +
-   `context.AfterFunc` + redundant per-packet `SetWriteDeadline`). Native
-   `*net.UDPConn` dispatch now uses `ReadFromUDPAddrPort` / `WriteToUDPAddrPort`
-   with a synchronized `byAddrPort` index, lock-free `atomic.Pointer[udpEndpoint]`
-   snapshots for writes, and a reusable per-peer write cancellation watcher.
-3. **Per-packet `context.WithTimeout` / `context.AfterFunc` storm (`internal/control/deadline.go`, `internal/session/session.go`, `server/session.go`, `transport/socket.go`, `transport/tcp.go`):**
-   Over 55% of allocations on `9c05f234` came from creating a fresh
-   `context.WithTimeout` and `context.AfterFunc` on every packet write/read,
-   plus a 2-byte heap-escaping TCP frame header array. Added a bounded
-   serialized `control.WriteDeadline` (embedding a stdlib `*cancelCtx` so
-   downstream `AfterFunc` attaches without spawning goroutines, retiring on
-   timeout/cancellation), cached `ctx.Done()`-keyed watchers in
-   `transport/socket.go` (cleaned up on close/context switch), and moved
-   `tcpConn.header [2]byte` onto the read-gated struct.
+   `addrKey`). Native `*net.UDPConn` dispatch now uses `ReadFromUDPAddrPort` /
+   `WriteToUDPAddrPort` with a canonical `byAddrPort` index kept in lockstep
+   with `peers` under `d.mu` and lock-free `atomic.Pointer[udpEndpoint]`
+   snapshots for writes, while preserving pre-write `SetWriteDeadline` error
+   checks, per-operation `context.AfterFunc` cancellation, explicit deadline
+   reset under `writeGate`, and custom `net.PacketConn` fallbacks.
+3. **Transport cancellation watcher, TCP header buffer and single-frame client write reuse (`transport/socket.go`, `transport/tcp.go`, `internal/session/session.go`):**
+   Cached `ctx.Done()`-keyed interrupt watchers in `transport/socket.go`
+   (cleaned up on close and context switch without altering deadline-fallback
+   or forced-close error mapping), moved `tcpConn.header [2]byte` onto the
+   read-gated struct, and avoided the single-element `[][]byte` slice wrapper
+   on non-fragmented client writes while keeping standard library per-operation
+   `context.WithTimeout` end-to-end deadlines intact on both client and server.
 4. **Early-rekey drop hygiene (`internal/session/early_data.go`):** Cleared
    rejected packet buffers on error paths in `receiveDuringRekey`.
 5. **Rejected proposals:**
+   - Reusable mutable write-deadline context (`control.WriteDeadline`) and
+     cached per-peer UDP socket watchers were rejected during review to
+     preserve strict standard-library `context.Context` semantics, end-to-end
+     write deadlines covering lock/gate/sealing, and preflight/reset
+     `SetWriteDeadline` guarantees for custom `net.PacketConn` implementations.
    - No duplicate socket-buffer option added to `server.Config` because callers
      already own the `net.PacketConn` passed to `server.NewUDP` and
      `TestServerLoad` already exposes validated `OPENVPN_SERVER_LOAD_RCVBUF`.
@@ -305,56 +309,59 @@ commands until the authorized evidence is collected and reviewed.
 
 | Benchmark | Baseline (`9c05f234`) | Candidate | Status |
 |---|---:|---:|---|
-| `BenchmarkReconnect` | 58 allocs/op, 3,709 B/op (limit 55) | **54 allocs/op**, 3,326 B/op (limit 55) | **FAIL -> PASS** |
+| `BenchmarkReconnect` | 58 allocs/op, 3,709 B/op (limit 55) | **54 allocs/op**, 3,361 B/op (limit 55) | **FAIL -> PASS** |
 | `BenchmarkIdleClient` | 154 allocs/op, 15,590 idle-B/client | 154 allocs/op, 15,590 idle-B/client | **PASS** |
 | `BenchmarkDataRoundTrip` (3 ciphers) | 2 allocs/op, 3,072 B/op | 2 allocs/op, 3,072 B/op | **PASS** |
 | `BenchmarkDiscardUnauthenticated` | 1 alloc/op, 1,536 B/op | 1 alloc/op, 1,536 B/op | **PASS** |
 | `BenchmarkManagerStartStop` | 155 allocs/op, 19,344 B/op | 155 allocs/op, 19,344 B/op | **PASS** |
 
-Note: One thermally throttled run immediately after continuous 5-minute load
-temporarily spiked `BenchmarkManagerStartStop` wall-clock time (`286 µs > 200 µs`)
-with unchanged allocations (`155 allocs/op`, `19,345 B/op`); cool runs measured
-`60.9–62.8 µs` (**PASS**).
+Note: Cool runs measured `BenchmarkManagerStartStop` at `63.4 µs` (limit
+`200 µs`). Continuous multi-minute load on this Surface can trigger temporary
+CPU frequency throttling that inflates wall-clock `ns/op` without changing
+allocation counts.
 
 #### Transport & server microbenchmarks (3 alternating rounds, medians)
 
 | Benchmark | Baseline | Candidate | Change | Classification |
 |---|---:|---:|---|---|
-| `BenchmarkSocketEcho/tcp4/{64,256,1400}/cancellable` | 7 allocs/op, 306 B/op | **0 allocs/op, 0 B/op** | -100% allocs | **PASS** (wall-clock `ns/op` INCONCLUSIVE on throttled Surface) |
-| `BenchmarkSocketEcho/udp4/{64,256,1400}/cancellable` | 6 allocs/op, 308–312 B/op | **0 allocs/op, 6 B/op** | -100% allocs | **PASS** (wall-clock `ns/op` INCONCLUSIVE on throttled Surface) |
-| `BenchmarkUDPFloatBoundTraffic/float_disabled` | 24 allocs/op, 5,760 B/op | **6 allocs/op, 4,728 B/op** | -75.0% allocs, -17.9% B/op | **PASS** |
-| `BenchmarkUDPFloatBoundTraffic/float_enabled` | 24 allocs/op, 5,761 B/op | **6 allocs/op, 4,728 B/op** | -75.0% allocs, -17.9% B/op | **PASS** |
-| `BenchmarkUDPDispatcherNativeWritePacket` (new) | NOT MEASURED | **0 allocs/op, 0 B/op**, 11.1 µs/op | baseline not present | **PASS** |
+| `BenchmarkSocketEcho/tcp4/1400/cancellable` | 13,787 ns/op, 306 B/op, 7 allocs/op | **11,611 ns/op, 0 B/op, 0 allocs/op** | -100% allocs, -15.8% ns/op | **PASS** |
+| `BenchmarkSocketEcho/tcp4/256/cancellable` | 13,452 ns/op, 306 B/op, 7 allocs/op | **11,456 ns/op, 0 B/op, 0 allocs/op** | -100% allocs, -14.8% ns/op | **PASS** |
+| `BenchmarkSocketEcho/tcp4/64/cancellable` | 12,661 ns/op, 306 B/op, 7 allocs/op | 13,128 ns/op, **0 B/op, 0 allocs/op** | -100% allocs (`ns/op` INCONCLUSIVE) | **PASS** |
+| `BenchmarkSocketEcho/udp4/1400/cancellable` | 9,580 ns/op, 306 B/op, 6 allocs/op | **8,933 ns/op, 2 B/op, 0 allocs/op** | -100% allocs, -6.8% ns/op | **PASS** |
+| `BenchmarkSocketEcho/udp4/256/cancellable` | 12,688 ns/op, 307 B/op, 6 allocs/op | 12,989 ns/op, **4 B/op, 0 allocs/op** | -100% allocs (`ns/op` INCONCLUSIVE) | **PASS** |
+| `BenchmarkSocketEcho/udp4/64/cancellable` | 9,270 ns/op, 306 B/op, 6 allocs/op | **8,063 ns/op, 2 B/op, 0 allocs/op** | -100% allocs, -13.0% ns/op | **PASS** |
+| `BenchmarkUDPFloatBoundTraffic/float_disabled` | 44,469 ns/op, 5,760 B/op, 24 allocs/op | **37,186 ns/op, 5,658 B/op, 18 allocs/op** | -25.0% allocs, -16.4% ns/op (+19.6% MB/s) | **PASS** |
+| `BenchmarkUDPFloatBoundTraffic/float_enabled` | 48,911 ns/op, 5,760 B/op, 24 allocs/op | **44,831 ns/op, 5,657 B/op, 18 allocs/op** | -25.0% allocs, -8.3% ns/op (+9.1% MB/s) | **PASS** |
+| `BenchmarkUDPDispatcherNativeWritePacket` (new) | NOT MEASURED | 5,052 ns/op, 277.1 MB/s, 264 B/op, 4 allocs/op | baseline not present | **PASS** |
 
 #### 16-session `TestServerLoad` (Go-to-Go, mixed 64/256/1400/1400, 10 s measured + 2 s warmup, rekey 5 s, 3 alternating A-B rounds)
 
 | Metric | UDP Baseline (`9c05f234`) | UDP Candidate | UDP Assessment | TCP Baseline (`9c05f234`) | TCP Candidate | TCP Assessment |
 |---|---:|---:|---|---:|---:|---|
-| Allocations / echo | 42.56 (±0.06) | **10.55 (±0.10)** | **-75.2%** | 39.56 (±0.14) | **9.47 (±0.04)** | **-76.1%** |
-| Allocated B / echo | 9,537 (±11) | **7,448 (±20)** | **-21.9%** | 8,605 (±26) | **6,569 (±8)** | **-23.7%** |
-| Driver CPU s (10 s window) | 31.66 (±0.71) | **29.72 (±0.29)** | **-6.1%** | 31.22 (±4.99) | **21.58 (±4.02)** | **-30.9%** |
-| CPU s / Gbit | 29.74 (±5.23) | 27.07 (±10.14) | NO CONCLUSIVE IMPROVEMENT (thermal variance) | 29.52 (±19.08) | 14.73 (±6.85) | -50.1% (high thermal variance) |
-| Throughput (Mbit/s) | 108.1 (±19.3) | 109.8 (±35.6) | NO CONCLUSIVE IMPROVEMENT (thermal variance) | 105.8 (±35.8) | 146.4 (±21.5) | +38.5% (high thermal variance) |
-| RSS (MiB) | 27.38 (±0.37) | 27.87 (±0.36) | +1.8% (within variance) | 27.34 (±0.71) | 26.88 (±0.22) | -1.7% (within variance) |
-| Heap / session (KiB) | 426 (±88) | 502 (±64) | within GC-phase variance | 392 (±50) | 434 (±82) | within GC-phase variance |
+| Allocations / echo | 42.47 (±0.01) | **33.46 (±0.01)** | **-21.2%** | 39.46 (±0.05) | **31.45 (±0.02)** | **-20.3%** |
+| Allocated B / echo | 9,519 (±1) | **9,264 (±1)** | **-2.7%** | 8,586 (±10) | **8,294 (±3)** | **-3.4%** |
+| GC cycles (10 s window) | 606 (±18) | 575 (±22) | -5.1% (within variance) | 579 (±105) | 544 (±35) | -6.0% (within variance) |
+| Driver CPU s (10 s window) | 19.47 (±1.44) | 19.73 (±0.05) | NO CONCLUSIVE IMPROVEMENT | 21.64 (±3.19) | 21.41 (±0.89) | NO CONCLUSIVE IMPROVEMENT |
+| CPU s / Gbit | 12.19 (±1.31) | 12.46 (±0.41) | NO CONCLUSIVE IMPROVEMENT | 13.87 (±6.72) | 13.60 (±1.88) | NO CONCLUSIVE IMPROVEMENT |
+| Throughput (Mbit/s) | 159.7 (±4.7) | 158.4 (±4.7) | NO CONCLUSIVE IMPROVEMENT | 156.0 (±27.6) | 157.4 (±12.0) | NO CONCLUSIVE IMPROVEMENT |
+| RSS (MiB) | 27.11 (±0.23) | 27.89 (±0.41) | +2.9% (within variance) | 26.92 (±0.30) | 27.41 (±0.23) | +1.8% (within variance) |
+| Heap / session (KiB) | 531 (±109) | 577 (±103) | within GC-phase variance | 568 (±106) | 529 (±48) | within GC-phase variance |
 | Goroutines / session | 19.31 (±0.00) | 19.31 (±0.00) | 0.0% (309 total, bounded) | 19.31 (±0.00) | 19.31 (±0.00) | 0.0% (309 total, bounded) |
 | Open FDs | 24 | 24 | unchanged | 40 | 40 | unchanged |
-| p50 / p95 / p99 (ms) | 1.19 / 5.44 / 8.83 | 0.88 / 5.78 / 13.50 | p99 NO CONCLUSIVE IMPROVEMENT (±6.9–10.4 ms thermal variance) | 0.88 / 5.78 / 15.24 | 0.61 / 2.33 / 4.02 | lower median, ±6.2–9.7 ms thermal variance |
+| p50 / p95 / p99 (ms) | 0.51 / 1.94 / 3.35 | 0.48 / 1.94 / 3.56 | NO CONCLUSIVE IMPROVEMENT | 0.58 / 2.33 / 3.78 | 0.54 / 2.19 / 3.78 | NO CONCLUSIVE IMPROVEMENT |
 | Packet loss | 0 / 0 | 0 / 0 | **PASS_SHORT** | 0 / 0 | 0 / 0 | **PASS_SHORT** |
 | Server rekeys completed | 32 / 32 | 32 / 32 | **PASS_SHORT** | 32 / 32 | 32 / 32 | **PASS_SHORT** |
 
-#### Safe Surface concurrency ramp & packet-size matrix (candidate, Go-to-Go loopback)
+#### Safe Surface concurrency observation (kernel UDP receive buffer)
 
-| Stage | Network | Workload | Sessions | Effective `SO_RCVBUF` | Sent / Recv | Loss (`RcvbufErrors` delta) | Allocs / echo | p99 | Rekeys | Classification |
-|---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
-| Small | UDP | mixed (5 s) | 2 | 212,992 B | 20,032 / 20,032 | 0 (0) | 10.4 | 1.12 ms | 2 | **PASS_SHORT** |
-| Moderate | UDP | mixed (5 s) | 8 | 212,992 B | 60,836 / 60,836 | 0 (0) | 10.5 | 2.97 ms | 8 | **PASS_SHORT** |
-| Medium (default buf) | UDP | mixed (1 s w0) | 32 | 212,992 B | 39,296 / 39,295 | 1 (1) | 10.3 | 3.78 ms | 0 | **FAIL** (kernel `SO_RCVBUF` overflow; 0 app/queue drops) |
-| Medium (`RCVBUF=1M`) | UDP | mixed (10 s) | 32 | 425,984 B (clamped) | 241,896 / 241,896 | 0 (0) | 10.7 | 23.30 ms | 64 | **PASS_SHORT** |
-| Small / Mod / Med | TCP | mixed (5 s) | 2 / 8 / 32 | n/a | 21,628 / 68,052 / 254,512 | 0 | 9.4–9.5 | 0.94 / 2.79 / 4.27 ms | 2 / 8 / 32 | **PASS_SHORT** |
-| Sizes (8 sess, 5 s) | UDP | 64 / 256 / 1400 | 8 | 212,992 B | 78,292 / 66,256 / 85,708 | 0 (0) | 10.3 | 0.83 / 1.83 / 1.62 ms | 0 | **PASS_SHORT** |
-| Sizes (8 sess, 5 s) | TCP | 64 / 256 / 1400 | 8 | n/a | 86,716 / 75,740 / 63,452 | 0 | 9.3 | 0.65 / 1.52 / 6.14 ms | 0 | **PASS_SHORT** |
-| High concurrency | UDP/TCP | 64–1,000 sess, 4h–72h | >= 64 | — | — | — | — | — | — | **NOT RUN** (stopped at 32 sessions on 4-core Surface; requires dedicated independent hosts) |
+On this four-core Surface WSL2 loopback environment, 32 simultaneous UDP
+sessions with the default `212,992 B` `SO_RCVBUF` intermittently hit 1 kernel
+`RcvbufErrors` drop with zero application or queue drops (**FAIL**), while
+raising the test listener buffer via `OPENVPN_SERVER_LOAD_RCVBUF=1048576`
+(clamped by unprivileged Linux to `425,984 B`) completed 32 UDP sessions with
+zero drops (**PASS_SHORT**). Higher concurrency (`>= 64` sessions),
+Community-peer runs, independent two-host runs and 4h/24h/72h soaks are
+**NOT RUN** on this four-core laptop.
 
 ### Remaining qualification requirements (issues stay open)
 

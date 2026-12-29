@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -506,6 +507,295 @@ func TestUDPDispatcherNativeAddrPortDispatchMigrateAndRelease(t *testing.T) {
 			t.Fatalf("dual-stack client reply = (%q, %v)", buf[:n], err)
 		}
 	})
+}
+
+type scriptedDeadlinePacketConn struct {
+	mu           sync.Mutex
+	deadline     time.Time
+	deadlineCh   chan struct{}
+	setErr       func(deadline time.Time, call int) error
+	setCalls     int
+	writeCalls   int
+	blockNext    bool
+	writeEntered chan struct{}
+	closed       chan struct{}
+	closeOnce    sync.Once
+}
+
+func newScriptedDeadlinePacketConn() *scriptedDeadlinePacketConn {
+	return &scriptedDeadlinePacketConn{
+		deadlineCh:   make(chan struct{}),
+		writeEntered: make(chan struct{}, 4),
+		closed:       make(chan struct{}),
+	}
+}
+
+func (c *scriptedDeadlinePacketConn) ReadFrom([]byte) (int, net.Addr, error) {
+	<-c.closed
+	return 0, nil, net.ErrClosed
+}
+
+func (c *scriptedDeadlinePacketConn) WriteTo(packet []byte, _ net.Addr) (int, error) {
+	c.mu.Lock()
+	c.writeCalls++
+	block := c.blockNext
+	dl := c.deadline
+	ch := c.deadlineCh
+	c.mu.Unlock()
+	if !dl.IsZero() && !time.Now().Before(dl) {
+		return 0, osErrDeadline
+	}
+	if !block {
+		return len(packet), nil
+	}
+	select {
+	case c.writeEntered <- struct{}{}:
+	default:
+	}
+	for {
+		c.mu.Lock()
+		dl = c.deadline
+		ch = c.deadlineCh
+		c.mu.Unlock()
+		if !dl.IsZero() && !time.Now().Before(dl) {
+			return 0, osErrDeadline
+		}
+		select {
+		case <-ch:
+		case <-c.closed:
+			return 0, net.ErrClosed
+		}
+	}
+}
+
+func (c *scriptedDeadlinePacketConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return nil
+}
+
+func (c *scriptedDeadlinePacketConn) LocalAddr() net.Addr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1194}
+}
+
+func (c *scriptedDeadlinePacketConn) SetDeadline(t time.Time) error { return c.SetWriteDeadline(t) }
+func (c *scriptedDeadlinePacketConn) SetReadDeadline(time.Time) error {
+	return nil
+}
+
+func (c *scriptedDeadlinePacketConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.setCalls++
+	call := c.setCalls
+	hook := c.setErr
+	if hook != nil {
+		if err := hook(t, call); err != nil {
+			c.mu.Unlock()
+			return err
+		}
+	}
+	c.deadline = t
+	close(c.deadlineCh)
+	c.deadlineCh = make(chan struct{})
+	c.mu.Unlock()
+	return nil
+}
+
+func TestUDPPeerWriteDeadlineErrorsAndCrossPeerReset(t *testing.T) {
+	addrA := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51001}
+	addrB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51002}
+
+	t.Run("preflight_deadline_error_prevents_write", func(t *testing.T) {
+		sock := newScriptedDeadlinePacketConn()
+		defer sock.Close()
+		want := errors.New("set write deadline unsupported")
+		sock.setErr = func(time.Time, int) error { return want }
+		disp := newUDPDispatcher(t.Context(), sock, transport.DefaultPacketSize)
+		peer := newUDPPeer(disp, addrA)
+		defer peer.Close()
+		if err := peer.WritePacket(t.Context(), []byte("payload")); !errors.Is(err, want) {
+			t.Fatalf("preflight deadline error = %v, want %v", err, want)
+		}
+		if sock.writeCalls != 0 {
+			t.Fatalf("WriteTo called %d times after preflight deadline failure, want 0", sock.writeCalls)
+		}
+	})
+
+	t.Run("blocked_timeout_cancel_and_cross_peer_reset", func(t *testing.T) {
+		sock := newScriptedDeadlinePacketConn()
+		defer sock.Close()
+		disp := newUDPDispatcher(t.Context(), sock, transport.DefaultPacketSize)
+		peerA, ok := disp.registerPeer(addrA)
+		if !ok {
+			t.Fatal("register peerA failed")
+		}
+		defer peerA.Close()
+		peerB, ok := disp.registerPeer(addrB)
+		if !ok {
+			t.Fatal("register peerB failed")
+		}
+		defer peerB.Close()
+
+		// 1. Blocked write hits context deadline, unblocks and clears socket deadline.
+		sock.mu.Lock()
+		sock.blockNext = true
+		sock.mu.Unlock()
+		timeoutCtx, timeoutCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+		defer timeoutCancel()
+		if err := peerA.WritePacket(timeoutCtx, []byte("timeout")); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked timeout write = %v, want DeadlineExceeded", err)
+		}
+		sock.mu.Lock()
+		stale := sock.deadline
+		sock.mu.Unlock()
+		if !stale.IsZero() {
+			t.Fatalf("stale deadline left after timeout: %v", stale)
+		}
+
+		// 2. Peer A cancellation while blocked leaves no stale deadline for Peer B or writeStateless.
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		doneA := make(chan error, 1)
+		go func() { doneA <- peerA.WritePacket(cancelCtx, []byte("cancel-a")) }()
+		select {
+		case <-sock.writeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("peerA did not enter WriteTo")
+		}
+		cancel()
+		select {
+		case err := <-doneA:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled peerA write = %v, want Canceled", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("peerA did not unblock after cancel")
+		}
+		sock.mu.Lock()
+		sock.blockNext = false
+		staleAfterCancel := sock.deadline
+		sock.mu.Unlock()
+		if !staleAfterCancel.IsZero() {
+			t.Fatalf("stale deadline left after cancel: %v", staleAfterCancel)
+		}
+		if err := peerB.WritePacket(t.Context(), []byte("peer-b")); err != nil {
+			t.Fatalf("peerB write after peerA cancel failed: %v", err)
+		}
+		disp.writeStateless([]byte("stateless"), addrB)
+		sock.mu.Lock()
+		staleAfterStateless := sock.deadline
+		sock.mu.Unlock()
+		if !staleAfterStateless.IsZero() {
+			t.Fatalf("stale deadline left after writeStateless: %v", staleAfterStateless)
+		}
+	})
+
+	t.Run("reset_deadline_error_surfaced_and_next_write_recovers", func(t *testing.T) {
+		sock := newScriptedDeadlinePacketConn()
+		defer sock.Close()
+		resetErr := errors.New("reset write deadline failed")
+		var failReset atomic.Bool
+		failReset.Store(true)
+		sock.setErr = func(dl time.Time, _ int) error {
+			if dl.IsZero() && failReset.CompareAndSwap(true, false) {
+				return resetErr
+			}
+			return nil
+		}
+		disp := newUDPDispatcher(t.Context(), sock, transport.DefaultPacketSize)
+		peer := newUDPPeer(disp, addrA)
+		defer peer.Close()
+
+		ctxWithDL, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := peer.WritePacket(ctxWithDL, []byte("first")); !errors.Is(err, resetErr) {
+			t.Fatalf("reset deadline error = %v, want %v", err, resetErr)
+		}
+		// Next normal write resets the deadline cleanly and succeeds.
+		if err := peer.WritePacket(t.Context(), []byte("second")); err != nil {
+			t.Fatalf("subsequent write after reset error failed: %v", err)
+		}
+		sock.mu.Lock()
+		after := sock.deadline
+		sock.mu.Unlock()
+		if !after.IsZero() {
+			t.Fatalf("deadline not cleared on recovery write: %v", after)
+		}
+	})
+}
+
+func TestUDPDispatcherOwnershipCollisionReleaseAndConcurrentLifecycle(t *testing.T) {
+	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverConn.Close()
+	sink1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink1.Close()
+	sink2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink2.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	disp := newUDPDispatcher(ctx, serverConn, transport.DefaultPacketSize)
+
+	addr1 := sink1.LocalAddr().(*net.UDPAddr)
+	mapped1 := &net.UDPAddr{IP: addr1.IP.To16(), Port: addr1.Port}
+	addr2 := sink2.LocalAddr().(*net.UDPAddr)
+
+	peer1, ok := disp.registerPeer(addr1)
+	if !ok {
+		t.Fatal("initial registerPeer failed")
+	}
+	// Alternate IPv4-mapped IPv6 representation of the same canonical endpoint must collide.
+	if dup, ok := disp.registerPeer(mapped1); ok || dup != nil {
+		t.Fatal("alternate IPv4-mapped address registered a duplicate owner")
+	}
+	peer2, ok := disp.registerPeer(addr2)
+	if !ok {
+		t.Fatal("second registerPeer failed")
+	}
+	if changed, committed := disp.migratePeer(peer2, mapped1, ctx); changed || committed {
+		t.Fatalf("migratePeer collided onto canonical owner: (%t, %t)", changed, committed)
+	}
+
+	// Release and re-register peer1 cleanly.
+	_ = peer1.Close()
+	reRegistered, ok := disp.registerPeer(mapped1)
+	if !ok || reRegistered == nil {
+		t.Fatal("re-registration after release failed")
+	}
+
+	// Concurrent WritePacket, migratePeer and Close must remain race-free and leave empty maps.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 50 {
+			_ = reRegistered.WritePacket(ctx, []byte("concurrent-write"))
+		}
+	})
+	wg.Go(func() {
+		for i := range 25 {
+			target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 52000 + i}
+			_, _ = disp.migratePeer(reRegistered, target, ctx)
+		}
+	})
+	wg.Go(func() {
+		time.Sleep(time.Millisecond)
+		_ = reRegistered.Close()
+	})
+	wg.Wait()
+	_ = peer2.Close()
+
+	disp.mu.Lock()
+	peersLen, apLen := len(disp.peers), len(disp.byAddrPort)
+	disp.mu.Unlock()
+	if peersLen != 0 || apLen != 0 {
+		t.Fatalf("maps retained entries after concurrent lifecycle: peers=%d byAddrPort=%d", peersLen, apLen)
+	}
 }
 
 func BenchmarkUDPDispatcherNativeWritePacket(b *testing.B) {

@@ -64,17 +64,6 @@ type udpPeer struct {
 	stopped  bool
 	stopOnce sync.Once
 	once     sync.Once
-
-	// Per-peer write cancellation watcher reused while WritePacket holds
-	// dispatcher.writeGate. Avoids per-packet AfterFunc/channel allocations
-	// and redundant SetWriteDeadline calls on un-interrupted writes.
-	writeMu           sync.Mutex
-	writeWatchChan    <-chan struct{}
-	writeWatchStop    func() bool
-	writeWatchGen     uint64
-	writeActive       bool
-	writeInterrupting bool
-	writeInterrupted  chan struct{}
 }
 
 func newUDPDispatcher(ctx context.Context, socket net.PacketConn, limit int) *udpDispatcher {
@@ -178,7 +167,7 @@ func (d *udpDispatcher) registerPeer(remote net.Addr) (*udpPeer, bool) {
 	key := addrKey(cloned)
 	peer := newUDPPeerWithQueue(d, cloned, key, d.queueSize)
 	d.mu.Lock()
-	if _, exists := d.peers[key]; exists {
+	if _, exists := d.peers[key]; exists || (d.byAddrPort != nil && peer.hasAddr && d.byAddrPort[peer.addrPort] != nil) {
 		d.mu.Unlock()
 		return nil, false
 	}
@@ -293,11 +282,16 @@ func (d *udpDispatcher) migratePeerKey(peer *udpPeer, target net.Addr, key strin
 	if owner := d.peers[key]; owner != nil && owner != peer {
 		return false, false
 	}
+	ap, hasAddr := udpAddrPort(target)
+	if d.byAddrPort != nil && hasAddr {
+		if owner := d.byAddrPort[ap]; owner != nil && owner != peer {
+			return false, false
+		}
+	}
 	delete(d.peers, peer.key)
 	if d.byAddrPort != nil && peer.hasAddr && d.byAddrPort[peer.addrPort] == peer {
 		delete(d.byAddrPort, peer.addrPort)
 	}
-	ap, hasAddr := udpAddrPort(target)
 	peer.key = key
 	peer.remote = target
 	peer.addrPort = ap
@@ -352,14 +346,13 @@ func newUDPPeerWithQueue(dispatcher *udpDispatcher, remote net.Addr, key string,
 	cloned := cloneAddr(remote)
 	ap, hasAddr := udpAddrPort(cloned)
 	p := &udpPeer{
-		dispatcher:       dispatcher,
-		key:              key,
-		remote:           cloned,
-		addrPort:         ap,
-		hasAddr:          hasAddr,
-		queue:            make(chan []byte, queueSize),
-		closed:           make(chan struct{}),
-		writeInterrupted: make(chan struct{}, 1),
+		dispatcher: dispatcher,
+		key:        key,
+		remote:     cloned,
+		addrPort:   ap,
+		hasAddr:    hasAddr,
+		queue:      make(chan []byte, queueSize),
+		closed:     make(chan struct{}),
 	}
 	p.endpoint.Store(&udpEndpoint{
 		remote:      cloned,
@@ -461,7 +454,18 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 	if ep.remote == nil && (!ep.hasAddrPort || p.dispatcher.udpConn == nil) {
 		return net.ErrClosed
 	}
-	watching := p.startWriteWatch(ctx)
+	if deadline, has := ctx.Deadline(); has {
+		if err := p.dispatcher.socket.SetWriteDeadline(deadline); err != nil {
+			return err
+		}
+	} else if err := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(done)
+		_ = p.dispatcher.socket.SetWriteDeadline(time.Now())
+	})
 	var n int
 	var err error
 	if p.dispatcher.udpConn != nil && ep.hasAddrPort {
@@ -469,10 +473,11 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 	} else {
 		n, err = p.dispatcher.socket.WriteTo(packet, ep.remote)
 	}
-	if watching && p.stopWriteWatch() {
-		if resetErr := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err == nil && resetErr != nil {
-			err = resetErr
-		}
+	if !stop() {
+		<-done
+	}
+	if resetErr := p.dispatcher.socket.SetWriteDeadline(time.Time{}); err == nil && resetErr != nil {
+		err = resetErr
 	}
 	if err != nil {
 		if ctx.Err() != nil {
@@ -487,115 +492,6 @@ func (p *udpPeer) WritePacket(ctx context.Context, packet []byte) error {
 		return io.ErrShortWrite
 	}
 	return nil
-}
-
-func (p *udpPeer) isClosed() bool {
-	select {
-	case <-p.closed:
-		return true
-	default:
-		return false
-	}
-}
-
-func (p *udpPeer) clearWriteWatch() {
-	p.writeMu.Lock()
-	oldStop := p.writeWatchStop
-	p.writeWatchStop = nil
-	p.writeWatchChan = nil
-	p.writeWatchGen++
-	p.writeMu.Unlock()
-	if oldStop != nil {
-		oldStop()
-	}
-}
-
-func (p *udpPeer) clearIdleWriteWatch() {
-	p.writeMu.Lock()
-	if p.writeActive || p.writeWatchStop == nil {
-		p.writeMu.Unlock()
-		return
-	}
-	oldStop := p.writeWatchStop
-	p.writeWatchStop = nil
-	p.writeWatchChan = nil
-	p.writeWatchGen++
-	p.writeMu.Unlock()
-	oldStop()
-}
-
-func (p *udpPeer) startWriteWatch(ctx context.Context) bool {
-	doneCh := ctx.Done()
-	if doneCh == nil {
-		p.clearWriteWatch()
-		return false
-	}
-	p.writeMu.Lock()
-	if p.writeWatchChan == doneCh {
-		p.writeActive = true
-		p.writeInterrupting = false
-		p.writeMu.Unlock()
-		return true
-	}
-	oldStop := p.writeWatchStop
-	p.writeWatchStop = nil
-	p.writeWatchChan = doneCh
-	p.writeWatchGen++
-	gen := p.writeWatchGen
-	p.writeActive = true
-	p.writeInterrupting = false
-	p.writeMu.Unlock()
-
-	if oldStop != nil {
-		oldStop()
-	}
-	stop := context.AfterFunc(ctx, func() {
-		p.writeMu.Lock()
-		if p.writeWatchGen != gen {
-			p.writeMu.Unlock()
-			return
-		}
-		p.writeWatchChan = nil
-		p.writeWatchStop = nil
-		if !p.writeActive {
-			p.writeMu.Unlock()
-			return
-		}
-		p.writeInterrupting = true
-		p.writeMu.Unlock()
-
-		_ = p.dispatcher.socket.SetWriteDeadline(time.Now())
-		p.writeInterrupted <- struct{}{}
-	})
-	p.writeMu.Lock()
-	if p.writeWatchGen == gen && p.writeWatchChan == doneCh {
-		p.writeWatchStop = stop
-	}
-	p.writeMu.Unlock()
-	return true
-}
-
-func (p *udpPeer) stopWriteWatch() bool {
-	var oldStop func() bool
-	p.writeMu.Lock()
-	p.writeActive = false
-	interrupting := p.writeInterrupting
-	p.writeInterrupting = false
-	if p.isClosed() && p.writeWatchStop != nil {
-		oldStop = p.writeWatchStop
-		p.writeWatchStop = nil
-		p.writeWatchChan = nil
-		p.writeWatchGen++
-	}
-	p.writeMu.Unlock()
-	if oldStop != nil {
-		oldStop()
-	}
-	if interrupting {
-		<-p.writeInterrupted
-		return true
-	}
-	return false
 }
 
 func (p *udpPeer) ready(ctx context.Context) error {
@@ -617,14 +513,13 @@ func (p *udpPeer) ready(ctx context.Context) error {
 func (p *udpPeer) stop() {
 	p.stopOnce.Do(func() {
 		p.dispatcher.mu.Lock()
+		defer p.dispatcher.mu.Unlock()
 		p.stopped = true
 		p.endpoint.Store(&udpEndpoint{stopped: true})
 		close(p.closed)
 		if n := drainPacketChan(p.queue); n != 0 {
 			p.dispatcher.queueDrops.shutdown.Add(uint64(n))
 		}
-		p.dispatcher.mu.Unlock()
-		p.clearIdleWriteWatch()
 	})
 }
 

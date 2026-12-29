@@ -26,9 +26,9 @@
   recorded pre-beta No-Go/deferred decisions keeping the pure-Go userspace
   transport and data plane as the sole shipped `v0.1.0-beta` backend.
 - Reduced steady-state data-path allocations and UDP dispatcher lock contention
-  via reusable serialized write deadlines, cached transport cancellation
-  watchers, native `AddrPort` UDP dispatch with lock-free outbound endpoint
-  snapshots, and restored `BenchmarkReconnect` within its allocation budget.
+  via cached transport cancellation watchers, read-gated TCP header storage,
+  native `AddrPort` UDP dispatch with lock-free outbound endpoint snapshots,
+  and restored `BenchmarkReconnect` within its allocation budget.
 
 ## v0.1.0-beta
 

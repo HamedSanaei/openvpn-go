@@ -849,8 +849,6 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, wr
 	keepalive := []byte(data.Keepalive)
 	ticker := time.NewTicker(maintenanceInterval)
 	defer ticker.Stop()
-	var writeLimit control.WriteDeadline
-	defer writeLimit.Close()
 	for {
 		select {
 		case <-ctx.Done():
@@ -860,7 +858,7 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, wr
 				continue
 			}
 			plainBytes := len(packet)
-			err := d.writePacket(ctx, session, writeDeadline, &writeLimit, packet)
+			err := d.writePacket(ctx, session, writeDeadline, packet)
 			clear(packet)
 			if err != nil {
 				session.forwardingWriteDrops.Add(1)
@@ -876,7 +874,7 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, wr
 			pingDue := d.info.PingInterval > 0 && now.Sub(d.lastSent) >= d.info.PingInterval
 			d.mu.Unlock()
 			if pingDue {
-				if err := d.writePacket(ctx, session, writeDeadline, &writeLimit, keepalive); err != nil {
+				if err := d.writePacket(ctx, session, writeDeadline, keepalive); err != nil {
 					if ctx.Err() == nil {
 						fail(err)
 					}
@@ -887,10 +885,12 @@ func (d *dataPlane) writeNetwork(ctx context.Context, session *serverSession, wr
 	}
 }
 
-func (d *dataPlane) writePacket(ctx context.Context, session *serverSession, writeDeadline time.Duration, writeLimit *control.WriteDeadline, plain []byte) error {
+func (d *dataPlane) writePacket(ctx context.Context, session *serverSession, writeDeadline time.Duration, plain []byte) error {
 	// The write gate, sealing and transport write share one finite deadline.
 	// A timed-out write is terminal so a partial TCP frame or packet ID is
 	// never reused.
+	writeCtx, cancel := context.WithTimeout(ctx, writeDeadline)
+	defer cancel()
 	d.mu.Lock()
 	if d.frame == nil {
 		d.frame = make([]byte, 0, d.mtu+data.Overhead)
@@ -904,13 +904,7 @@ func (d *dataPlane) writePacket(ctx context.Context, session *serverSession, wri
 	if err != nil {
 		return err
 	}
-	writeCtx, err := writeLimit.Arm(ctx, nil, writeDeadline)
-	if err != nil {
-		return err
-	}
-	err = session.mux.Write(writeCtx, packet)
-	writeLimit.Disarm()
-	if err != nil {
+	if err := session.mux.Write(writeCtx, packet); err != nil {
 		return err
 	}
 	d.mu.Lock()

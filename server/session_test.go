@@ -1344,3 +1344,79 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 		}
 	})
 }
+
+type recordingServerTransport struct {
+	writes atomic.Int32
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (r *recordingServerTransport) ReadPacket(ctx context.Context, _ []byte) (int, error) {
+	select {
+	case <-r.closed:
+		return 0, net.ErrClosed
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (r *recordingServerTransport) WritePacket(ctx context.Context, _ []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.writes.Add(1)
+	return nil
+}
+
+func (r *recordingServerTransport) Close() error {
+	r.once.Do(func() { close(r.closed) })
+	return nil
+}
+
+func TestServerDataPlaneWriteDeadlineCoversLockAndSeal(t *testing.T) {
+	keys, err := crypt.ExportDataKeys(func(_ string, _ []byte, size int) ([]byte, error) {
+		return make([]byte, size), nil
+	}, crypt.AES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := data.NewChannel(1, true, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := &recordingServerTransport{closed: make(chan struct{})}
+	mux, err := control.NewServerMux(raw, transport.DefaultPacketSize, true, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		mux.Close()
+		raw.Close()
+	}()
+	sess := &serverSession{mux: mux, rotate: make(chan struct{}, 1)}
+	plane := &dataPlane{channel: ch, mtu: 1400}
+	pkt := ipv4Packet("10.49.0.1", "10.49.0.2", []byte("deadline-test"))
+
+	// Hold plane.mu past the finite write deadline. writePacket must start
+	// its budget before acquiring d.mu and must not perform a late send.
+	plane.mu.Lock()
+	errCh := make(chan error, 1)
+	go func() { errCh <- plane.writePacket(t.Context(), sess, 30*time.Millisecond, pkt) }()
+	time.Sleep(70 * time.Millisecond)
+	plane.mu.Unlock()
+
+	if err := <-errCh; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lock-delayed server writePacket = %v, want DeadlineExceeded", err)
+	}
+	if raw.writes.Load() != 0 {
+		t.Fatalf("expired server writePacket sent %d frame(s), want 0", raw.writes.Load())
+	}
+
+	// Subsequent independent write uses a fresh budget and succeeds.
+	if err := plane.writePacket(t.Context(), sess, 200*time.Millisecond, pkt); err != nil {
+		t.Fatalf("subsequent server writePacket failed: %v", err)
+	}
+	if raw.writes.Load() != 1 {
+		t.Fatalf("subsequent server writes = %d, want 1", raw.writes.Load())
+	}
+}
