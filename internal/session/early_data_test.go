@@ -51,8 +51,25 @@ func TestEarlyRekeyDataIsAuthenticatedAfterPromotion(t *testing.T) {
 		for _, p := range [][]byte{wrong, forged, valid, bytes.Clone(valid)} {
 			s.receiveDuringRekey(p, 1, &q)
 		}
+		for _, b := range wrong {
+			if b != 0 {
+				t.Fatalf("wrong-key rejected buffer was not cleared, udp=%t", udp)
+			}
+		}
 		if len(q.frames) != 3 || len(s.inbound) != 0 || !s.lastRecv.IsZero() {
 			t.Fatalf("early ciphertext escaped its pending generation, udp=%t", udp)
+		}
+		// Tampered frame outside a pending rekey (pending == 0) must be cleared
+		// and must not increment early-rekey drop counters.
+		rejectedNoPending := bytes.Clone(forged)
+		s.receiveDuringRekey(rejectedNoPending, 0, &q)
+		for _, b := range rejectedNoPending {
+			if b != 0 {
+				t.Fatalf("non-pending rejected buffer was not cleared, udp=%t", udp)
+			}
+		}
+		if s.EarlyRekeyDrops() != 0 {
+			t.Fatalf("non-pending rejection changed early-rekey drops: %d", s.EarlyRekeyDrops())
 		}
 		for range maxEarlyRekeyFrames {
 			s.receiveDuringRekey(bytes.Clone(valid), 1, &q)

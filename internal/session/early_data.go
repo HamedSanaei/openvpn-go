@@ -52,7 +52,12 @@ func (q *earlyData) discard() uint64 {
 }
 
 func (s *Session) receiveDuringRekey(packet []byte, pending uint8, q *earlyData) {
-	if err := s.receive(packet); !errors.Is(err, data.ErrKeyID) || pending == 0 || packet[0]&7 != pending {
+	err := s.receive(packet)
+	if err == nil {
+		return
+	}
+	if !errors.Is(err, data.ErrKeyID) || pending == 0 || len(packet) == 0 || packet[0]&7 != pending {
+		clear(packet)
 		return
 	}
 	now := time.Now()

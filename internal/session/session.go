@@ -113,8 +113,9 @@ type Session struct {
 	fragmentRejectedDrops atomic.Uint64
 	fragmentOverflowDrops atomic.Uint64
 	writeGate             chan struct{}
-	writeBuffer           []byte // Accessed only by the write gate owner.
-	plainBuffer           []byte // Accessed only by the write gate owner.
+	writeBuffer           []byte                // Accessed only by the write gate owner.
+	plainBuffer           []byte                // Accessed only by the write gate owner.
+	writeLimit            control.WriteDeadline // Accessed only by the write gate owner.
 	rotate                chan struct{}
 	notify                sync.Once
 	packetMTU             int
@@ -392,22 +393,55 @@ func (s *Session) terminalError() error {
 	return net.ErrClosed
 }
 
-func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error {
-	ctx, cancel := context.WithTimeout(ctx, writeDeadline)
-	defer cancel()
-	stop := context.AfterFunc(s.ctx, cancel)
-	defer stop()
-
+func (s *Session) acquireWriteGate(ctx context.Context) (time.Duration, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	select {
+	case <-s.done:
+		return 0, s.terminalError()
+	case <-s.ctx.Done():
+		return 0, context.Canceled
+	default:
+	}
 	select {
 	case s.writeGate <- struct{}{}:
+		return writeDeadline, nil
+	default:
+	}
+	started := time.Now()
+	timer := time.NewTimer(writeDeadline)
+	defer timer.Stop()
+	select {
+	case s.writeGate <- struct{}{}:
+		remaining := writeDeadline - time.Since(started)
+		if remaining <= 0 {
+			<-s.writeGate
+			return 0, context.DeadlineExceeded
+		}
+		return remaining, nil
+	case <-timer.C:
+		return 0, context.DeadlineExceeded
 	case <-ctx.Done():
-		return ctx.Err()
+		return 0, ctx.Err()
+	case <-s.ctx.Done():
+		return 0, context.Canceled
 	case <-s.done:
-		return s.terminalError()
+		return 0, s.terminalError()
+	}
+}
+
+func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error {
+	remaining, err := s.acquireWriteGate(ctx)
+	if err != nil {
+		return err
 	}
 	defer func() { <-s.writeGate }()
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if s.ctx.Err() != nil {
+		return context.Canceled
 	}
 
 	// Serialize sealing and transport writes together. Otherwise a
@@ -425,8 +459,8 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 		s.mu.Unlock()
 		return tunnel.ErrInvalidPacket
 	}
+	var single []byte
 	var packets [][]byte
-	var err error
 	if s.fragments != nil {
 		packets, err = s.fragments.seal(s.channel, plain)
 	} else {
@@ -441,12 +475,13 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 		if s.writeBuffer == nil {
 			s.writeBuffer = make([]byte, 0, s.packetMTU+data.Overhead+extra)
 		}
-		var packet []byte
-		packet, err = s.channel.SealInto(s.writeBuffer, payload)
+		single, err = s.channel.SealInto(s.writeBuffer[:0], payload)
 		if extra != 0 {
 			clear(payload)
 		}
-		packets = [][]byte{packet}
+		if err == nil {
+			s.writeBuffer = single[:0]
+		}
 	}
 	due := s.rekeyDueLocked()
 	s.mu.Unlock()
@@ -460,10 +495,22 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 		}
 		return err
 	}
-	for _, packet := range packets {
-		if err := s.mux.Write(ctx, packet); err != nil {
-			return err
+	writeCtx, err := s.writeLimit.Arm(ctx, s.ctx, remaining)
+	if err != nil {
+		return err
+	}
+	if packets == nil {
+		err = s.mux.Write(writeCtx, single)
+	} else {
+		for _, packet := range packets {
+			if err = s.mux.Write(writeCtx, packet); err != nil {
+				break
+			}
 		}
+	}
+	s.writeLimit.Disarm()
+	if err != nil {
+		return err
 	}
 	s.mu.Lock()
 	s.lastSent = time.Now()

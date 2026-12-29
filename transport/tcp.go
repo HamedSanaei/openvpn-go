@@ -11,7 +11,8 @@ import (
 
 type tcpConn struct {
 	*socket
-	frame []byte
+	frame  []byte
+	header [2]byte // Owned by socket.read gate.
 }
 
 // NewStreamPacketConn wraps an accepted TCP connection with the same
@@ -40,8 +41,7 @@ func (c *tcpConn) ReadPacket(ctx context.Context, dst []byte) (int, error) {
 	}
 	defer op.finish()
 
-	var header [2]byte
-	n, err := io.ReadFull(c.conn, header[:])
+	n, err := io.ReadFull(c.conn, c.header[:])
 	if err != nil {
 		err = op.ioError(ctx, err)
 		if n > 0 || !isContextError(err) {
@@ -50,7 +50,7 @@ func (c *tcpConn) ReadPacket(ctx context.Context, dst []byte) (int, error) {
 		return 0, err
 	}
 
-	length := int(binary.BigEndian.Uint16(header[:]))
+	length := int(binary.BigEndian.Uint16(c.header[:]))
 	if err := c.checkSize(length); err != nil {
 		c.Close()
 		return 0, err
