@@ -425,6 +425,7 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 		s.mu.Unlock()
 		return tunnel.ErrInvalidPacket
 	}
+	var single []byte
 	var packets [][]byte
 	var err error
 	if s.fragments != nil {
@@ -441,12 +442,13 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 		if s.writeBuffer == nil {
 			s.writeBuffer = make([]byte, 0, s.packetMTU+data.Overhead+extra)
 		}
-		var packet []byte
-		packet, err = s.channel.SealInto(s.writeBuffer, payload)
+		single, err = s.channel.SealInto(s.writeBuffer[:0], payload)
 		if extra != 0 {
 			clear(payload)
 		}
-		packets = [][]byte{packet}
+		if err == nil {
+			s.writeBuffer = single[:0]
+		}
 	}
 	due := s.rekeyDueLocked()
 	s.mu.Unlock()
@@ -460,9 +462,15 @@ func (s *Session) write(ctx context.Context, plain []byte, onlyIdle bool) error 
 		}
 		return err
 	}
-	for _, packet := range packets {
-		if err := s.mux.Write(ctx, packet); err != nil {
+	if packets == nil {
+		if err := s.mux.Write(ctx, single); err != nil {
 			return err
+		}
+	} else {
+		for _, packet := range packets {
+			if err := s.mux.Write(ctx, packet); err != nil {
+				return err
+			}
 		}
 	}
 	s.mu.Lock()

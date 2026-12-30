@@ -117,3 +117,31 @@ The long-mode seeded impairment rerun still reproduces an intermittent seed-29 K
   shipped beta implementation. Sustained 64–1,000-session capacity, 256-session
   4-hour runs and physical-NIC qualification remain open outside beta scope.
   [Transport decision](TRANSPORT_OPTIMIZATION.md#decision) · [DCO ADR](adr/0008-linux-data-offload.md#pre-beta-decision-for-v010-beta-2026-12-14)
+
+## 2026-12-30 efficiency and scalability follow-up
+
+- **Budgeted microbenchmarks (`make bench` + `tools/check_benchmarks.py`):**
+  Baseline `9c05f234a1d8d30845c36916b0cb7a62d66f890b` exceeded the
+  `BenchmarkReconnect` budget (`58` vs `55` allocs/op) due to an unconditional
+  child cancel context in `client/run.go`. Gating it on `sessionStatus`
+  restored all seven budgeted benchmarks to **PASS** (`BenchmarkReconnect`
+  `54` allocs/op, `3,361 B/op`).
+- **Hot-path allocation and UDP contention fixes:** Cached `ctx.Done()`-keyed
+  socket watchers in `transport/socket.go`, embedded 2-byte TCP frame header
+  storage in `transport/tcp.go`, single-frame client write buffer reuse, and
+  native `ReadFromUDPAddrPort`/`WriteToUDPAddrPort` + lock-free
+  `atomic.Pointer[udpEndpoint]` in `server/udp.go` (preserving standard
+  per-operation write deadlines and preflight/reset UDP socket deadlines)
+  reduced alternating 16-session loopback allocations by **21.2%** on UDP
+  (`42.47 -> 33.46` allocs/echo) and **20.3%** on TCP (`39.46 -> 31.45`
+  allocs/echo), reduced `BenchmarkUDPFloatBoundTraffic` from `24 -> 18`
+  allocs/op, eliminated `udpDispatcher.mu` outbound write contention, and
+  reduced cancellable `BenchmarkSocketEcho` allocations to `0` on both UDP and
+  TCP.
+- **Bounded validation & open hardware gates:** All root and
+  `integrations/netstack` unit, `-race`, `go vet`, `make fuzz-smoke`,
+  `-count=50` targeted `-race` stress tests, and 77 Python evidence-validator
+  tests passed on Linux/amd64 Go 1.27.5 (`CGO_ENABLED=0`). Community-peer runs,
+  independent two-host tests, 64–1,000-session capacity, and 4h/24h/72h soaks
+  are **NOT RUN**; `#115`, `#120`, `#212`, `#213`, and `#263` remain open.
+  [Detailed alternating A-B measurements](PERFORMANCE_BENCHMARKS.md#2026-12-30-bounded-efficiency-and-scalability-hardening)

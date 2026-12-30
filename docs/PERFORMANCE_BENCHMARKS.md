@@ -237,3 +237,136 @@ Repeat the matrix for TCP and for a longer 4-hour 256-session stage only after
 the short stage is stable. The historical 256-session loss cause remains
 unproven; do not write capacity or production-readiness claims from these
 commands until the authorized evidence is collected and reviewed.
+
+## 2026-12-30 bounded efficiency and scalability hardening
+
+### Environment and limitations
+
+- **Baseline commit:** `9c05f234a1d8d30845c36916b0cb7a62d66f890b` (clean `main`).
+- **Candidate:** branch `perf/scalability-and-resource-efficiency` (same-tree
+  Linux ext4 copies built and executed side by side).
+- **Host:** Microsoft Surface, Windows 11 Pro (`10.0.26300`), 11th Gen Intel
+  Core i7-1185G7 @ 3.00 GHz (**4 physical cores / 8 logical processors**),
+  31.8 GiB host RAM.
+- **Guest / kernel:** WSL2 Ubuntu Linux `6.6.114.1-microsoft-standard-WSL2`
+  x86_64, 8 logical CPUs visible, 15 GiB RAM allocated to WSL2.
+- **Toolchain & build:** `go version go1.27.5 linux/amd64` (`GOTOOLCHAIN=local`,
+  `CGO_ENABLED=0`, `GOMAXPROCS=4` to leave host headroom).
+- **Peers:** Go client to Go server over loopback (`AES-256-GCM`, TLS 1.3).
+  No pinned OpenVPN Community binary (`OPENVPN_INTEROP_BIN`) or passwordless
+  privileged namespace was available on this host, so Community-peer runs,
+  independent-host runs and 4h/24h/72h soaks are **NOT RUN**.
+- **Thermal caveat:** Continuous multi-minute load on this four-core Surface
+  caused visible CPU frequency throttling and high wall-clock variance across
+  repeated runs. Wall-clock throughput and tail-latency differences smaller
+  than measurement variability are classified as **INCONCLUSIVE / NO CONCLUSIVE
+  IMPROVEMENT**, whereas deterministic allocation, byte-allocation and
+  regression-gate metrics are repeatable.
+
+### Confirmed bottlenecks, implemented fixes and rejected proposals
+
+1. **`BenchmarkReconnect` allocation regression (`client/run.go`):** Baseline
+   `9c05f234` failed `tools/check_benchmarks.py` (`58` vs `55` allocs/op)
+   because `forwardSession` allocated a child `context.WithCancel(readCtx)` even
+   when `active.link` did not implement `sessionStatus`. Gating that child
+   context on `status != nil` restores `BenchmarkReconnect` to `54` allocs/op
+   (**PASS**) without changing real-session loss handling.
+2. **Server UDP dispatch contention and per-packet endpoint allocations (`server/udp.go`):**
+   Profiles of 16-session UDP load on `9c05f234` showed `udpDispatcher.mu` as
+   the #1 user mutex hotspot (`22.81 ms` delay) because `udpPeer.WritePacket`
+   locked `d.mu` on every outbound packet while `readLoop` held `d.mu` across
+   `bytes.Clone`, plus `841k` allocations in `readLoop` (`ReadFrom` +
+   `addrKey`). Native `*net.UDPConn` dispatch now uses `ReadFromUDPAddrPort` /
+   `WriteToUDPAddrPort` with a canonical `byAddrPort` index kept in lockstep
+   with `peers` under `d.mu` and lock-free `atomic.Pointer[udpEndpoint]`
+   snapshots for writes, while preserving pre-write `SetWriteDeadline` error
+   checks, per-operation `context.AfterFunc` cancellation, explicit deadline
+   reset under `writeGate`, and custom `net.PacketConn` fallbacks.
+3. **Transport cancellation watcher, TCP header buffer and single-frame client write reuse (`transport/socket.go`, `transport/tcp.go`, `internal/session/session.go`):**
+   Cached `ctx.Done()`-keyed interrupt watchers in `transport/socket.go`
+   (cleaned up on close and context switch without altering deadline-fallback
+   or forced-close error mapping), moved `tcpConn.header [2]byte` onto the
+   read-gated struct, and avoided the single-element `[][]byte` slice wrapper
+   on non-fragmented client writes while keeping standard library per-operation
+   `context.WithTimeout` end-to-end deadlines intact on both client and server.
+4. **Early-rekey drop hygiene (`internal/session/early_data.go`):** Cleared
+   rejected packet buffers on error paths in `receiveDuringRekey`.
+5. **Rejected proposals:**
+   - Reusable mutable write-deadline context (`control.WriteDeadline`) and
+     cached per-peer UDP socket watchers were rejected during review to
+     preserve strict standard-library `context.Context` semantics, end-to-end
+     write deadlines covering lock/gate/sealing, and preflight/reset
+     `SetWriteDeadline` guarantees for custom `net.PacketConn` implementations.
+   - No duplicate socket-buffer option added to `server.Config` because callers
+     already own the `net.PacketConn` passed to `server.NewUDP` and
+     `TestServerLoad` already exposes validated `OPENVPN_SERVER_LOAD_RCVBUF`.
+   - No global `sync.Pool`, no new benchmark/session-manager framework, and no
+     production UDP batching (`#117`) or Linux DCO (`#118`).
+
+### Alternating baseline vs candidate results (3 rounds A-B-A-B-A-B, `GOMAXPROCS=4`)
+
+#### Budgeted microbenchmarks (`make bench` + `tools/check_benchmarks.py`)
+
+| Benchmark | Baseline (`9c05f234`) | Candidate | Status |
+|---|---:|---:|---|
+| `BenchmarkReconnect` | 58 allocs/op, 3,709 B/op (limit 55) | **54 allocs/op**, 3,361 B/op (limit 55) | **FAIL -> PASS** |
+| `BenchmarkIdleClient` | 154 allocs/op, 15,590 idle-B/client | 154 allocs/op, 15,590 idle-B/client | **PASS** |
+| `BenchmarkDataRoundTrip` (3 ciphers) | 2 allocs/op, 3,072 B/op | 2 allocs/op, 3,072 B/op | **PASS** |
+| `BenchmarkDiscardUnauthenticated` | 1 alloc/op, 1,536 B/op | 1 alloc/op, 1,536 B/op | **PASS** |
+| `BenchmarkManagerStartStop` | 155 allocs/op, 19,344 B/op | 155 allocs/op, 19,344 B/op | **PASS** |
+
+Note: Cool runs measured `BenchmarkManagerStartStop` at `63.4 µs` (limit
+`200 µs`). Continuous multi-minute load on this Surface can trigger temporary
+CPU frequency throttling that inflates wall-clock `ns/op` without changing
+allocation counts.
+
+#### Transport & server microbenchmarks (3 alternating rounds, medians)
+
+| Benchmark | Baseline | Candidate | Change | Classification |
+|---|---:|---:|---|---|
+| `BenchmarkSocketEcho/tcp4/1400/cancellable` | 13,787 ns/op, 306 B/op, 7 allocs/op | **11,611 ns/op, 0 B/op, 0 allocs/op** | -100% allocs, -15.8% ns/op | **PASS** |
+| `BenchmarkSocketEcho/tcp4/256/cancellable` | 13,452 ns/op, 306 B/op, 7 allocs/op | **11,456 ns/op, 0 B/op, 0 allocs/op** | -100% allocs, -14.8% ns/op | **PASS** |
+| `BenchmarkSocketEcho/tcp4/64/cancellable` | 12,661 ns/op, 306 B/op, 7 allocs/op | 13,128 ns/op, **0 B/op, 0 allocs/op** | -100% allocs (`ns/op` INCONCLUSIVE) | **PASS** |
+| `BenchmarkSocketEcho/udp4/1400/cancellable` | 9,580 ns/op, 306 B/op, 6 allocs/op | **8,933 ns/op, 2 B/op, 0 allocs/op** | -100% allocs, -6.8% ns/op | **PASS** |
+| `BenchmarkSocketEcho/udp4/256/cancellable` | 12,688 ns/op, 307 B/op, 6 allocs/op | 12,989 ns/op, **4 B/op, 0 allocs/op** | -100% allocs (`ns/op` INCONCLUSIVE) | **PASS** |
+| `BenchmarkSocketEcho/udp4/64/cancellable` | 9,270 ns/op, 306 B/op, 6 allocs/op | **8,063 ns/op, 2 B/op, 0 allocs/op** | -100% allocs, -13.0% ns/op | **PASS** |
+| `BenchmarkUDPFloatBoundTraffic/float_disabled` | 44,469 ns/op, 5,760 B/op, 24 allocs/op | **37,186 ns/op, 5,658 B/op, 18 allocs/op** | -25.0% allocs, -16.4% ns/op (+19.6% MB/s) | **PASS** |
+| `BenchmarkUDPFloatBoundTraffic/float_enabled` | 48,911 ns/op, 5,760 B/op, 24 allocs/op | **44,831 ns/op, 5,657 B/op, 18 allocs/op** | -25.0% allocs, -8.3% ns/op (+9.1% MB/s) | **PASS** |
+| `BenchmarkUDPDispatcherNativeWritePacket` (new) | NOT MEASURED | 5,052 ns/op, 277.1 MB/s, 264 B/op, 4 allocs/op | baseline not present | **PASS** |
+
+#### 16-session `TestServerLoad` (Go-to-Go, mixed 64/256/1400/1400, 10 s measured + 2 s warmup, rekey 5 s, 3 alternating A-B rounds)
+
+| Metric | UDP Baseline (`9c05f234`) | UDP Candidate | UDP Assessment | TCP Baseline (`9c05f234`) | TCP Candidate | TCP Assessment |
+|---|---:|---:|---|---:|---:|---|
+| Allocations / echo | 42.47 (±0.01) | **33.46 (±0.01)** | **-21.2%** | 39.46 (±0.05) | **31.45 (±0.02)** | **-20.3%** |
+| Allocated B / echo | 9,519 (±1) | **9,264 (±1)** | **-2.7%** | 8,586 (±10) | **8,294 (±3)** | **-3.4%** |
+| GC cycles (10 s window) | 606 (±18) | 575 (±22) | -5.1% (within variance) | 579 (±105) | 544 (±35) | -6.0% (within variance) |
+| Driver CPU s (10 s window) | 19.47 (±1.44) | 19.73 (±0.05) | NO CONCLUSIVE IMPROVEMENT | 21.64 (±3.19) | 21.41 (±0.89) | NO CONCLUSIVE IMPROVEMENT |
+| CPU s / Gbit | 12.19 (±1.31) | 12.46 (±0.41) | NO CONCLUSIVE IMPROVEMENT | 13.87 (±6.72) | 13.60 (±1.88) | NO CONCLUSIVE IMPROVEMENT |
+| Throughput (Mbit/s) | 159.7 (±4.7) | 158.4 (±4.7) | NO CONCLUSIVE IMPROVEMENT | 156.0 (±27.6) | 157.4 (±12.0) | NO CONCLUSIVE IMPROVEMENT |
+| RSS (MiB) | 27.11 (±0.23) | 27.89 (±0.41) | +2.9% (within variance) | 26.92 (±0.30) | 27.41 (±0.23) | +1.8% (within variance) |
+| Heap / session (KiB) | 531 (±109) | 577 (±103) | within GC-phase variance | 568 (±106) | 529 (±48) | within GC-phase variance |
+| Goroutines / session | 19.31 (±0.00) | 19.31 (±0.00) | 0.0% (309 total, bounded) | 19.31 (±0.00) | 19.31 (±0.00) | 0.0% (309 total, bounded) |
+| Open FDs | 24 | 24 | unchanged | 40 | 40 | unchanged |
+| p50 / p95 / p99 (ms) | 0.51 / 1.94 / 3.35 | 0.48 / 1.94 / 3.56 | NO CONCLUSIVE IMPROVEMENT | 0.58 / 2.33 / 3.78 | 0.54 / 2.19 / 3.78 | NO CONCLUSIVE IMPROVEMENT |
+| Packet loss | 0 / 0 | 0 / 0 | **PASS_SHORT** | 0 / 0 | 0 / 0 | **PASS_SHORT** |
+| Server rekeys completed | 32 / 32 | 32 / 32 | **PASS_SHORT** | 32 / 32 | 32 / 32 | **PASS_SHORT** |
+
+#### Safe Surface concurrency observation (kernel UDP receive buffer)
+
+On this four-core Surface WSL2 loopback environment, 32 simultaneous UDP
+sessions with the default `212,992 B` `SO_RCVBUF` intermittently hit 1 kernel
+`RcvbufErrors` drop with zero application or queue drops (**FAIL**), while
+raising the test listener buffer via `OPENVPN_SERVER_LOAD_RCVBUF=1048576`
+(clamped by unprivileged Linux to `425,984 B`) completed 32 UDP sessions with
+zero drops (**PASS_SHORT**). Higher concurrency (`>= 64` sessions),
+Community-peer runs, independent two-host runs and 4h/24h/72h soaks are
+**NOT RUN** on this four-core laptop.
+
+### Remaining qualification requirements (issues stay open)
+
+- `#263`: Independent two-host capacity ramps, Community-client runs and 24h/72h soaks remain **NOT RUN**.
+- `#212`: Sustained 256-session 4-hour qualification against independent peers remains **NOT RUN**.
+- `#213`: Controlled multi-hour rekey and drop qualification against pinned Community peers remains **NOT RUN** on this host.
+- `#115`: Multi-session scalability beyond simulated high-concurrency admission (`TestHighLogicalConcurrencyAdmissionAndCleanup`, 256 simulated leases) requires live encrypted multi-host qualification.
+- `#120`: Dedicated calibrated hardware throughput and sustained-load regression baselines remain **NOT RUN**.

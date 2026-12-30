@@ -140,14 +140,32 @@ func (s *socket) closeOwned() (error, bool) {
 		owned = true
 		close(s.closed)
 		s.closeErr = s.conn.Close()
+		s.read.clearIdleWatch()
+		s.write.clearIdleWatch()
 	})
 	return s.closeErr, owned
+}
+
+func (s *socket) isClosed() bool {
+	select {
+	case <-s.closed:
+		return true
+	default:
+		return false
+	}
 }
 
 type socketDirection struct {
 	gate        chan struct{}
 	interrupted chan bool
 	setDeadline func(time.Time) error
+
+	mu           sync.Mutex
+	watchChan    <-chan struct{}
+	watchStop    func() bool
+	watchGen     uint64
+	active       bool
+	interrupting bool
 }
 
 func newSocketDirection(setDeadline func(time.Time) error) socketDirection {
@@ -156,11 +174,37 @@ func newSocketDirection(setDeadline func(time.Time) error) socketDirection {
 	}
 }
 
+func (d *socketDirection) clearWatch() {
+	d.mu.Lock()
+	oldStop := d.watchStop
+	d.watchStop = nil
+	d.watchChan = nil
+	d.watchGen++
+	d.mu.Unlock()
+	if oldStop != nil {
+		oldStop()
+	}
+}
+
+func (d *socketDirection) clearIdleWatch() {
+	d.mu.Lock()
+	if d.active || d.watchStop == nil {
+		d.mu.Unlock()
+		return
+	}
+	oldStop := d.watchStop
+	d.watchStop = nil
+	d.watchChan = nil
+	d.watchGen++
+	d.mu.Unlock()
+	oldStop()
+}
+
 type socketOperation struct {
-	socket *socket
-	side   *socketDirection
-	stop   func() bool
-	forced bool
+	socket   *socket
+	side     *socketDirection
+	watching bool
+	forced   bool
 }
 
 func (s *socket) start(ctx context.Context, side *socketDirection) (socketOperation, error) {
@@ -177,28 +221,90 @@ func (s *socket) start(ctx context.Context, side *socketDirection) (socketOperat
 		return socketOperation{}, err
 	}
 	op := socketOperation{socket: s, side: side}
-	if ctx.Done() != nil {
-		op.stop = context.AfterFunc(ctx, func() {
-			forced := false
-			if err := side.setDeadline(time.Now()); err != nil {
-				_, forced = s.closeOwned()
-			}
-			side.interrupted <- forced
-		})
+	doneCh := ctx.Done()
+	if doneCh == nil {
+		side.clearWatch()
+		return op, nil
 	}
+	side.mu.Lock()
+	if side.watchChan == doneCh {
+		side.active = true
+		side.interrupting = false
+		side.mu.Unlock()
+		op.watching = true
+		return op, nil
+	}
+	oldStop := side.watchStop
+	side.watchStop = nil
+	side.watchChan = doneCh
+	side.watchGen++
+	gen := side.watchGen
+	side.active = true
+	side.interrupting = false
+	side.mu.Unlock()
+
+	if oldStop != nil {
+		oldStop()
+	}
+	stop := context.AfterFunc(ctx, func() {
+		side.mu.Lock()
+		if side.watchGen != gen {
+			side.mu.Unlock()
+			return
+		}
+		side.watchChan = nil
+		side.watchStop = nil
+		if !side.active {
+			side.mu.Unlock()
+			return
+		}
+		side.interrupting = true
+		side.mu.Unlock()
+
+		forced := false
+		if err := side.setDeadline(time.Now()); err != nil {
+			_, forced = s.closeOwned()
+		}
+		side.interrupted <- forced
+	})
+	side.mu.Lock()
+	if side.watchGen == gen && side.watchChan == doneCh {
+		side.watchStop = stop
+	}
+	side.mu.Unlock()
+	op.watching = true
 	return op, nil
 }
 
 func (op *socketOperation) stopInterrupt() {
-	if op.stop != nil && !op.stop() {
+	if !op.watching {
+		return
+	}
+	op.watching = false
+	side := op.side
+	var oldStop func() bool
+	side.mu.Lock()
+	side.active = false
+	interrupting := side.interrupting
+	side.interrupting = false
+	if op.socket.isClosed() && side.watchStop != nil {
+		oldStop = side.watchStop
+		side.watchStop = nil
+		side.watchChan = nil
+		side.watchGen++
+	}
+	side.mu.Unlock()
+	if oldStop != nil {
+		oldStop()
+	}
+	if interrupting {
 		// The direction remains owned until its own callback completes and
 		// its deadline is reset, so the ticket cannot reach the next call.
-		op.forced = <-op.side.interrupted
-		if err := op.side.setDeadline(time.Time{}); err != nil {
+		op.forced = <-side.interrupted
+		if err := side.setDeadline(time.Time{}); err != nil {
 			op.socket.Close()
 		}
 	}
-	op.stop = nil
 }
 
 func (op *socketOperation) finish() {

@@ -1931,3 +1931,126 @@ func TestRunLoadWindowWarmupAndMeasuredFailureHandling(t *testing.T) {
 		}
 	})
 }
+
+type loadLossyTransport struct {
+	mu       sync.Mutex
+	dropIDs  map[uint64]bool
+	replies  chan []byte
+	requests [][]byte
+}
+
+func (f *loadLossyTransport) WritePacket(ctx context.Context, packet []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(packet) >= 40 {
+		id := binary.BigEndian.Uint64(packet[32:40])
+		f.mu.Lock()
+		drop := f.dropIDs[id]
+		f.requests = append(f.requests, append([]byte(nil), packet...))
+		f.mu.Unlock()
+		if !drop {
+			f.replies <- loadReplyForRequest(packet)
+		}
+	}
+	return nil
+}
+
+func (f *loadLossyTransport) ReadPacket(ctx context.Context, dst []byte) (int, error) {
+	select {
+	case reply := <-f.replies:
+		return copy(dst, reply), nil
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (f *loadLossyTransport) Close() error { return nil }
+
+func TestLoadReplyCrossWindowMalformedAndInjectedLoss(t *testing.T) {
+	echo := netip.MustParseAddrPort("10.77.0.1:26619")
+	peer := echo.Addr().As4()
+	source := [4]byte{10, 77, 0, 2}
+
+	t.Run("malformed_and_cross_window_stale_replies", func(t *testing.T) {
+		pending := map[uint64]pendingLoadPacket{
+			0: {sentAt: time.Unix(10, 0), size: 64, deadline: time.Unix(11, 0), source: source},
+		}
+		traffic := loadTraffic{sent: 1, writeAccepted: 1}
+		staleWindow1 := loadTestReply(peer, source, echo, 1, 0, 64)
+		wrongProto := loadTestReply(peer, source, echo, 2, 0, 64)
+		wrongProto[9] = 6
+		wrongPort := loadTestReply(peer, source, echo, 2, 0, 64)
+		binary.BigEndian.PutUint16(wrongPort[22:24], 9999)
+		truncated := make([]byte, 20)
+		truncated[0] = 0x45
+		for _, bad := range [][]byte{staleWindow1, wrongProto, wrongPort, truncated} {
+			if _, ok := recordLoadReply(bad, len(bad), 2, peer, echo, pending, &traffic, time.Unix(10, 1)); ok {
+				t.Fatalf("unexpectedly matched invalid/stale reply len=%d", len(bad))
+			}
+		}
+		if traffic.received != 0 || traffic.unmatchedResponses != 4 || len(pending) != 1 {
+			t.Fatalf("invalid/stale reply accounting = received=%d unmatched=%d pending=%d",
+				traffic.received, traffic.unmatchedResponses, len(pending))
+		}
+		validWindow2 := loadTestReply(peer, source, echo, 2, 0, 64)
+		if id, ok := recordLoadReply(validWindow2, len(validWindow2), 2, peer, echo, pending, &traffic, time.Unix(10, 2)); !ok || id != 0 {
+			t.Fatalf("valid window 2 reply after stale/malformed replies = (%d, %t)", id, ok)
+		}
+		if err := traffic.invariant(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("injected_loss_conserved_and_rejected_by_server_gate", func(t *testing.T) {
+		app := &loadLossyTransport{
+			dropIDs: map[uint64]bool{1: true},
+			replies: make(chan []byte, 64),
+		}
+		tunnel := loadTunnel{
+			app:            app,
+			managedAddress: func() netip.Addr { return netip.MustParseAddr("10.77.0.2") },
+			managedStatus: func() (client.Stats, bool) {
+				app.mu.Lock()
+				sent := uint64(len(app.requests))
+				app.mu.Unlock()
+				received := sent
+				if sent > 1 {
+					received = sent - 1
+				}
+				return client.Stats{Connections: 1, PacketsSent: sent, PacketsReceived: received}, false
+			},
+		}
+		settings := loadSettings{network: "udp", workload: "64", sessions: 1, windows: 1, batch: 4, pause: 10 * time.Millisecond}
+		sample := runLoadWindow(t, settings, []loadTunnel{tunnel}, echo, 350*time.Millisecond, 1, time.Time{})
+		if sample.Sent < 4 || sample.UnmatchedAfterDrain != 1 || sample.Received != sample.Sent-1 {
+			t.Fatalf("injected loss accounting = sent=%d received=%d unmatched_after_drain=%d",
+				sample.Sent, sample.Received, sample.UnmatchedAfterDrain)
+		}
+		// Now deliver the delayed window-1 dropped packet during window 2 and
+		// verify window 2 classifies it as unmatched without inflating received.
+		app.mu.Lock()
+		var droppedReq []byte
+		if len(app.requests) > 1 {
+			droppedReq = app.requests[1]
+		}
+		app.dropIDs = nil
+		app.mu.Unlock()
+		if droppedReq != nil {
+			app.replies <- loadReplyForRequest(droppedReq)
+		}
+		window2 := runLoadWindow(t, settings, []loadTunnel{tunnel}, echo, 350*time.Millisecond, 2, time.Time{})
+		if window2.UnmatchedResponses < 1 || window2.Received != window2.Sent || window2.UnmatchedAfterDrain != 0 {
+			t.Fatalf("window 2 cross-window stale reply = unmatched=%d sent=%d recv=%d uad=%d",
+				window2.UnmatchedResponses, window2.Sent, window2.Received, window2.UnmatchedAfterDrain)
+		}
+		counts := serverLoadCounters{
+			Delivered: sample.Received, Written: sample.Received,
+			RXBytes: sample.PayloadBytes + 28*sample.Received, TXBytes: sample.PayloadBytes + 28*sample.Received,
+			MinDelivered: sample.Received, MinWritten: sample.Received,
+		}
+		if err := validateServerLoad(sample, counts, true); err == nil {
+			t.Fatal("injected packet loss passed validateServerLoad as zero-loss")
+		}
+	})
+}

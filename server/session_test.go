@@ -1344,3 +1344,112 @@ func TestEstablishedSessionShutdownCauses(t *testing.T) {
 		}
 	})
 }
+
+type recordingServerTransport struct {
+	writes atomic.Int32
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (r *recordingServerTransport) ReadPacket(ctx context.Context, _ []byte) (int, error) {
+	select {
+	case <-r.closed:
+		return 0, net.ErrClosed
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+func (r *recordingServerTransport) WritePacket(ctx context.Context, _ []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r.writes.Add(1)
+	return nil
+}
+
+func (r *recordingServerTransport) Close() error {
+	r.once.Do(func() { close(r.closed) })
+	return nil
+}
+
+type deadlineObserveContext struct {
+	context.Context
+	once     sync.Once
+	observed chan struct{}
+}
+
+func (c *deadlineObserveContext) Deadline() (time.Time, bool) {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Deadline()
+}
+
+func (c *deadlineObserveContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+
+func TestServerDataPlaneWriteDeadlineCoversLockAndSeal(t *testing.T) {
+	keys, err := crypt.ExportDataKeys(func(_ string, _ []byte, size int) ([]byte, error) {
+		return make([]byte, size), nil
+	}, crypt.AES256GCM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := data.NewChannel(1, true, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := &recordingServerTransport{closed: make(chan struct{})}
+	mux, err := control.NewServerMux(raw, transport.DefaultPacketSize, true, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		mux.Close()
+		raw.Close()
+	}()
+	sess := &serverSession{mux: mux, rotate: make(chan struct{}, 1)}
+	plane := &dataPlane{channel: ch, mtu: 1400}
+	pkt := ipv4Packet("10.49.0.1", "10.49.0.2", []byte("deadline-test"))
+
+	// Hold plane.mu while writePacket runs. Synchronize via deadlineObserveContext
+	// so we know context.WithTimeout initialized its internal budget before we
+	// wait past the budget and release plane.mu.
+	const budget = 30 * time.Millisecond
+	obsCtx := &deadlineObserveContext{Context: t.Context(), observed: make(chan struct{})}
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(plane.mu.Unlock) }
+	plane.mu.Lock()
+	defer unlock()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- plane.writePacket(obsCtx, sess, budget, pkt) }()
+	select {
+	case <-obsCtx.observed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writePacket did not initialize its timeout before acquiring plane.mu")
+	}
+	time.Sleep(budget + 30*time.Millisecond)
+	unlock()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("lock-delayed server writePacket = %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lock-delayed server writePacket did not return")
+	}
+	if raw.writes.Load() != 0 {
+		t.Fatalf("expired server writePacket sent %d frame(s), want 0", raw.writes.Load())
+	}
+
+	// Subsequent independent write uses a fresh budget and succeeds.
+	if err := plane.writePacket(t.Context(), sess, 200*time.Millisecond, pkt); err != nil {
+		t.Fatalf("subsequent server writePacket failed: %v", err)
+	}
+	if raw.writes.Load() != 1 {
+		t.Fatalf("subsequent server writes = %d, want 1", raw.writes.Load())
+	}
+}
