@@ -10,8 +10,12 @@ import tarfile
 import zipfile
 
 
+# Authoritative SemVer 2.0.0 release-tag subset: leading 'v', no '+build'
+# metadata, and no leading zeros in numeric prerelease identifiers.
 SEMVER_RE = re.compile(
-    r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
+    r"^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+    r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+    r"(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$"
 )
 
 # Historical v0.1.0-beta target tuple kept for backward compatibility with

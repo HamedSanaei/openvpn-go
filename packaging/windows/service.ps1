@@ -20,6 +20,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $DefaultAllowedServiceSids = @("S-1-5-18", "S-1-5-32-544")
+$DefaultTargetOwnerSid = "S-1-5-32-544"
 
 function Assert-Elevated {
     $id = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -74,11 +75,44 @@ function Assert-ProtectedServiceConfigDir([string]$ConfigPath, [string]$Protecte
     $cfgFull = [IO.Path]::GetFullPath($ConfigPath)
     $cfgDir = Split-Path -Parent $cfgFull
     # Require a dedicated per-service subdirectory strictly below ProtectedRoot
-    # so ACL changes never touch arbitrary user directories or shared roots.
+    # so ACL and owner changes never touch arbitrary user directories or shared roots.
     if (-not (Test-PathStrictlyInside -ParentDir $ProtectedRoot -ChildPath $cfgDir)) {
         throw "Unsafe configuration directory '$cfgDir': service config must reside inside a dedicated subdirectory of '$ProtectedRoot'."
     }
     return $cfgDir
+}
+
+function Collect-ProtectedTreeTargets([string]$RootDir, [string]$ServiceDir) {
+    $rootFull = [IO.Path]::GetFullPath($RootDir)
+    if (-not (Test-PathStrictlyInside -ParentDir $ServiceDir -ChildPath $rootFull)) {
+        throw "ProfileRoot '$rootFull' must reside inside protected service directory '$ServiceDir'."
+    }
+    Assert-NoReparsePoints $rootFull
+    if (-not (Test-Path -LiteralPath $rootFull -PathType Container)) {
+        throw "ProfileRoot '$rootFull' must be an existing directory."
+    }
+    $targets = New-Object System.Collections.Generic.List[string]
+    $queue = New-Object System.Collections.Generic.Queue[string]
+    $queue.Enqueue($rootFull)
+    $targets.Add($rootFull)
+
+    while ($queue.Count -gt 0) {
+        $dir = $queue.Dequeue()
+        foreach ($entry in (Get-ChildItem -LiteralPath $dir -Force)) {
+            if (($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing reparse point/symlink/junction inside ProfileRoot: '$($entry.FullName)'."
+            }
+            $entryFull = [IO.Path]::GetFullPath($entry.FullName)
+            if (-not (Test-PathStrictlyInside -ParentDir $ServiceDir -ChildPath $entryFull)) {
+                throw "ProfileRoot entry '$entryFull' resolves outside protected service directory '$ServiceDir'."
+            }
+            $targets.Add($entryFull)
+            if ($entry.PSIsContainer) {
+                $queue.Enqueue($entryFull)
+            }
+        }
+    }
+    return $targets.ToArray()
 }
 
 function Resolve-ServerProtectedFiles([string]$ConfigPath, [string]$ServiceDir) {
@@ -132,18 +166,43 @@ function Resolve-ServerProtectedFiles([string]$ConfigPath, [string]$ServiceDir) 
     return $resolved.ToArray()
 }
 
-function Assert-ProtectedAcl([string]$Path, [string[]]$AllowedSids = $DefaultAllowedServiceSids) {
+function Assert-ProtectedAcl(
+    [string]$Path,
+    [string[]]$AllowedSids = $DefaultAllowedServiceSids,
+    [string[]]$AllowedOwnerSids = $DefaultAllowedServiceSids
+) {
     Assert-NoReparsePoints $Path
     $acl = Get-Acl -LiteralPath $Path
+
+    # Verify object owner SID is strictly trusted (SYSTEM or BUILTIN\Administrators
+    # in production); an untrusted owner could modify the DACL even when absent
+    # from the allow ACE list.
+    try {
+        $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        throw "ACL verification failed for '$Path': could not resolve object owner SID."
+    }
+    if ($AllowedOwnerSids -notcontains $ownerSid) {
+        throw "ACL verification failed for '$Path': untrusted owner SID '$ownerSid' (allowed: $($AllowedOwnerSids -join ', '))."
+    }
+
     if (-not $acl.AreAccessRulesProtected) {
         throw "ACL verification failed for '$Path': permission inheritance is still enabled."
+    }
+    $denyRules = @($acl.Access | Where-Object { $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Deny })
+    if ($denyRules.Count -gt 0) {
+        throw "ACL verification failed for '$Path': unexpected deny rule present."
     }
     $allowRules = @($acl.Access | Where-Object { $_.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow })
     if ($allowRules.Count -eq 0) {
         throw "ACL verification failed for '$Path': no allow rules present."
     }
-    $seen = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    $fullMask = [Security.AccessControl.FileSystemRights]::FullControl
+    $fullSids = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
     foreach ($rule in $allowRules) {
+        if ($rule.IsInherited) {
+            throw "ACL verification failed for '$Path': unexpected inherited allow rule present."
+        }
         try {
             $sid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
         } catch {
@@ -152,17 +211,20 @@ function Assert-ProtectedAcl([string]$Path, [string[]]$AllowedSids = $DefaultAll
         if ($AllowedSids -notcontains $sid) {
             throw "ACL verification failed for '$Path': unexpected principal '$($rule.IdentityReference)' ($sid) has access."
         }
-        [void]$seen.Add($sid)
+        if (($rule.FileSystemRights -band $fullMask) -eq $fullMask) {
+            [void]$fullSids.Add($sid)
+        }
     }
     foreach ($req in $AllowedSids) {
-        if (-not $seen.Contains($req)) {
-            throw "ACL verification failed for '$Path': required principal SID '$req' missing."
+        if (-not $fullSids.Contains($req)) {
+            throw "ACL verification failed for '$Path': required principal SID '$req' lacks FullControl."
         }
     }
 }
 
 function Snapshot-PathAcl([string]$Path) {
     $acl = Get-Acl -LiteralPath $Path
+    $ownerSid = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
     $explicit = @($acl.Access | Where-Object { -not $_.IsInherited } | ForEach-Object {
         New-Object System.Security.AccessControl.FileSystemAccessRule(
             $_.IdentityReference,
@@ -175,29 +237,33 @@ function Snapshot-PathAcl([string]$Path) {
     return @{
         Path          = $Path
         Sddl          = $acl.Sddl
+        OwnerSid      = $ownerSid
+        OwnerChanged  = $false
         Protected     = $acl.AreAccessRulesProtected
         ExplicitRules = $explicit
     }
 }
 
-function Restore-SavedAcls([array]$SavedAcls) {
+function Restore-SavedAcls([array]$SavedAcls, [string]$IcaclsPath = "$env:SystemRoot\System32\icacls.exe") {
     if (-not $SavedAcls) { return }
     for ($i = $SavedAcls.Count - 1; $i -ge 0; $i--) {
         $entry = $SavedAcls[$i]
         try {
             $item = Get-Item -LiteralPath $entry.Path -Force
-            $sd = $item.GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
-            if ((Get-Acl -LiteralPath $entry.Path).Sddl -eq $entry.Sddl) {
-                continue
+            if ((Get-Acl -LiteralPath $entry.Path).Sddl -ne $entry.Sddl) {
+                $sd = $item.GetAccessControl([Security.AccessControl.AccessControlSections]::Access)
+                $sd.SetAccessRuleProtection($entry.Protected, $false)
+                foreach ($rule in @($sd.Access | Where-Object { -not $_.IsInherited })) {
+                    [void]$sd.RemoveAccessRuleSpecific($rule)
+                }
+                foreach ($origRule in $entry.ExplicitRules) {
+                    $sd.AddAccessRule($origRule)
+                }
+                $item.SetAccessControl($sd)
             }
-            $sd.SetAccessRuleProtection($entry.Protected, $false)
-            foreach ($rule in @($sd.Access | Where-Object { -not $_.IsInherited })) {
-                [void]$sd.RemoveAccessRuleSpecific($rule)
+            if ($entry.OwnerChanged -and $entry.OwnerSid) {
+                & $IcaclsPath $entry.Path /setowner "*$($entry.OwnerSid)" | Out-Null
             }
-            foreach ($origRule in $entry.ExplicitRules) {
-                $sd.AddAccessRule($origRule)
-            }
-            $item.SetAccessControl($sd)
         } catch {
             Write-Warning "Failed to restore ACL on '$($entry.Path)': $($_.Exception.Message)"
         }
@@ -218,6 +284,8 @@ function Install-OpenVpnService {
         [string]$WintunDllPath = "",
         [string]$IcaclsPath = "$env:SystemRoot\System32\icacls.exe",
         [string[]]$AllowedSids = $DefaultAllowedServiceSids,
+        [string[]]$AllowedOwnerSids = $DefaultAllowedServiceSids,
+        [string]$TargetOwnerSid = $DefaultTargetOwnerSid,
         [scriptblock]$ElevationCheck = { Assert-Elevated },
         [scriptblock]$ServiceExistsCheck = { param($name) [bool](Get-Service -Name $name -ErrorAction SilentlyContinue) },
         [scriptblock]$ValidateRunner = { param($bin, $valArgs) & $bin @valArgs },
@@ -302,15 +370,14 @@ function Install-OpenVpnService {
                 throw "ProfileRoot must be an absolute path inside '$cfgDir'."
             }
             $rootFull = [IO.Path]::GetFullPath($ProfileRoot)
-            if (-not (Test-PathStrictlyInside -ParentDir $cfgDir -ChildPath $rootFull)) {
-                throw "ProfileRoot '$rootFull' must reside inside protected service directory '$cfgDir'."
-            }
-            Assert-NoReparsePoints $rootFull
-            if (-not (Test-Path -LiteralPath $rootFull -PathType Container)) {
-                throw "ProfileRoot '$rootFull' must be an existing directory."
-            }
-            if (-not $targetsToProtect.Contains($rootFull)) {
-                $targetsToProtect.Add($rootFull)
+            # Enumerate and verify/protect the ProfileRoot directory AND every
+            # existing child file/subdirectory without following reparse points,
+            # so child files with custom protected DACLs cannot stay permissive.
+            $treeTargets = Collect-ProtectedTreeTargets -RootDir $rootFull -ServiceDir $cfgDir
+            foreach ($entry in $treeTargets) {
+                if (-not $targetsToProtect.Contains($entry)) {
+                    $targetsToProtect.Add($entry)
+                }
             }
             $validateArgs.Add("--root")
             $validateArgs.Add($rootFull)
@@ -335,35 +402,64 @@ function Install-OpenVpnService {
         throw "Configuration validation failed (exit $LASTEXITCODE); ACLs were not modified and service was not registered."
     }
 
-    # Snapshot prior ACLs before touching each path so any icacls, verification,
-    # or service registration failure rolls back all modified ACLs cleanly.
+    # Snapshot prior ACLs and owners before touching each path so any icacls,
+    # owner/ACL verification, or service registration failure rolls back cleanly.
     $modifiedAcls = New-Object System.Collections.Generic.List[hashtable]
 
     try {
         foreach ($target in $targetsToProtect) {
             $snapshot = Snapshot-PathAcl -Path $target
+            $modifiedAcls.Add($snapshot)
+            if ($AllowedOwnerSids -notcontains $snapshot.OwnerSid) {
+                if (-not $TargetOwnerSid -or ($AllowedOwnerSids -notcontains $TargetOwnerSid)) {
+                    throw "Untrusted owner SID '$($snapshot.OwnerSid)' on '$target' and no valid TargetOwnerSid configured."
+                }
+                $global:LASTEXITCODE = 0
+                & $IcaclsPath $target /setowner "*$TargetOwnerSid" | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "icacls.exe /setowner failed on '$target' with exit code $LASTEXITCODE."
+                }
+                $snapshot.OwnerChanged = $true
+            }
+
             $isDir = Test-Path -LiteralPath $target -PathType Container
-            $grantArgs = New-Object System.Collections.Generic.List[string]
-            foreach ($sid in $AllowedSids) {
-                if ($isDir) {
-                    $grantArgs.Add("*${sid}:(OI)(CI)F")
-                } else {
-                    $grantArgs.Add("*${sid}:F")
+            $extraSids = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+            foreach ($rule in $snapshot.ExplicitRules) {
+                try {
+                    $ruleSid = $rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+                } catch {
+                    $ruleSid = ""
+                }
+                if ($ruleSid -and ($AllowedSids -notcontains $ruleSid)) {
+                    [void]$extraSids.Add($ruleSid)
                 }
             }
-            $icaclsArgs = @($target, "/inheritance:r", "/grant:r") + $grantArgs.ToArray()
-            $modifiedAcls.Add($snapshot)
+            $icaclsArgs = New-Object System.Collections.Generic.List[string]
+            $icaclsArgs.Add($target)
+            $icaclsArgs.Add("/inheritance:r")
+            foreach ($sid in $extraSids) {
+                $icaclsArgs.Add("/remove")
+                $icaclsArgs.Add("*$sid")
+            }
+            foreach ($sid in $AllowedSids) {
+                $icaclsArgs.Add("/grant:r")
+                if ($isDir) {
+                    $icaclsArgs.Add("*${sid}:(OI)(CI)F")
+                } else {
+                    $icaclsArgs.Add("*${sid}:F")
+                }
+            }
             $global:LASTEXITCODE = 0
-            & $IcaclsPath @icaclsArgs | Out-Null
+            & $IcaclsPath @($icaclsArgs.ToArray()) | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 throw "icacls.exe failed on '$target' with exit code $LASTEXITCODE."
             }
-            Assert-ProtectedAcl -Path $target -AllowedSids $AllowedSids
+            Assert-ProtectedAcl -Path $target -AllowedSids $AllowedSids -AllowedOwnerSids $AllowedOwnerSids
         }
 
         & $ServiceRegistrar $ServiceName $binArgs $Role
     } catch {
-        Restore-SavedAcls -SavedAcls $modifiedAcls.ToArray()
+        Restore-SavedAcls -SavedAcls $modifiedAcls.ToArray() -IcaclsPath $IcaclsPath
         throw
     }
 

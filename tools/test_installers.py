@@ -291,6 +291,7 @@ $serverJson = Join-Path $svcDir "server.json"
 
 $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $testAllowedSids = @("S-1-5-18", "S-1-5-32-544", $currentSid) | Select-Object -Unique
+$testOwnerSids = @("S-1-5-18", "S-1-5-32-544", $currentSid) | Select-Object -Unique
 $noopElev = {{ }}
 $noSvc = {{ param($n) $false }}
 $okVal = {{ param($b, $a) $global:LASTEXITCODE = 0 }}
@@ -304,7 +305,7 @@ $regCalled = $false
 $threw = $false
 try {{
     Install-OpenVpnService -Role server -ServiceName "test-unsafe" -BinaryPath $fakeBin `
-        -ConfigPath $unsafeCfg -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids `
+        -ConfigPath $unsafeCfg -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids `
         -ElevationCheck $noopElev -ServiceExistsCheck $noSvc -ValidateRunner $okVal `
         -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
 }} catch {{
@@ -326,7 +327,7 @@ $badKeyJson = Join-Path $svcDir "bad-key-server.json"
 $threw = $false
 try {{
     Install-OpenVpnService -Role server -ServiceName "test-badkey" -BinaryPath $fakeBin `
-        -ConfigPath $badKeyJson -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids `
+        -ConfigPath $badKeyJson -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids `
         -ElevationCheck $noopElev -ServiceExistsCheck $noSvc -ValidateRunner $okVal `
         -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
 }} catch {{
@@ -342,7 +343,7 @@ $threw = $false
 try {{
     Install-OpenVpnService -Role server -ServiceName "test-icacls-fail" -BinaryPath $fakeBin `
         -ConfigPath $serverJson -ProtectedRoot $protectedRoot -IcaclsPath $failIcacls `
-        -AllowedSids $testAllowedSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+        -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
         -ValidateRunner $okVal -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
 }} catch {{
     if ($_.Exception.Message -match "icacls.exe failed") {{ $threw = $true }}
@@ -357,12 +358,25 @@ $threw = $false
 try {{
     Install-OpenVpnService -Role server -ServiceName "test-acl-verify-fail" -BinaryPath $fakeBin `
         -ConfigPath $serverJson -ProtectedRoot $protectedRoot -IcaclsPath $noopIcacls `
-        -AllowedSids $testAllowedSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+        -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
         -ValidateRunner $okVal -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
 }} catch {{
     if ($_.Exception.Message -match "ACL verification failed") {{ $threw = $true }}
 }}
 if (-not $threw -or $regCalled) {{ throw "Test 4 failed: ACL verification did not reject unprotected ACL" }}
+
+# 4b. Untrusted owner SID MUST be rejected even when DACL ACEs match allowed principals.
+$threw = $false
+try {{
+    Install-OpenVpnService -Role server -ServiceName "test-owner-fail" -BinaryPath $fakeBin `
+        -ConfigPath $serverJson -ProtectedRoot $protectedRoot -IcaclsPath $noopIcacls `
+        -AllowedSids $testAllowedSids -AllowedOwnerSids @("S-1-5-18", "S-1-5-32-544") `
+        -ElevationCheck $noopElev -ServiceExistsCheck $noSvc -ValidateRunner $okVal `
+        -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
+}} catch {{
+    if ($_.Exception.Message -match "untrusted owner SID") {{ $threw = $true }}
+}}
+if (-not $threw -or $regCalled) {{ throw "Test 4b failed: untrusted owner SID was not rejected" }}
 
 # 5. Service registration failure must roll back ACLs applied by real icacls.exe.
 $origDirProtected = (Get-Acl -LiteralPath $svcDir).AreAccessRulesProtected
@@ -370,7 +384,7 @@ $origKeyProtected = (Get-Acl -LiteralPath $key).AreAccessRulesProtected
 $threw = $false
 try {{
     Install-OpenVpnService -Role server -ServiceName "test-reg-fail" -BinaryPath $fakeBin `
-        -ConfigPath $serverJson -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids `
+        -ConfigPath $serverJson -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids `
         -ElevationCheck $noopElev -ServiceExistsCheck $noSvc -ValidateRunner $okVal `
         -ServiceRegistrar {{ param($n,$b,$r) throw "simulated SCM registration failure" }}
 }} catch {{
@@ -384,35 +398,77 @@ if ((Get-Acl -LiteralPath $key).AreAccessRulesProtected -ne $origKeyProtected) {
     throw "Test 5 failed: private key ACL was not rolled back after registration failure"
 }}
 
-# 6. Client role with -CredentialsFile and -ProfileRoot passes identical options to validate and run, protects ACLs.
+# 6. Client role with -CredentialsFile and -ProfileRoot recursively protects child files
+# (even ones with a pre-existing protected permissive Everyone DACL!), rejects reparse points
+# inside ProfileRoot, and rolls back child ACLs on registration failure.
 $cliSvcDir = Join-Path $protectedRoot "openvpn-go-client"
 $cliRoot = Join-Path $cliSvcDir "pki"
 New-Item -ItemType Directory -Force -Path $cliRoot | Out-Null
 $cliOvpn = Join-Path $cliSvcDir "client.ovpn"
 $cliCreds = Join-Path $cliSvcDir "auth.txt"
+$cliChildKey = Join-Path $cliRoot "client.key"
 Set-Content -LiteralPath $cliOvpn -Value "client"
 Set-Content -LiteralPath $cliCreds -Value "user`npass"
+Set-Content -LiteralPath $cliChildKey -Value "private-key-material"
+# Give child key a protected permissive Everyone ACL that parent inheritance would NOT fix!
+& "$env:SystemRoot\\System32\\icacls.exe" $cliChildKey /inheritance:r /grant:r "*S-1-5-18:F" /grant:r "*S-1-5-32-544:F" /grant:r "*${{currentSid}}:F" /grant:r "*S-1-1-0:RX" | Out-Null
+if ($LASTEXITCODE -ne 0) {{ throw "failed to set permissive child key ACL" }}
+
+# 6a. Reparse point (junction) inside ProfileRoot must be rejected before modifying any ACL.
+$outsideDir = Join-Path $tmp "outside-pki"
+New-Item -ItemType Directory -Force -Path $outsideDir | Out-Null
+$badJunction = Join-Path $cliRoot "evil-link"
+& "$env:SystemRoot\\System32\\cmd.exe" /c mklink /J "$badJunction" "$outsideDir" | Out-Null
+$threw = $false
+try {{
+    Install-OpenVpnService -Role client -ServiceName "test-client-junction" -BinaryPath $fakeBin `
+        -ConfigPath $cliOvpn -ProtectedRoot $protectedRoot -CredentialsFile $cliCreds -ProfileRoot $cliRoot `
+        -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+        -ValidateRunner $okVal -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
+}} catch {{
+    if ($_.Exception.Message -match "reparse point") {{ $threw = $true }}
+}}
+Remove-Item -LiteralPath $badJunction -Force
+if (-not $threw -or $regCalled) {{ throw "Test 6a failed: junction inside ProfileRoot was not rejected" }}
+
+# 6b. Registration failure rolls back child key ACL cleanly.
+$origChildSddl = (Get-Acl -LiteralPath $cliChildKey).Sddl
+$threw = $false
+try {{
+    Install-OpenVpnService -Role client -ServiceName "test-client-rb" -BinaryPath $fakeBin `
+        -ConfigPath $cliOvpn -ProtectedRoot $protectedRoot -CredentialsFile $cliCreds -ProfileRoot $cliRoot `
+        -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+        -ValidateRunner $okVal -ServiceRegistrar {{ param($n,$b,$r) throw "simulated client reg fail" }}
+}} catch {{
+    if ($_.Exception.Message -match "simulated client reg fail") {{ $threw = $true }}
+}}
+if (-not $threw) {{ throw "Test 6b failed: client reg error did not propagate" }}
+$restoredEveryone = (Get-Acl -LiteralPath $cliChildKey).Access | Where-Object {{ $_.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq "S-1-1-0" }}
+if (-not $restoredEveryone) {{ throw "Test 6b failed: child key ACL was not rolled back after failure" }}
+
+# 6c. Successful install hardens and verifies child key (removing Everyone), forwards identical options.
 $seenValArgs = @()
 $seenBinPath = ""
 Install-OpenVpnService -Role client -ServiceName "test-client-ok" -BinaryPath $fakeBin `
     -ConfigPath $cliOvpn -ProtectedRoot $protectedRoot -CredentialsFile $cliCreds -ProfileRoot $cliRoot `
-    -AllowedSids $testAllowedSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+    -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
     -ValidateRunner {{ param($b, $a) $script:seenValArgs = $a; $global:LASTEXITCODE = 0 }} `
     -ServiceRegistrar {{ param($n, $bp, $r) $script:seenBinPath = $bp }}
 if (-not ($seenValArgs -contains "--credentials-file") -or -not ($seenValArgs -contains $cliCreds)) {{
-    throw "Test 6 failed: validate args missing --credentials-file"
+    throw "Test 6c failed: validate args missing --credentials-file"
 }}
 if (-not ($seenValArgs -contains "--root") -or -not ($seenValArgs -contains $cliRoot)) {{
-    throw "Test 6 failed: validate args missing --root"
+    throw "Test 6c failed: validate args missing --root"
 }}
 if (-not ($seenValArgs -contains "--service")) {{
-    throw "Test 6 failed: validate args missing --service"
+    throw "Test 6c failed: validate args missing --service"
 }}
 if ($seenBinPath -notlike "*--credentials-file `"$cliCreds`"*" -or $seenBinPath -notlike "*--root `"$cliRoot`"*") {{
-    throw "Test 6 failed: registered service BinaryPathName missing credentials/root options: $seenBinPath"
+    throw "Test 6c failed: registered service BinaryPathName missing credentials/root options: $seenBinPath"
 }}
-Assert-ProtectedAcl -Path $cliSvcDir -AllowedSids $testAllowedSids
-Assert-ProtectedAcl -Path $cliCreds -AllowedSids $testAllowedSids
+Assert-ProtectedAcl -Path $cliSvcDir -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids
+Assert-ProtectedAcl -Path $cliCreds -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids
+Assert-ProtectedAcl -Path $cliChildKey -AllowedSids $testAllowedSids -AllowedOwnerSids $testOwnerSids
 Write-Output "ALL_SERVICE_ACL_TESTS_OK"
 """,
                 encoding="utf-8",

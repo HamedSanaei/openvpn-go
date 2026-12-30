@@ -29,14 +29,14 @@ openvpn-go client validate --config client.ovpn [--credentials-file FILE] [--roo
 openvpn-go client run --config client.ovpn [--credentials-file FILE] [--root DIR] [--tun NAME] [--mtu N] [--mode managed|manual] [options]
 openvpn-go server init --output server.json
 openvpn-go server validate --config server.json [--json]
-openvpn-go server run --config server.json [--wintun-dll PATH] [--service] [--service-name NAME]
+openvpn-go server run --config server.json [--journal-dir DIR] [--wintun-dll PATH] [--service] [--service-name NAME]
 ```
 
 ## Platform role matrix
 
 | Platform | `inspect` / `validate` / `server init` | `client run` (Layer-3 TUN) | `server run` (Layer-3 TUN) | Native service manager |
 |---|---|---|---|---|
-| Linux `amd64` | Supported | Verified in isolated Linux netns (`/dev/net/tun` + `iproute2` policy rules) | Verified in isolated Linux netns (`/dev/net/tun` + `iproute2`) | `systemd` (`Type=simple` templates; live `systemd` daemon qualification pending) |
+| Linux `amd64` | Supported | Verified in isolated Linux netns (`/dev/net/tun` + `iproute2` policy rules + bidirectional traffic) | TUN interface lifecycle (creation, gateway address/MTU, crash-recovery journal, rollback) verified in isolated Linux netns; real server-side TUN packet forwarding pending | `systemd` (`Type=simple` templates; live `systemd` daemon qualification pending) |
 | Linux `arm64` | Supported (CI verified) | Implemented (`/dev/net/tun` + `iproute2`; live `arm64` TUN qualification pending) | Implemented (`/dev/net/tun` + `iproute2`; live `arm64` TUN qualification pending) | `systemd` (`Type=simple` templates; live daemon qualification pending) |
 | Windows `amd64` | Supported | Implemented (verified Wintun 0.14.1 + `netsh`; elevated live Wintun traffic qualification pending) | Implemented (verified Wintun 0.14.1 + `netsh`; elevated live Wintun traffic qualification pending) | Native Windows SCM (`--service`; elevated live SCM start/stop qualification pending) |
 | Windows `arm64` | Cross-build verified only | Wintun 0.14.1 digest pinned; hardware runtime unverified | Wintun 0.14.1 digest pinned; hardware runtime unverified | Not yet shipped in release matrix |
@@ -70,7 +70,8 @@ Additional `client run` flags:
 | `--tun NAME` | `ovpn0` | Fresh nonpersistent Layer-3 TUN name (`[a-z][a-z0-9_-]{0,14}`) |
 | `--mtu N` | `1500` | Adapter packet ceiling (`68..16360`) |
 | `--mode managed\|manual` | `managed` | `managed` applies transactional IP/route/DNS configuration with rollback; `manual` opens only the TUN device |
-| `--table N` | `1050` | Dedicated routing table / host scope ID (`1000..2147483647`) for `managed` mode |
+| `--table N` | `$OPENVPN_GO_ROUTE_TABLE` or `1050` | Dedicated routing table / host scope ID (`1000..30000` maps injectively to rule priority `N`; `>30000` requires explicit `--rule-priority`; required per instance in Linux `--service` mode) |
+| `--rule-priority N` | `$OPENVPN_GO_RULE_PRIORITY` or `0` | Explicit Linux policy rule priority (`1000..30000`; `0` uses `--table` injectively). Atomically reserved per lease; pre-existing foreign rules at priority `N` fail closed |
 | `--address-allow CIDRS` | RFC1918, CGNAT, ULA | Comma-separated canonical CIDRs authorized for pushed interface addresses |
 | `--route-allow CIDRS` | empty | Comma-separated canonical CIDRs authorized for pushed routes (empty ignores pushed routes) |
 | `--dns-allow IPS` | empty | Comma-separated DNS server IPs authorized for split DNS (requires `--dns-domain`) |
@@ -83,14 +84,20 @@ Additional `client run` flags:
 ### Managed `hostnet` routing and DNS limitations
 
 In `--mode managed`, `openvpn-go client run` owns only its dedicated TUN
-interface, its dedicated routing table (`--table`), narrowly scoped IPv4/IPv6
-policy rules (`pref 10000 + table%10000`, strictly between Linux `local` and
-`main`), minimal `/32` and `/128` host routes for authenticated peer/gateway
-reachability, and explicitly allowlisted routes/split-DNS:
+interface, its atomically reserved routing table (`--table`), narrowly scoped
+IPv4/IPv6 policy rules at its reserved injective priority (`--rule-priority` or
+`--table` in `1000..30000`, strictly between Linux `local` and `main`), minimal
+`/32` and `/128` host routes for authenticated peer/gateway reachability, and
+explicitly allowlisted routes/split-DNS:
 
-- Outer OpenVPN transport endpoints are excluded from tunnel routes and rules;
-  a pushed or derived route that captures a configured transport endpoint is
-  rejected fail-closed with `ErrPolicy`.
+- Two concurrent managed clients cannot share the same `--table` or rule
+  priority; atomic scope locks and pre-apply foreign-rule checks fail closed
+  before touching any host interface or route.
+- Outer OpenVPN transport endpoints are excluded using the exact active socket
+  remote IP selected by the dialer (`TunnelGeneration.RemoteAddr`, with no
+  second DNS lookup); if an active hostname remote cannot be identified or a
+  proposed route would capture it, route installation fails closed with
+  `ErrPolicy`.
 - Pushed routes carrying an explicit `gateway` or `metric` are unsupported and
   rejected fail-closed in managed mode (only on-link routes without gateway or
   metric matching `--route-allow` are accepted).

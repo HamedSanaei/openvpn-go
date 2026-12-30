@@ -10,7 +10,9 @@ system=$2
 arch=$3
 output=$4
 
-if ! [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+# Release tags follow SemVer 2.0.0 with a leading 'v' and without '+build'
+# metadata (numeric prerelease identifiers must not have leading zeros).
+if ! [[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$ ]]; then
     echo "Invalid SemVer release version: $version" >&2
     exit 2
 fi

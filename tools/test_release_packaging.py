@@ -4,7 +4,9 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import platform
 import stat
+import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
@@ -107,18 +109,49 @@ def build_valid_candidate(root: Path, version: str, *, tamper_member=None, extra
 
 class ReleasePackagingTest(unittest.TestCase):
     def test_semver_validation_and_prerelease_detection(self):
-        for valid, pre in (
+        valid_cases = (
+            ("v0.1.0-beta", True),
             ("v0.3.0", False),
             ("v0.3.0-rc.1", True),
+            ("v1.2.3-0", True),
+            ("v1.2.3-0a", True),
+            ("v1.2.3-alpha.0", True),
             ("v1.2.3-beta.2", True),
             ("v10.0.1", False),
-        ):
+        )
+        for valid, pre in valid_cases:
             self.assertEqual(validate_semver(valid), valid)
             self.assertEqual(is_prerelease(valid), pre)
 
-        for bad in ("0.3.0", "v01.0.0", "v1.0", "v1.0.0;id", "v1.0.0/../x", "v1.0.0 ", ""):
-            with self.assertRaises(ValueError):
+        invalid_cases = (
+            "0.3.0",
+            "v01.0.0",
+            "v1.0",
+            "v1.2.3-",
+            "v1.2.3-01",
+            "v1.2.3-alpha.01",
+            "v1.2.3-alpha..1",
+            "v1.2.3+build.1",
+            "v1.0.0;id",
+            "v1.0.0/../x",
+            "v1.0.0 ",
+            "",
+        )
+        for bad in invalid_cases:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
                 validate_semver(bad)
+
+        # Confirm tools/build-release.sh enforces the exact same SemVer grammar.
+        if platform.system() == "Linux":
+            build_sh = Path(__file__).resolve().parent / "build-release.sh"
+            for bad in ("v1.2.3-01", "v1.2.3-alpha.01", "v1.2.3+build.1", "v01.0.0"):
+                res = subprocess.run(
+                    ["bash", str(build_sh), bad, "linux", "amd64", "/tmp"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 2, f"build-release.sh should reject {bad}: {res.stderr}")
+                self.assertIn("Invalid SemVer", res.stderr)
 
     def test_multiple_semver_candidates_pass_deep_verification(self):
         for version in ("v0.3.0-rc.1", "v0.3.0", "v1.0.0"):

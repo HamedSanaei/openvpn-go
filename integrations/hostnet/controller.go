@@ -175,7 +175,9 @@ func (c *Controller) Configure(ctx context.Context, gen client.TunnelGeneration)
 	if err != nil {
 		return nil, err
 	}
-	if prechecker, ok := c.backend.(interface{ precheck(context.Context, Plan) error }); ok {
+	if prechecker, ok := c.backend.(interface {
+		precheck(context.Context, Plan) error
+	}); ok {
 		preCtx, stopPre := context.WithTimeout(ctx, 5*time.Second)
 		preErr := prechecker.precheck(preCtx, plan)
 		stopPre()

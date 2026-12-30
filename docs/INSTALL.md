@@ -67,17 +67,22 @@ Systemd unit templates (`openvpn-go-client@.service`,
 `--service`), run in foreground (`Type=simple`), grant only `CAP_NET_ADMIN`,
 and never auto-start after installation.
 
-For client profiles that need a credentials file or external PKI reference root,
-create a root-owned `0600` per-instance environment file
-`/etc/openvpn-go/client-<name>.env` containing **only** protected file/directory
-paths (never credential contents):
+For each Linux `systemd` managed client instance, create a root-owned `0600`
+per-instance environment file `/etc/openvpn-go/client-<name>.env` setting a
+**unique** routing table (`OPENVPN_GO_ROUTE_TABLE`, range `1000..30000`) plus
+optional protected file/directory paths (never credential contents):
 
 ```ini
+OPENVPN_GO_ROUTE_TABLE=1050
 OPENVPN_GO_CREDENTIALS_FILE=/etc/openvpn-go/client-office.auth
 OPENVPN_GO_PROFILE_ROOT=/etc/openvpn-go/pki-office
 ```
 
-Both `ExecStartPre` (`client validate --service`) and `ExecStart` (`client run
+Each separate `openvpn-go-client@<name>` instance must use a distinct
+`OPENVPN_GO_ROUTE_TABLE` (and distinct `--rule-priority` if table > `30000`);
+omitting `OPENVPN_GO_ROUTE_TABLE` or reusing a table/priority held by another
+instance fails closed before modifying any interface or route. Both
+`ExecStartPre` (`client validate --service`) and `ExecStart` (`client run
 --service`) inherit these path variables identically. Interactive challenge
 profiles (`static-challenge` / `SCRV1` / `CRV1` / `OPEN_URL`) are rejected in
 non-interactive service mode.
@@ -169,10 +174,13 @@ handling directly via `golang.org/x/sys/windows/svc`. Service registration
 requires placing each service's configuration (and any referenced server private
 keys, `control_protection.key_file`, client `-CredentialsFile` or `-ProfileRoot`)
 inside its own dedicated subdirectory under `$env:ProgramData\openvpn-go\services\`.
-`service.ps1` refuses arbitrary user directories, symlinks/junctions and outside
-key paths, runs `validate --service`, locks ACLs strictly to `SYSTEM` and
-`BUILTIN\Administrators` via `icacls.exe`, verifies the effective ACL via
-`Get-Acl`, and rolls back ACL changes if verification or `New-Service` fails.
+`service.ps1` refuses arbitrary user directories, symlinks/junctions (including
+inside `-ProfileRoot`) and outside key paths, runs `validate --service`,
+sets/verifies trusted ownership (`SYSTEM` or `BUILTIN\Administrators`) and
+non-inherited FullControl DACLs strictly for `SYSTEM` and
+`BUILTIN\Administrators` on the service directory, config, referenced server
+keys, `-CredentialsFile` and every child file under `-ProfileRoot`, and rolls
+back ACL/owner changes if verification or `New-Service` fails.
 
 From an elevated Administrator PowerShell session:
 

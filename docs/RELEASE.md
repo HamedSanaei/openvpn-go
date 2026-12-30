@@ -7,9 +7,11 @@ binaries, installers, service templates, license notices, an SPDX SBOM,
 
 ## Release artifact matrix
 
-Every validated SemVer release (`vMAJOR.MINOR.PATCH` or
-`vMAJOR.MINOR.PATCH-prerelease`) builds and verifies one authoritative asset
-set defined in [tools/check_release_files.py](../tools/check_release_files.py):
+Every validated release tag following the project's SemVer 2.0.0 subset
+(`vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-prerelease`, with leading `v`,
+no leading zeros in numeric prerelease identifiers, and no `+build` metadata)
+builds and verifies one authoritative asset set defined in
+[tools/check_release_files.py](../tools/check_release_files.py):
 
 | Asset | Contents & platform scope |
 |---|---|
@@ -66,8 +68,11 @@ In [`.github/workflows/release.yml`](../.github/workflows/release.yml):
    `BUILD_METADATA.json`, `sbom.spdx.json`, zero symlinks/traversal) via
    `python3 tools/check_release_files.py --version <VERSION> dist`, prints
    verified install commands with exact installer SHA-256 digests to the run
-   summary, and uploads `verified-release-candidate`. Pushing a `v*` tag runs
-   only up to this verified candidate stage and never auto-publishes.
+   summary, and uploads `verified-release-candidate`. Pushing a `v*` tag builds
+   and verifies the candidate automatically but **never** publishes a GitHub
+   Release — publication always requires an explicit manual `workflow_dispatch`
+   with `publish=true` on `refs/tags/<VERSION>` after independent `#3`
+   approvals are recorded.
 
 ## Independent approval gate (#3)
 
