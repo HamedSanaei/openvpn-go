@@ -10,10 +10,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/hamedsanaei/openvpn-go/integrations/hostnet"
 	"github.com/hamedsanaei/openvpn-go/integrations/tun"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
@@ -120,11 +123,12 @@ func TestServerInitAndValidateContract(t *testing.T) {
 		t.Fatal(err)
 	}
 	validCfg := defaultServerTemplate()
+	requirePurposeFalse := false
 	validCfg.Listen = "127.0.0.1:1194"
 	validCfg.CertificateFile = certPath
 	validCfg.KeyFile = keyPath
 	validCfg.ClientCAFile = caPath
-	validCfg.RequireClientPurpose = false
+	validCfg.RequireClientPurpose = &requirePurposeFalse
 	validPath := filepath.Join(dir, "valid-server.json")
 	raw, err := json.MarshalIndent(validCfg, "", "  ")
 	if err != nil {
@@ -247,13 +251,14 @@ func TestStandaloneClientAndServerEndToEndBidirectionalTraffic(t *testing.T) {
 	}
 
 	configureFalse := false
+	requirePurposeFalse := false
 	srvCfg := defaultServerTemplate()
 	srvCfg.Network = "udp"
 	srvCfg.Listen = fmt.Sprintf("127.0.0.1:%d", port)
 	srvCfg.CertificateFile = certPath
 	srvCfg.KeyFile = keyPath
 	srvCfg.ClientCAFile = caPath
-	srvCfg.RequireClientPurpose = false
+	srvCfg.RequireClientPurpose = &requirePurposeFalse
 	srvCfg.Gateway = "10.49.0.1/24"
 	srvCfg.ConfigureInterface = &configureFalse
 	srvCfg.MaxSessions = 4
@@ -403,13 +408,14 @@ func TestStandaloneTCPEndToEndTraffic(t *testing.T) {
 	_ = os.WriteFile(caPath, pki.CA, 0600)
 
 	configureFalse := false
+	requirePurposeFalse := false
 	srvCfg := defaultServerTemplate()
 	srvCfg.Network = "tcp"
 	srvCfg.Listen = fmt.Sprintf("127.0.0.1:%d", port)
 	srvCfg.CertificateFile = certPath
 	srvCfg.KeyFile = keyPath
 	srvCfg.ClientCAFile = caPath
-	srvCfg.RequireClientPurpose = false
+	srvCfg.RequireClientPurpose = &requirePurposeFalse
 	srvCfg.Gateway = "10.50.0.1/24"
 	srvCfg.ConfigureInterface = &configureFalse
 	srvCfg.MaxSessions = 4
@@ -497,5 +503,309 @@ func TestCLIDocumentationCoversAllCommandsAndExitCodes(t *testing.T) {
 		if !strings.Contains(doc, want) {
 			t.Fatalf("docs/CLI.md missing documented CLI contract item %q", want)
 		}
+	}
+}
+
+func writeTestPKI(t *testing.T, dir string) (testkit.PKI, string, string, string) {
+	t.Helper()
+	pki := testkit.NewPKI(t)
+	pkiDir := filepath.Join(dir, "pki")
+	if err := os.MkdirAll(pkiDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	certPath := filepath.Join(pkiDir, "server.crt")
+	keyPath := filepath.Join(pkiDir, "server.key")
+	caPath := filepath.Join(pkiDir, "ca.crt")
+	if err := os.WriteFile(certPath, pki.Server.Certificate, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyPath, pki.Server.PrivateKey, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(caPath, pki.CA, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return pki, certPath, keyPath, caPath
+}
+
+func TestServerConfigClientPurposeDefaultAndRelativePaths(t *testing.T) {
+	dir := t.TempDir()
+	writeTestPKI(t, dir)
+
+	base := map[string]any{
+		"network":          "udp",
+		"listen":           "127.0.0.1:1194",
+		"certificate_file": "pki/server.crt",
+		"key_file":         "pki/server.key",
+		"client_ca_file":   "pki/ca.crt",
+		"gateway":          "10.49.0.1/24",
+	}
+
+	// 1. Omitted require_client_purpose must default to true (and relative PKI paths resolve against config dir).
+	omittedPath := filepath.Join(dir, "omitted.json")
+	raw, _ := json.Marshal(base)
+	if err := os.WriteFile(omittedPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := loadAndValidateServerConfig(omittedPath)
+	if err != nil {
+		t.Fatalf("omitted require_client_purpose failed: %v", err)
+	}
+	if !parsed.ServerConfig.RequireClientPurpose {
+		t.Fatalf("omitted require_client_purpose = false, want true")
+	}
+
+	// 2. Explicit true => true.
+	explicitTrue := filepath.Join(dir, "explicit-true.json")
+	base["require_client_purpose"] = true
+	raw, _ = json.Marshal(base)
+	_ = os.WriteFile(explicitTrue, raw, 0600)
+	parsed, err = loadAndValidateServerConfig(explicitTrue)
+	if err != nil || !parsed.ServerConfig.RequireClientPurpose {
+		t.Fatalf("explicit true = (%v, %v), want true/nil", parsed.ServerConfig.RequireClientPurpose, err)
+	}
+
+	// 3. Explicit false => false.
+	explicitFalse := filepath.Join(dir, "explicit-false.json")
+	base["require_client_purpose"] = false
+	raw, _ = json.Marshal(base)
+	_ = os.WriteFile(explicitFalse, raw, 0600)
+	parsed, err = loadAndValidateServerConfig(explicitFalse)
+	if err != nil || parsed.ServerConfig.RequireClientPurpose {
+		t.Fatalf("explicit false = (%v, %v), want false/nil", parsed.ServerConfig.RequireClientPurpose, err)
+	}
+
+	// 4. Invalid JSON type for require_client_purpose => validation error (exitConfig).
+	badType := filepath.Join(dir, "bad-type.json")
+	base["require_client_purpose"] = "yes"
+	raw, _ = json.Marshal(base)
+	_ = os.WriteFile(badType, raw, 0600)
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"server", "validate", "--config", badType}, nil, &stdout, &stderr, defaultHooks()); code != exitConfig {
+		t.Fatalf("invalid require_client_purpose exit = %d, want %d (stderr=%s)", code, exitConfig, stderr.String())
+	}
+
+	// 5. defaultServerTemplate uses portable relative PKI paths (never hardcoded /etc/openvpn-go).
+	tmpl := defaultServerTemplate()
+	for _, p := range []string{tmpl.CertificateFile, tmpl.KeyFile, tmpl.ClientCAFile} {
+		if strings.HasPrefix(p, "/etc/") || filepath.IsAbs(p) {
+			t.Fatalf("defaultServerTemplate path %q must be portable relative path", p)
+		}
+	}
+}
+
+func TestServerConfigSplitDNSValidation(t *testing.T) {
+	dir := t.TempDir()
+	writeTestPKI(t, dir)
+
+	writeCfg := func(name string, dns any) string {
+		t.Helper()
+		m := map[string]any{
+			"network":          "udp",
+			"listen":           "127.0.0.1:1194",
+			"certificate_file": "pki/server.crt",
+			"key_file":         "pki/server.key",
+			"client_ca_file":   "pki/ca.crt",
+			"gateway":          "10.49.0.1/24",
+			"dns":              dns,
+		}
+		raw, _ := json.Marshal(m)
+		p := filepath.Join(dir, name+".json")
+		if err := os.WriteFile(p, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	// Valid split DNS maps to tunnel.DNSServer.ResolveDomains.
+	goodPath := writeCfg("good-dns", map[string]any{
+		"servers":         []string{"10.49.0.53"},
+		"resolve_domains": []string{"Corp.Test."},
+	})
+	parsed, err := loadAndValidateServerConfig(goodPath)
+	if err != nil {
+		t.Fatalf("valid split DNS rejected: %v", err)
+	}
+	if len(parsed.ServerConfig.DNS.Servers) != 1 ||
+		!slices.Equal(parsed.ServerConfig.DNS.Servers[0].ResolveDomains, []string{"corp.test"}) {
+		t.Fatalf("unexpected parsed DNS config: %+v", parsed.ServerConfig.DNS)
+	}
+
+	// Reject global DNS / missing resolve_domains / invalid domains.
+	for name, dns := range map[string]any{
+		"servers_without_domains": map[string]any{"servers": []string{"10.49.0.53"}},
+		"domains_without_servers": map[string]any{"resolve_domains": []string{"corp.test"}},
+		"global_domain":           map[string]any{"domain": "corp.test"},
+		"global_search_domains":   map[string]any{"search_domains": []string{"corp.test"}},
+		"invalid_domain":          map[string]any{"servers": []string{"10.49.0.53"}, "resolve_domains": []string{"-bad-.test"}},
+		"duplicate_domain":        map[string]any{"servers": []string{"10.49.0.53"}, "resolve_domains": []string{"corp.test", "CORP.TEST"}},
+		"loopback_dns_server":     map[string]any{"servers": []string{"127.0.0.53"}, "resolve_domains": []string{"corp.test"}},
+	} {
+		p := writeCfg(name, dns)
+		if _, err := loadAndValidateServerConfig(p); err == nil {
+			t.Fatalf("case %s should have been rejected", name)
+		}
+	}
+}
+
+type recordingHostBackend struct {
+	mu      sync.Mutex
+	applied []hostnet.Plan
+	cleared []hostnet.Plan
+}
+
+func (b *recordingHostBackend) Apply(_ context.Context, plan hostnet.Plan) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.applied = append(b.applied, plan)
+	return nil
+}
+
+func (b *recordingHostBackend) Clear(_ context.Context, plan hostnet.Plan) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.cleared = append(b.cleared, plan)
+	return nil
+}
+
+func TestServerToManagedClientSplitDNSEndToEnd(t *testing.T) {
+	dir := t.TempDir()
+	pki, _, _, _ := writeTestPKI(t, dir)
+	port := reserveLoopbackPort(t)
+
+	configureFalse := false
+	requirePurposeFalse := false
+	srvCfg := defaultServerTemplate()
+	srvCfg.Network = "udp"
+	srvCfg.Listen = fmt.Sprintf("127.0.0.1:%d", port)
+	srvCfg.RequireClientPurpose = &requirePurposeFalse
+	srvCfg.Gateway = "10.49.0.1/24"
+	srvCfg.ConfigureInterface = &configureFalse
+	srvCfg.MaxSessions = 4
+	srvCfg.DNS = &ServerDNSFile{
+		Servers:        []string{"10.49.0.53"},
+		ResolveDomains: []string{"corp.test"},
+	}
+	srvPath := filepath.Join(dir, "server.json")
+	raw, _ := json.Marshal(srvCfg)
+	if err := os.WriteFile(srvPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	clientProfile := fmt.Sprintf(
+		"client\ndev tun\nproto udp\nremote 127.0.0.1 %d\nremote-cert-tls server\n<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n",
+		port, string(pki.CA), string(pki.Client.Certificate), string(pki.Client.PrivateKey),
+	)
+	clientPath := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(clientPath, []byte(clientProfile), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	serverSide, serverHost := testkit.PacketPipe(16, 2048)
+	defer serverHost.Close()
+
+	srvCtx, srvCancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer srvCancel()
+	var srvOut, srvErr bytes.Buffer
+	srvDone := make(chan int, 1)
+	go func() {
+		srvDone <- run(srvCtx, []string{"server", "run", "--config", srvPath}, nil, &srvOut, &srvErr, runtimeHooks{
+			openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) { return serverSide, cfg.Name, nil },
+		})
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	// 1. Authorized split DNS succeeds, applies gateway route+rule and split DNS, and cleans up on exit.
+	cliSide1, cliHost1 := testkit.PacketPipe(16, 2048)
+	defer cliHost1.Close()
+	rec1 := &recordingHostBackend{}
+	jDir1 := filepath.Join(dir, "journal-ok")
+	cliCtx1, cliCancel1 := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cliCancel1()
+	var cliOut1, cliErr1 bytes.Buffer
+	cliDone1 := make(chan int, 1)
+	go func() {
+		cliDone1 <- run(cliCtx1, []string{
+			"client", "run",
+			"--config", clientPath,
+			"--mode", "managed",
+			"--tun", "ovpndns0",
+			"--journal-dir", jDir1,
+			"--dns-allow", "10.49.0.53",
+			"--dns-domain", "corp.test",
+			"--server-trust", "common-name",
+			"--server-name", testkit.TestServerName,
+		}, nil, &cliOut1, &cliErr1, runtimeHooks{
+			openTUN:        func(cfg tun.Config) (tunnel.PacketConn, string, error) { return cliSide1, cfg.Name, nil },
+			newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) { return rec1, nil },
+			setLinkUp:      func(context.Context, string, int) (func(), error) { return func() {}, nil },
+		})
+	}()
+
+	pkt := makeIPv4Packet(netip.MustParseAddr("10.49.0.2"), netip.MustParseAddr("10.49.0.1"), []byte("dns-managed-ok"))
+	if err := cliHost1.WritePacket(cliCtx1, pkt); err != nil {
+		t.Fatalf("client WritePacket: %v (cliErr=%s srvErr=%s)", err, cliErr1.String(), srvErr.String())
+	}
+	buf := make([]byte, 2048)
+	n, err := serverHost.ReadPacket(cliCtx1, buf)
+	if err != nil || !bytes.Equal(buf[:n], pkt) {
+		t.Fatalf("server ReadPacket = (%d, %v)", n, err)
+	}
+	cliCancel1()
+	if code := <-cliDone1; code != exitOK {
+		t.Fatalf("authorized managed client exit = %d, stderr=%s", code, cliErr1.String())
+	}
+
+	rec1.mu.Lock()
+	if len(rec1.applied) != 1 || len(rec1.cleared) != 1 {
+		rec1.mu.Unlock()
+		t.Fatalf("expected 1 Apply and 1 Clear, got apply=%d clear=%d", len(rec1.applied), len(rec1.cleared))
+	}
+	plan := rec1.applied[0]
+	rec1.mu.Unlock()
+	if !slices.Equal(plan.DNSServers, []netip.Addr{netip.MustParseAddr("10.49.0.53")}) ||
+		!slices.Equal(plan.DNSDomains, []string{"corp.test"}) {
+		t.Fatalf("unexpected split-DNS plan: servers=%v domains=%v", plan.DNSServers, plan.DNSDomains)
+	}
+	if !slices.Contains(plan.Routes, netip.MustParsePrefix("10.49.0.1/32")) || len(plan.Rules) != 1 {
+		t.Fatalf("expected derived gateway route and rule in managed plan, got routes=%v rules=%v", plan.Routes, plan.Rules)
+	}
+
+	// 2. Unauthorized split-DNS domain must fail closed with zero hostnet Apply calls.
+	cliSide2, cliHost2 := testkit.PacketPipe(16, 2048)
+	defer cliHost2.Close()
+	rec2 := &recordingHostBackend{}
+	jDir2 := filepath.Join(dir, "journal-bad")
+	cliCtx2, cliCancel2 := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cliCancel2()
+	var cliOut2, cliErr2 bytes.Buffer
+	code2 := run(cliCtx2, []string{
+		"client", "run",
+		"--config", clientPath,
+		"--mode", "managed",
+		"--tun", "ovpndns1",
+		"--journal-dir", jDir2,
+		"--dns-allow", "10.49.0.53",
+		"--dns-domain", "other.test",
+		"--server-trust", "common-name",
+		"--server-name", testkit.TestServerName,
+	}, nil, &cliOut2, &cliErr2, runtimeHooks{
+		openTUN:        func(cfg tun.Config) (tunnel.PacketConn, string, error) { return cliSide2, cfg.Name, nil },
+		newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) { return rec2, nil },
+		setLinkUp:      func(context.Context, string, int) (func(), error) { return func() {}, nil },
+	})
+	if code2 == exitOK {
+		t.Fatalf("unauthorized split-DNS domain unexpectedly succeeded")
+	}
+	rec2.mu.Lock()
+	applied2 := len(rec2.applied)
+	rec2.mu.Unlock()
+	if applied2 != 0 {
+		t.Fatalf("unauthorized split-DNS reached Backend.Apply (%d times)", applied2)
+	}
+
+	srvCancel()
+	if code := <-srvDone; code != exitOK {
+		t.Fatalf("server exit = %d, stderr=%s", code, srvErr.String())
 	}
 }

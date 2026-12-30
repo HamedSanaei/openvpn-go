@@ -1,9 +1,9 @@
 {
   "network": "udp",
   "listen": "0.0.0.0:1194",
-  "certificate_file": "/etc/openvpn-go/pki/server.crt",
-  "key_file": "/etc/openvpn-go/pki/server.key",
-  "client_ca_file": "/etc/openvpn-go/pki/ca.crt",
+  "certificate_file": "pki/server.crt",
+  "key_file": "pki/server.key",
+  "client_ca_file": "pki/ca.crt",
   "require_client_purpose": true,
   "auth_mode": "certificate_only",
   "duplicate_policy": "reject",
@@ -21,7 +21,7 @@
   "routes": [],
   "dns": {
     "servers": [],
-    "search_domains": []
+    "resolve_domains": []
   },
   "redirect_ipv4": false,
   "redirect_ipv6": false

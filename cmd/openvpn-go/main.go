@@ -33,7 +33,9 @@ const (
 )
 
 type runtimeHooks struct {
-	openTUN func(tun.Config) (tunnel.PacketConn, string, error)
+	openTUN        func(tun.Config) (tunnel.PacketConn, string, error)
+	newHostBackend func(link string, table uint32, enableDNS bool) (hostnet.Backend, error)
+	setLinkUp      func(ctx context.Context, link string, mtu int) (func(), error)
 }
 
 func defaultHooks() runtimeHooks {
@@ -45,6 +47,8 @@ func defaultHooks() runtimeHooks {
 			}
 			return dev, dev.Name(), nil
 		},
+		newHostBackend: newPlatformHostBackend,
+		setLinkUp:      setInterfaceLinkUp,
 	}
 }
 
@@ -81,7 +85,13 @@ Exit codes:
 
 func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, hooks runtimeHooks) int {
 	if hooks.openTUN == nil {
-		hooks = defaultHooks()
+		hooks.openTUN = defaultHooks().openTUN
+	}
+	if hooks.newHostBackend == nil {
+		hooks.newHostBackend = newPlatformHostBackend
+	}
+	if hooks.setLinkUp == nil {
+		hooks.setLinkUp = setInterfaceLinkUp
 	}
 	if len(args) == 0 {
 		fmt.Fprint(stderr, rootUsage)
@@ -720,7 +730,7 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		defer func() { _ = journal.Close() }()
 
 		enableDNS := len(dnsAllow) > 0
-		backend, err := newPlatformHostBackend(devName, uint32(*table), enableDNS)
+		backend, err := hooks.newHostBackend(devName, uint32(*table), enableDNS)
 		if err != nil {
 			return fmt.Errorf("create hostnet backend: %w", err)
 		}
@@ -745,7 +755,7 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		if info.MaxTunnelPacketSize > 0 && info.MaxTunnelPacketSize < effectiveMTU {
 			effectiveMTU = info.MaxTunnelPacketSize
 		}
-		linkDown, err := setInterfaceLinkUp(runCtx, devName, effectiveMTU)
+		linkDown, err := hooks.setLinkUp(runCtx, devName, effectiveMTU)
 		if err != nil {
 			return err
 		}

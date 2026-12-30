@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/hamedsanaei/openvpn-go/integrations/tun"
@@ -30,7 +32,7 @@ type ServerConfigFile struct {
 	ClientCAFile         string             `json:"client_ca_file"`
 	ClientCRLFile        string             `json:"client_crl_file,omitempty"`
 	ClientFingerprints   []string           `json:"client_fingerprints,omitempty"`
-	RequireClientPurpose bool               `json:"require_client_purpose"`
+	RequireClientPurpose *bool              `json:"require_client_purpose,omitempty"`
 	AuthMode             string             `json:"auth_mode"`
 	DuplicatePolicy      string             `json:"duplicate_policy"`
 	Gateway              string             `json:"gateway"`
@@ -64,20 +66,22 @@ type ServerRouteFile struct {
 }
 
 type ServerDNSFile struct {
-	Servers       []string `json:"servers,omitempty"`
-	Domain        string   `json:"domain,omitempty"`
-	SearchDomains []string `json:"search_domains,omitempty"`
+	Servers        []string `json:"servers,omitempty"`
+	ResolveDomains []string `json:"resolve_domains,omitempty"`
+	Domain         string   `json:"domain,omitempty"`
+	SearchDomains  []string `json:"search_domains,omitempty"`
 }
 
 func defaultServerTemplate() ServerConfigFile {
 	configure := true
+	requireClientPurpose := true
 	return ServerConfigFile{
 		Network:              "udp",
 		Listen:               "0.0.0.0:1194",
-		CertificateFile:      "/etc/openvpn-go/pki/server.crt",
-		KeyFile:              "/etc/openvpn-go/pki/server.key",
-		ClientCAFile:         "/etc/openvpn-go/pki/ca.crt",
-		RequireClientPurpose: true,
+		CertificateFile:      "pki/server.crt",
+		KeyFile:              "pki/server.key",
+		ClientCAFile:         "pki/ca.crt",
+		RequireClientPurpose: &requireClientPurpose,
 		AuthMode:             "certificate_only",
 		DuplicatePolicy:      "reject",
 		Gateway:              "10.49.0.1/24",
@@ -93,8 +97,8 @@ func defaultServerTemplate() ServerConfigFile {
 		},
 		Routes: []ServerRouteFile{},
 		DNS: &ServerDNSFile{
-			Servers:       []string{},
-			SearchDomains: []string{},
+			Servers:        []string{},
+			ResolveDomains: []string{},
 		},
 	}
 }
@@ -156,10 +160,39 @@ func loadAndValidateServerConfig(path string) (parsedServerConfig, error) {
 	if err := dec.Decode(&extra); err != io.EOF {
 		return parsedServerConfig{}, errors.New("server config contains unexpected trailing data")
 	}
-	return file.build()
+	return file.build(filepath.Dir(path))
 }
 
-func (f ServerConfigFile) build() (parsedServerConfig, error) {
+func resolveConfigPath(baseDir, raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Join(baseDir, filepath.FromSlash(p))
+}
+
+func validSplitDNSDomain(raw string) (string, bool) {
+	domain := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if len(domain) == 0 || len(domain) > 253 {
+		return "", false
+	}
+	for label := range strings.SplitSeq(domain, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return "", false
+		}
+		for _, ch := range label {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '-') {
+				return "", false
+			}
+		}
+	}
+	return domain, true
+}
+
+func (f ServerConfigFile) build(baseDir string) (parsedServerConfig, error) {
 	network := strings.ToLower(strings.TrimSpace(f.Network))
 	if network == "" {
 		network = "udp"
@@ -272,32 +305,64 @@ func (f ServerConfigFile) build() (parsedServerConfig, error) {
 
 	var dnsCfg tunnel.DNSConfig
 	if f.DNS != nil {
-		dnsCfg.Domain = strings.TrimSpace(f.DNS.Domain)
-		dnsCfg.SearchDomains = f.DNS.SearchDomains
+		if strings.TrimSpace(f.DNS.Domain) != "" || len(f.DNS.SearchDomains) > 0 {
+			return parsedServerConfig{}, errors.New("dns.domain and dns.search_domains (global DNS metadata) are unsupported in standalone mode; configure split DNS with dns.servers and dns.resolve_domains")
+		}
+		if len(f.DNS.Servers) == 0 && len(f.DNS.ResolveDomains) > 0 {
+			return parsedServerConfig{}, errors.New("dns.resolve_domains requires at least one entry in dns.servers")
+		}
 		if len(f.DNS.Servers) > 0 {
+			if len(f.DNS.ResolveDomains) == 0 {
+				return parsedServerConfig{}, errors.New("dns.servers requires explicit dns.resolve_domains for split DNS; unrestricted global DNS is unsupported in standalone mode")
+			}
+			if len(f.DNS.Servers) > 8 {
+				return parsedServerConfig{}, errors.New("dns.servers exceeds maximum of 8 addresses")
+			}
+			if len(f.DNS.ResolveDomains) > 10 {
+				return parsedServerConfig{}, errors.New("dns.resolve_domains exceeds maximum of 10 domains")
+			}
 			var addrs []netip.AddrPort
 			for _, s := range f.DNS.Servers {
 				addr, err := netip.ParseAddr(strings.TrimSpace(s))
-				if err != nil {
+				if err != nil || !addr.IsValid() || addr.Is4In6() || addr.Zone() != "" || !addr.IsGlobalUnicast() {
 					return parsedServerConfig{}, fmt.Errorf("invalid dns server %q", s)
 				}
-				addrs = append(addrs, netip.AddrPortFrom(addr, 53))
+				ep := netip.AddrPortFrom(addr, 53)
+				if slices.Contains(addrs, ep) {
+					return parsedServerConfig{}, fmt.Errorf("duplicate dns server %q", s)
+				}
+				addrs = append(addrs, ep)
+			}
+			var domains []string
+			for _, rawDomain := range f.DNS.ResolveDomains {
+				domain, ok := validSplitDNSDomain(rawDomain)
+				if !ok {
+					return parsedServerConfig{}, fmt.Errorf("invalid dns resolve_domain %q", rawDomain)
+				}
+				if slices.Contains(domains, domain) {
+					return parsedServerConfig{}, fmt.Errorf("duplicate dns resolve_domain %q", rawDomain)
+				}
+				domains = append(domains, domain)
 			}
 			dnsCfg.Servers = []tunnel.DNSServer{{
-				Addresses: addrs,
-				Transport: tunnel.DNSPlain,
+				Addresses:      addrs,
+				ResolveDomains: domains,
+				Transport:      tunnel.DNSPlain,
 			}}
 		}
 	}
 
-	if strings.TrimSpace(f.CertificateFile) == "" || strings.TrimSpace(f.KeyFile) == "" || strings.TrimSpace(f.ClientCAFile) == "" {
+	certFile := resolveConfigPath(baseDir, f.CertificateFile)
+	keyFile := resolveConfigPath(baseDir, f.KeyFile)
+	caFile := resolveConfigPath(baseDir, f.ClientCAFile)
+	if certFile == "" || keyFile == "" || caFile == "" {
 		return parsedServerConfig{}, errors.New("certificate_file, key_file and client_ca_file are required")
 	}
-	cert, err := tls.LoadX509KeyPair(f.CertificateFile, f.KeyFile)
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return parsedServerConfig{}, errors.New("failed to load server certificate/key pair")
 	}
-	caPEM, err := os.ReadFile(f.ClientCAFile)
+	caPEM, err := os.ReadFile(caFile)
 	if err != nil {
 		return parsedServerConfig{}, errors.New("failed to read client_ca_file")
 	}
@@ -307,8 +372,8 @@ func (f ServerConfigFile) build() (parsedServerConfig, error) {
 	}
 
 	var crlPEM []byte
-	if strings.TrimSpace(f.ClientCRLFile) != "" {
-		crlPEM, err = os.ReadFile(f.ClientCRLFile)
+	if crlFile := resolveConfigPath(baseDir, f.ClientCRLFile); crlFile != "" {
+		crlPEM, err = os.ReadFile(crlFile)
 		if err != nil {
 			return parsedServerConfig{}, errors.New("failed to read client_crl_file")
 		}
@@ -320,10 +385,11 @@ func (f ServerConfigFile) build() (parsedServerConfig, error) {
 		switch mode {
 		case "", "none":
 		case "tls-auth", "tls-crypt", "tls-crypt-v2":
-			if strings.TrimSpace(f.ControlProtection.KeyFile) == "" {
+			ctrlKeyFile := resolveConfigPath(baseDir, f.ControlProtection.KeyFile)
+			if ctrlKeyFile == "" {
 				return parsedServerConfig{}, fmt.Errorf("control_protection.key_file is required for mode %q", mode)
 			}
-			keyBytes, err := os.ReadFile(f.ControlProtection.KeyFile)
+			keyBytes, err := os.ReadFile(ctrlKeyFile)
 			if err != nil {
 				return parsedServerConfig{}, errors.New("failed to read control_protection.key_file")
 			}
@@ -352,6 +418,11 @@ func (f ServerConfigFile) build() (parsedServerConfig, error) {
 		}
 	}
 
+	requireClientPurpose := true
+	if f.RequireClientPurpose != nil {
+		requireClientPurpose = *f.RequireClientPurpose
+	}
+
 	configureInterface := true
 	if f.ConfigureInterface != nil {
 		configureInterface = *f.ConfigureInterface
@@ -362,7 +433,7 @@ func (f ServerConfigFile) build() (parsedServerConfig, error) {
 		ClientCAs:            caPool,
 		ClientCRL:            crlPEM,
 		ClientFingerprints:   f.ClientFingerprints,
-		RequireClientPurpose: f.RequireClientPurpose,
+		RequireClientPurpose: requireClientPurpose,
 		AuthMode:             openserver.CertificateOnly,
 		DuplicatePolicy:      dupPolicy,
 		Gateway:              gw4,
