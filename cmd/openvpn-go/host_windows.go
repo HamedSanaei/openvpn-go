@@ -5,15 +5,12 @@ package main
 import (
 	"context"
 	"fmt"
-	"net"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/hamedsanaei/openvpn-go/integrations/hostnet"
 	"github.com/hamedsanaei/openvpn-go/integrations/tun"
@@ -95,6 +92,10 @@ func openPlatformJournal(dir string) (*hostnet.FileJournal, error) {
 	return hostnet.OpenJournal(dir)
 }
 
+func reservePlatformScope(dir string, table, priority uint32) (*hostnet.ScopeLock, error) {
+	return hostnet.ReserveScope(dir, table, priority)
+}
+
 func windowsNetshPath() (string, error) {
 	sysDir, err := windows.GetSystemDirectory()
 	if err != nil {
@@ -116,44 +117,21 @@ func setInterfaceLinkUp(ctx context.Context, link string, mtu int) (func(), erro
 	return func() {}, nil
 }
 
-func configureServerInterface(ctx context.Context, link string, mtu int, gw4, gw6 netip.Prefix) (func(), error) {
-	netsh, err := windowsNetshPath()
+func applyPlatformServerInterface(ctx context.Context, plan hostnet.Plan, mtu int) error {
+	if _, err := setInterfaceLinkUp(ctx, plan.Link, mtu); err != nil {
+		return err
+	}
+	backend, err := hostnet.WindowsBackend(plan.Link, plan.Table, false)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var applied []netip.Prefix
-	rollback := func() {
-		downCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for i := len(applied) - 1; i >= 0; i-- {
-			addr := applied[i]
-			if addr.Addr().Is4() {
-				_ = exec.CommandContext(downCtx, netsh, "interface", "ipv4", "delete", "address", "name="+link, "addr="+addr.Addr().String(), "store=active").Run()
-			} else {
-				_ = exec.CommandContext(downCtx, netsh, "interface", "ipv6", "delete", "address", "interface="+link, "address="+addr.Addr().String(), "store=active").Run()
-			}
-		}
-	}
+	return backend.Apply(ctx, plan)
+}
 
-	if _, err := setInterfaceLinkUp(ctx, link, mtu); err != nil {
-		return nil, err
+func clearPlatformServerInterface(ctx context.Context, plan hostnet.Plan) error {
+	backend, err := hostnet.WindowsBackend(plan.Link, plan.Table, false)
+	if err != nil {
+		return err
 	}
-	for _, prefix := range []netip.Prefix{gw4, gw6} {
-		if !prefix.IsValid() {
-			continue
-		}
-		var args []string
-		if prefix.Addr().Is4() {
-			mask := net.IP(net.CIDRMask(prefix.Bits(), 32)).String()
-			args = []string{"interface", "ipv4", "add", "address", "name=" + link, "address=" + prefix.Addr().String(), "mask=" + mask, "store=active"}
-		} else {
-			args = []string{"interface", "ipv6", "add", "address", "interface=" + link, "address=" + prefix.String(), "store=active"}
-		}
-		if err := exec.CommandContext(ctx, netsh, args...).Run(); err != nil {
-			rollback()
-			return nil, fmt.Errorf("assign gateway %s on %q: %w", prefix, link, err)
-		}
-		applied = append(applied, prefix)
-	}
-	return rollback, nil
+	return backend.Clear(ctx, plan)
 }

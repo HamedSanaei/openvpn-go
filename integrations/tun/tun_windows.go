@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -16,6 +17,91 @@ import (
 	"github.com/hamedsanaei/openvpn-go/tunnel"
 	"golang.org/x/sys/windows"
 )
+
+// ErrAdapterBusy reports that another process or handle already owns the
+// requested Wintun adapter name, or an unowned adapter with that name exists.
+var ErrAdapterBusy = errors.New("Wintun adapter name is already in use")
+
+var (
+	wintunLocksMu sync.Mutex
+	wintunInUse   = map[string]struct{}{}
+)
+
+type adapterLock struct {
+	key    string
+	handle windows.Handle
+}
+
+func acquireWintunAdapterLock(name string) (*adapterLock, error) {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return nil, ErrAdapterBusy
+	}
+	wintunLocksMu.Lock()
+	if _, busy := wintunInUse[key]; busy {
+		wintunLocksMu.Unlock()
+		return nil, fmt.Errorf("%w: %q", ErrAdapterBusy, name)
+	}
+	wintunInUse[key] = struct{}{}
+	wintunLocksMu.Unlock()
+
+	releaseLocal := func() {
+		wintunLocksMu.Lock()
+		delete(wintunInUse, key)
+		wintunLocksMu.Unlock()
+	}
+
+	prefix := `Local\`
+	if windows.GetCurrentProcessToken().IsElevated() {
+		prefix = `Global\`
+	}
+	mutexName, err := windows.UTF16PtrFromString(prefix + "openvpn-go-wintun-" + key)
+	if err != nil {
+		releaseLocal()
+		return nil, err
+	}
+	h, err := windows.CreateMutex(nil, false, mutexName)
+	if err != nil || h == 0 {
+		releaseLocal()
+		return nil, fmt.Errorf("create Wintun adapter lock %q: %w", name, err)
+	}
+	waitRes, waitErr := windows.WaitForSingleObject(h, 0)
+	switch waitRes {
+	case windows.WAIT_OBJECT_0, uint32(windows.WAIT_ABANDONED):
+		return &adapterLock{key: key, handle: h}, nil
+	case uint32(windows.WAIT_TIMEOUT):
+		_ = windows.CloseHandle(h)
+		releaseLocal()
+		return nil, fmt.Errorf("%w: %q", ErrAdapterBusy, name)
+	default:
+		_ = windows.CloseHandle(h)
+		releaseLocal()
+		return nil, fmt.Errorf("acquire Wintun adapter lock %q: %w", name, waitErr)
+	}
+}
+
+func (l *adapterLock) Close() error {
+	if l == nil {
+		return nil
+	}
+	var errs []error
+	if l.handle != 0 {
+		if err := windows.ReleaseMutex(l.handle); err != nil {
+			errs = append(errs, err)
+		}
+		if err := windows.CloseHandle(l.handle); err != nil {
+			errs = append(errs, err)
+		}
+		l.handle = 0
+	}
+	if l.key != "" {
+		wintunLocksMu.Lock()
+		delete(wintunInUse, l.key)
+		wintunLocksMu.Unlock()
+		l.key = ""
+	}
+	return errors.Join(errs...)
+}
 
 const (
 	wintunTunnelType   = "OpenVPN-Go"
@@ -71,9 +157,12 @@ func newDevice(name string, luid uint64, mtu int, session wintunSession) *Device
 	return d
 }
 
-// Open verifies the pinned official wintun.dll, creates a fresh Layer 3 Wintun
-// adapter, and starts a bounded ring session. Creating a Wintun adapter on
-// Windows requires Administrator privileges.
+// Open verifies the pinned official wintun.dll, acquires an exclusive
+// per-adapter-name lock, confirms no pre-existing unowned adapter with the
+// same name exists, creates a fresh Layer 3 Wintun adapter, and starts a
+// bounded ring session. On Wintun 0.14.1, WintunCloseAdapter removes any
+// adapter created by WintunCreateAdapter (WintunDeleteAdapter was removed in
+// Wintun 0.14). Creating a Wintun adapter requires Administrator privileges.
 func Open(cfg Config) (*Device, error) {
 	cfg, err := cfg.normalize()
 	if err != nil {
@@ -86,13 +175,19 @@ func Open(cfg Config) (*Device, error) {
 	if _, err := VerifyWintunDLL(dllPath); err != nil {
 		return nil, err
 	}
-	lib, err := loadVerifiedWintun(dllPath)
+	lock, err := acquireWintunAdapterLock(cfg.Name)
 	if err != nil {
 		return nil, err
 	}
-	session, luid, err := lib.openSession(cfg.Name)
+	lib, err := loadVerifiedWintun(dllPath)
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
+	}
+	session, luid, err := lib.openSession(cfg.Name, lock)
 	if err != nil {
 		_ = lib.close()
+		_ = lock.Close()
 		return nil, err
 	}
 	return newDevice(cfg.Name, luid, cfg.MTU, session), nil
@@ -252,10 +347,14 @@ func (d *Device) Close() error {
 	return d.closeErr
 }
 
-// wintunDLL wraps an explicitly loaded, verified official wintun.dll.
+// wintunDLL wraps an explicitly loaded, verified official wintun.dll (0.14.1).
+// Per wintun.h 0.14.1, WintunCloseAdapter releases resources and removes any
+// adapter created by WintunCreateAdapter; WintunDeleteAdapter is not exported
+// in Wintun 0.14+.
 type wintunDLL struct {
 	handle                  windows.Handle
 	createAdapter           uintptr
+	openAdapter             uintptr
 	closeAdapter            uintptr
 	getAdapterLUID          uintptr
 	startSession            uintptr
@@ -279,6 +378,7 @@ func loadVerifiedWintun(absPath string) (*wintunDLL, error) {
 		dst  *uintptr
 	}{
 		{"WintunCreateAdapter", &w.createAdapter},
+		{"WintunOpenAdapter", &w.openAdapter},
 		{"WintunCloseAdapter", &w.closeAdapter},
 		{"WintunGetAdapterLUID", &w.getAdapterLUID},
 		{"WintunStartSession", &w.startSession},
@@ -310,13 +410,35 @@ func (w *wintunDLL) close() error {
 	return windows.FreeLibrary(h)
 }
 
-func (w *wintunDLL) openSession(name string) (*nativeWintunSession, uint64, error) {
+func ensureFreshAdapter(name string, openFn func() uintptr, closeFn func(uintptr)) error {
+	if existing := openFn(); existing != 0 {
+		// Closing a handle obtained from WintunOpenAdapter releases only our
+		// probe handle without touching or force-closing another owner's session.
+		closeFn(existing)
+		return fmt.Errorf("%w: pre-existing adapter %q is not owned by this session", ErrAdapterBusy, name)
+	}
+	return nil
+}
+
+func (w *wintunDLL) openSession(name string, lock *adapterLock) (*nativeWintunSession, uint64, error) {
 	nameUTF16, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return nil, 0, err
 	}
 	typeUTF16, err := windows.UTF16PtrFromString(wintunTunnelType)
 	if err != nil {
+		return nil, 0, err
+	}
+	if err := ensureFreshAdapter(
+		name,
+		func() uintptr {
+			h, _, _ := syscall.SyscallN(w.openAdapter, uintptr(unsafe.Pointer(nameUTF16)))
+			return h
+		},
+		func(h uintptr) {
+			_, _, _ = syscall.SyscallN(w.closeAdapter, h)
+		},
+	); err != nil {
 		return nil, 0, err
 	}
 	adapter, _, callErr := syscall.SyscallN(
@@ -345,6 +467,7 @@ func (w *wintunDLL) openSession(name string) (*nativeWintunSession, uint64, erro
 	}
 	return &nativeWintunSession{
 		dll:        w,
+		lock:       lock,
 		adapter:    adapter,
 		session:    sessHandle,
 		readEvent:  windows.Handle(readEvent),
@@ -354,6 +477,7 @@ func (w *wintunDLL) openSession(name string) (*nativeWintunSession, uint64, erro
 
 type nativeWintunSession struct {
 	dll        *wintunDLL
+	lock       *adapterLock
 	adapter    uintptr
 	session    uintptr
 	readEvent  windows.Handle
@@ -466,6 +590,8 @@ func (s *nativeWintunSession) Close() error {
 		s.session = 0
 	}
 	if s.adapter != 0 {
+		// In Wintun 0.14.1, WintunCloseAdapter releases the handle AND removes
+		// the adapter created by WintunCreateAdapter.
 		_, _, _ = syscall.SyscallN(s.dll.closeAdapter, s.adapter)
 		s.adapter = 0
 	}
@@ -481,6 +607,12 @@ func (s *nativeWintunSession) Close() error {
 			errs = append(errs, err)
 		}
 		s.dll = nil
+	}
+	if s.lock != nil {
+		if err := s.lock.Close(); err != nil {
+			errs = append(errs, err)
+		}
+		s.lock = nil
 	}
 	return errors.Join(errs...)
 }

@@ -93,10 +93,11 @@ func TestLinuxRealTUNClientAndServerInNamespace(t *testing.T) {
 
 	srvCtx1, srvCancel1 := context.WithTimeout(t.Context(), 10*time.Second)
 	defer srvCancel1()
+	srvJDir1 := filepath.Join(dir, "journal-real-srv")
 	var srvOut1, srvErr1 bytes.Buffer
 	srvDone1 := make(chan int, 1)
 	go func() {
-		srvDone1 <- run(srvCtx1, []string{"server", "run", "--config", realSrvPath}, nil, &srvOut1, &srvErr1, defaultHooks())
+		srvDone1 <- run(srvCtx1, []string{"server", "run", "--config", realSrvPath, "--journal-dir", srvJDir1}, nil, &srvOut1, &srvErr1, defaultHooks())
 	}()
 
 	deadline := time.Now().Add(4 * time.Second)
@@ -244,7 +245,7 @@ func TestLinuxRealTUNClientAndServerInNamespace(t *testing.T) {
 		t.Fatalf("pipe server exit = %d, stderr=%s", code, srvErr2.String())
 	}
 
-	if out, err := exec.Command(linuxIPCommand, "-j", "-4", "rule", "show", "pref", "11062").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "[]" {
+	if out, err := exec.Command(linuxIPCommand, "-j", "-4", "rule", "show", "pref", "1062").CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "[]" {
 		t.Fatalf("policy rule leaked after managed TUN shutdown: err=%v out=%s", err, out)
 	}
 	if out, err := exec.Command(linuxIPCommand, "link", "show", "dev", "ovpncli0").CombinedOutput(); err == nil {

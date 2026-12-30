@@ -78,9 +78,48 @@ func validDNS(plan Plan) bool {
 	return true
 }
 
-func (b linuxBackend) Apply(ctx context.Context, plan Plan) error {
+func (b linuxBackend) precheck(ctx context.Context, plan Plan) error {
 	if !b.authorized(plan) {
 		return ErrPolicy
+	}
+	checked := make(map[uint32]struct{}, 1)
+	for _, rule := range plan.Rules {
+		if _, done := checked[rule.Priority]; done {
+			continue
+		}
+		checked[rule.Priority] = struct{}{}
+		busy, err := b.priorityHasRules(ctx, rule.Priority)
+		if err != nil {
+			return ErrApply
+		}
+		if busy {
+			return ErrScopeConflict
+		}
+	}
+	return nil
+}
+
+func (b linuxBackend) priorityHasRules(ctx context.Context, priority uint32) (bool, error) {
+	prioStr := strconv.FormatUint(uint64(priority), 10)
+	for _, fam := range []string{"-4", "-6"} {
+		out, _, _, err := b.runCmd(ctx, ipCommand, "-j", fam, "rule", "show", "pref", prioStr)
+		if err != nil {
+			return false, err
+		}
+		var entries []ipRuleJSON
+		if err := json.Unmarshal(out, &entries); err != nil {
+			return false, err
+		}
+		if len(entries) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (b linuxBackend) Apply(ctx context.Context, plan Plan) error {
+	if err := b.precheck(ctx, plan); err != nil {
+		return err
 	}
 	tableStr := strconv.FormatUint(uint64(b.table), 10)
 	for _, address := range plan.Addresses {

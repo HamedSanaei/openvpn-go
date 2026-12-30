@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -288,6 +289,126 @@ func (j *FileJournal) Close() error {
 	var ol windows.Overlapped
 	_ = windows.UnlockFileEx(windows.Handle(j.lock.Fd()), 0, 1, 0, &ol)
 	return errors.Join(j.lock.Close(), j.root.Close())
+}
+
+// ScopeLock holds process-exclusive atomic reservations on a dedicated hostnet
+// scope ID and optional priority for the full lease lifetime.
+type ScopeLock struct {
+	root      *os.Root
+	tableLock *os.File
+	prioLock  *os.File
+}
+
+// ReserveScope atomically reserves table (and priority when nonzero) inside a
+// verified private directory on Windows. Returns ErrScopeConflict if another
+// active instance already holds the same table or rule priority.
+func ReserveScope(dir string, table, priority uint32) (*ScopeLock, error) {
+	if table < 1000 || table > 2147483647 || (priority != 0 && !validRulePriority(priority)) {
+		return nil, ErrPolicy
+	}
+	if err := EnsureJournalDir(dir); err != nil {
+		return nil, ErrJournal
+	}
+	abs, err := cleanWindowsJournalPath(dir)
+	if err != nil {
+		return nil, ErrJournal
+	}
+	if err := rejectWindowsReparsePoints(abs); err != nil {
+		return nil, ErrJournal
+	}
+	ptr, err := windows.UTF16PtrFromString(abs)
+	if err != nil {
+		return nil, ErrJournal
+	}
+	dirHandle, err := windows.CreateFile(
+		ptr,
+		windows.READ_CONTROL|windows.FILE_LIST_DIRECTORY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return nil, ErrJournal
+	}
+	defer windows.CloseHandle(dirHandle)
+
+	var dirInfo windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(dirHandle, &dirInfo); err != nil ||
+		dirInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		dirInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return nil, ErrJournal
+	}
+	if err := verifyWindowsJournalSecurity(dirHandle); err != nil {
+		return nil, ErrJournal
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, ErrJournal
+	}
+
+	openLock := func(name string) (*os.File, error) {
+		f, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE, 0600)
+		if err != nil {
+			return nil, ErrJournal
+		}
+		var fi windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &fi); err != nil ||
+			fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			fi.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+			f.Close()
+			return nil, ErrJournal
+		}
+		var ol windows.Overlapped
+		flags := uint32(windows.LOCKFILE_EXCLUSIVE_LOCK | windows.LOCKFILE_FAIL_IMMEDIATELY)
+		if err := windows.LockFileEx(windows.Handle(f.Fd()), flags, 0, 1, 0, &ol); err != nil {
+			f.Close()
+			if errors.Is(err, windows.ERROR_LOCK_VIOLATION) {
+				return nil, ErrScopeConflict
+			}
+			return nil, ErrJournal
+		}
+		return f, nil
+	}
+
+	tableLock, err := openLock(fmt.Sprintf("table-%d.lock", table))
+	if err != nil {
+		root.Close()
+		return nil, err
+	}
+	var prioLock *os.File
+	if priority != 0 {
+		prioLock, err = openLock(fmt.Sprintf("priority-%d.lock", priority))
+		if err != nil {
+			var ol windows.Overlapped
+			_ = windows.UnlockFileEx(windows.Handle(tableLock.Fd()), 0, 1, 0, &ol)
+			tableLock.Close()
+			root.Close()
+			return nil, err
+		}
+	}
+	return &ScopeLock{root: root, tableLock: tableLock, prioLock: prioLock}, nil
+}
+
+func (s *ScopeLock) Close() error {
+	if s == nil {
+		return nil
+	}
+	var errs []error
+	var ol windows.Overlapped
+	if s.prioLock != nil {
+		_ = windows.UnlockFileEx(windows.Handle(s.prioLock.Fd()), 0, 1, 0, &ol)
+		errs = append(errs, s.prioLock.Close())
+	}
+	if s.tableLock != nil {
+		_ = windows.UnlockFileEx(windows.Handle(s.tableLock.Fd()), 0, 1, 0, &ol)
+		errs = append(errs, s.tableLock.Close())
+	}
+	if s.root != nil {
+		errs = append(errs, s.root.Close())
+	}
+	return errors.Join(errs...)
 }
 
 func (j *FileJournal) Load() (*Plan, error) {

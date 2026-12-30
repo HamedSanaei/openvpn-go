@@ -5,17 +5,21 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/integrations/hostnet"
 	"github.com/hamedsanaei/openvpn-go/integrations/tun"
 	"github.com/hamedsanaei/openvpn-go/internal/testkit"
@@ -909,5 +913,333 @@ func TestServiceCredentialsAndProfileRootFromEnvAndFlags(t *testing.T) {
 		"--credentials-file", credsPath, "--root", rootDir,
 	}, nil, &stdout, &stderr, defaultHooks()); code != exitConfig {
 		t.Fatalf("interactive profile in --service mode exit = %d, want %d (stderr=%s)", code, exitConfig, stderr.String())
+	}
+}
+
+type rotatingResolver struct {
+	calls atomic.Int32
+	first []netip.Addr
+	err   error
+}
+
+func (r *rotatingResolver) LookupNetIP(_ context.Context, _, _ string) ([]netip.Addr, error) {
+	if r.calls.Add(1) == 1 {
+		return r.first, nil
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	return []netip.Addr{netip.MustParseAddr("198.51.100.250")}, nil
+}
+
+func TestManagedEndpointExclusionUsesActiveSocketWithoutSecondDNSLookup(t *testing.T) {
+	// Verify that client.RunConfigured populates TunnelGeneration.RemoteAddr
+	// from the exact active dial attempt, and hostnet uses that exact IP even
+	// if subsequent DNS lookups rotate or return an error.
+	dir := t.TempDir()
+	pki, _, _, _ := writeTestPKI(t, dir)
+	port := reserveLoopbackPort(t)
+
+	configureFalse := false
+	requirePurposeFalse := false
+	srvCfg := defaultServerTemplate()
+	srvCfg.Listen = fmt.Sprintf("127.0.0.1:%d", port)
+	srvCfg.RequireClientPurpose = &requirePurposeFalse
+	srvCfg.Gateway = "10.49.0.1/24"
+	srvCfg.ConfigureInterface = &configureFalse
+	srvPath := filepath.Join(dir, "server.json")
+	raw, _ := json.Marshal(srvCfg)
+	if err := os.WriteFile(srvPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	serverSide, serverHost := testkit.PacketPipe(16, 2048)
+	defer serverHost.Close()
+	cliSide, cliHost := testkit.PacketPipe(16, 2048)
+	defer cliHost.Close()
+
+	srvCtx, srvCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer srvCancel()
+	var srvOut, srvErr bytes.Buffer
+	srvDone := make(chan int, 1)
+	go func() {
+		srvDone <- run(srvCtx, []string{"server", "run", "--config", srvPath}, nil, &srvOut, &srvErr, runtimeHooks{
+			openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) { return serverSide, cfg.Name, nil },
+		})
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	clientProfile := fmt.Sprintf(
+		"client\ndev tun\nproto udp\nremote vpn.rotating.test %d\nremote-cert-tls server\n<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n",
+		port, string(pki.CA), string(pki.Client.Certificate), string(pki.Client.PrivateKey),
+	)
+	cliCfgPath := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(cliCfgPath, []byte(clientProfile), 0600); err != nil {
+		t.Fatal(err)
+	}
+	pf := profileFlags{serverTrust: "common-name", serverName: testkit.TestServerName}
+	cliCfg, _, err := loadClientConfig(cliCfgPath, &pf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolver := &rotatingResolver{
+		first: []netip.Addr{netip.MustParseAddr("127.0.0.1")},
+		err:   errors.New("dns server unreachable after connect"),
+	}
+	cliCfg.Resolver = resolver
+	c, err := client.New(cliCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	cliCtx, cliCancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cliCancel()
+	if err := c.Connect(cliCtx); err != nil {
+		t.Fatalf("Connect with rotatingResolver: %v", err)
+	}
+
+	gotGen := make(chan client.TunnelGeneration, 1)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- c.RunConfigured(cliCtx, cliSide, func(_ context.Context, gen client.TunnelGeneration) (func(), error) {
+			gotGen <- gen
+			return func() {}, nil
+		})
+	}()
+	var gotRemote netip.Addr
+	select {
+	case gen := <-gotGen:
+		gotRemote = gen.RemoteAddr
+	case <-cliCtx.Done():
+		t.Fatal("timed out waiting for TunnelGeneration")
+	}
+	cliCancel()
+	<-runDone
+	srvCancel()
+	<-srvDone
+
+	if gotRemote != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("TunnelGeneration.RemoteAddr = %v, want 127.0.0.1", gotRemote)
+	}
+	if calls := resolver.calls.Load(); calls != 1 {
+		t.Fatalf("DNS resolver called %d times, want exactly 1 (no second lookup)", calls)
+	}
+}
+
+func TestServerInterfaceCrashRecoveryPartialApplyAndCleanupFailure(t *testing.T) {
+	dir := t.TempDir()
+	_, _, _, _ = writeTestPKI(t, dir)
+	port := reserveLoopbackPort(t)
+
+	configureTrue := true
+	requirePurposeFalse := false
+	srvCfg := defaultServerTemplate()
+	srvCfg.Listen = fmt.Sprintf("127.0.0.1:%d", port)
+	srvCfg.RequireClientPurpose = &requirePurposeFalse
+	srvCfg.Gateway = "10.71.0.1/24"
+	srvCfg.TunName = "ovpnsrvrec0"
+	srvCfg.ConfigureInterface = &configureTrue
+	srvPath := filepath.Join(dir, "server.json")
+	raw, _ := json.Marshal(srvCfg)
+	if err := os.WriteFile(srvPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	jDir := filepath.Join(dir, "srv-journal")
+	// Simulate a previous crashed server run that left 10.71.0.1/24 on the
+	// adapter and a durable lease.json in the journal directory.
+	if err := hostnet.EnsureJournalDir(jDir); err != nil {
+		t.Fatal(err)
+	}
+	staleJournal, err := hostnet.OpenJournal(jDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalePlan := hostnet.Plan{
+		Link:      "ovpnsrvrec0",
+		Table:     1050,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.71.0.1/24")},
+	}
+	if err := staleJournal.Save(stalePlan); err != nil {
+		staleJournal.Close()
+		t.Fatal(err)
+	}
+	_ = staleJournal.Close()
+
+	// Simulated adapter state initially holds the stale gateway address so an
+	// unrecovered Apply would fail with "address already exists".
+	var mu sync.Mutex
+	presentAddrs := map[string]bool{"10.71.0.1/24": true}
+	var events []string
+	applied := make(chan struct{}, 1)
+
+	hooks := runtimeHooks{
+		openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) {
+			s, _ := testkit.PacketPipe(8, 2048)
+			return s, cfg.Name, nil
+		},
+		applyServerInterface: func(_ context.Context, plan hostnet.Plan, _ int) error {
+			mu.Lock()
+			defer mu.Unlock()
+			events = append(events, "apply")
+			for _, a := range plan.Addresses {
+				if presentAddrs[a.String()] {
+					return fmt.Errorf("duplicate address %s already exists", a)
+				}
+				presentAddrs[a.String()] = true
+			}
+			select {
+			case applied <- struct{}{}:
+			default:
+			}
+			return nil
+		},
+		clearServerInterface: func(_ context.Context, plan hostnet.Plan) error {
+			mu.Lock()
+			defer mu.Unlock()
+			events = append(events, "clear")
+			for _, a := range plan.Addresses {
+				delete(presentAddrs, a.String())
+			}
+			return nil
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	done := make(chan int, 1)
+	go func() {
+		done <- run(ctx, []string{"server", "run", "--config", srvPath, "--journal-dir", jDir}, nil, &stdout, &stderr, hooks)
+	}()
+
+	select {
+	case <-applied:
+	case code := <-done:
+		t.Fatalf("server exited prematurely with %d: stderr=%s", code, stderr.String())
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for server startup after crash recovery")
+	}
+	cancel()
+	if code := <-done; code != exitOK {
+		t.Fatalf("recovered server exit = %d, stderr=%s", code, stderr.String())
+	}
+	mu.Lock()
+	gotEvents := slices.Clone(events)
+	remaining := len(presentAddrs)
+	mu.Unlock()
+	if !slices.Equal(gotEvents, []string{"clear", "apply", "clear"}) || remaining != 0 {
+		t.Fatalf("recovery lifecycle events = %v (remaining=%d), want [clear apply clear] remaining=0", gotEvents, remaining)
+	}
+	if _, err := os.Stat(filepath.Join(jDir, "lease.json")); !os.IsNotExist(err) {
+		t.Fatalf("server lease.json remained after clean shutdown: err=%v", err)
+	}
+
+	// Partial Apply failure triggers rollback and clears journal; cleanup failure retains journal.
+	jPartial := filepath.Join(dir, "srv-journal-partial")
+	if err := hostnet.EnsureJournalDir(jPartial); err != nil {
+		t.Fatal(err)
+	}
+	jp, err := hostnet.OpenJournal(jPartial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jp.Close()
+	clearCalls := 0
+	if _, err := configureServerInterfaceWithJournal(
+		t.Context(), jp, stalePlan, 1500,
+		func(context.Context, hostnet.Plan, int) error { return errors.New("partial apply error") },
+		func(context.Context, hostnet.Plan) error { clearCalls++; return nil },
+	); err == nil || clearCalls != 1 {
+		t.Fatalf("partial Apply = (%v, clearCalls=%d), want error and 1 clear", err, clearCalls)
+	}
+	if pending, err := jp.Load(); err != nil || pending != nil {
+		t.Fatalf("journal not deleted after successful rollback: pending=%+v err=%v", pending, err)
+	}
+
+	if _, err := configureServerInterfaceWithJournal(
+		t.Context(), jp, stalePlan, 1500,
+		func(context.Context, hostnet.Plan, int) error { return errors.New("apply failed") },
+		func(context.Context, hostnet.Plan) error { return errors.New("cleanup failed") },
+	); err == nil {
+		t.Fatal("expected error on apply+cleanup failure")
+	}
+	if pending, err := jp.Load(); err != nil || pending == nil {
+		t.Fatalf("journal lost despite cleanup failure: pending=%+v err=%v", pending, err)
+	}
+}
+
+func TestClientManagedScopeConflictAndLinuxServiceTableRequirement(t *testing.T) {
+	dir := t.TempDir()
+	pki, _, _, _ := writeTestPKI(t, dir)
+	ovpn := fmt.Sprintf(
+		"client\ndev tun\nproto udp\nremote 127.0.0.1 1194\nremote-cert-tls server\n<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n",
+		string(pki.CA), string(pki.Client.Certificate), string(pki.Client.PrivateKey),
+	)
+	profilePath := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(profilePath, []byte(ovpn), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-acquire table 1055 in the shared scope dir; managed client run must
+	// fail closed BEFORE opening any TUN device.
+	jDir := filepath.Join(dir, "state", "journal-ovpn1")
+	scopeDir := filepath.Join(filepath.Dir(jDir), "scopes")
+	lock, err := hostnet.ReserveScope(scopeDir, 1055, 1055)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+
+	tunOpened := false
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{
+		"client", "run", "--config", profilePath,
+		"--mode", "managed", "--table", "1055", "--journal-dir", jDir,
+	}, nil, &stdout, &stderr, runtimeHooks{
+		openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+			tunOpened = true
+			return nil, "", errors.New("should not open TUN on scope conflict")
+		},
+	})
+	if code != exitRuntime || tunOpened || !strings.Contains(stderr.String(), "already in use") {
+		t.Fatalf("scope conflict = (code=%d tunOpened=%t stderr=%q), want exitRuntime before TUN open", code, tunOpened, stderr.String())
+	}
+
+	// Table > 30000 without explicit --rule-priority fails config validation before TUN open.
+	stdout.Reset()
+	stderr.Reset()
+	code = run(t.Context(), []string{
+		"client", "run", "--config", profilePath,
+		"--mode", "managed", "--table", "40000", "--journal-dir", jDir,
+	}, nil, &stdout, &stderr, runtimeHooks{
+		openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+			tunOpened = true
+			return nil, "", errors.New("should not open TUN")
+		},
+	})
+	if code != exitConfig || tunOpened {
+		t.Fatalf("table > 30000 without --rule-priority = (code=%d tunOpened=%t), want exitConfig", code, tunOpened)
+	}
+
+	// On Linux, managed --service mode without explicit --table or OPENVPN_GO_ROUTE_TABLE
+	// fails config validation so separate systemd @.service instances cannot share 1050.
+	if runtime.GOOS == "linux" {
+		t.Setenv("OPENVPN_GO_ROUTE_TABLE", "")
+		stdout.Reset()
+		stderr.Reset()
+		code = run(t.Context(), []string{
+			"client", "run", "--config", profilePath,
+			"--mode", "managed", "--service", "--journal-dir", jDir,
+		}, nil, &stdout, &stderr, runtimeHooks{
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("should not open TUN")
+			},
+		})
+		if code != exitConfig || tunOpened {
+			t.Fatalf("Linux --service without explicit table = (code=%d tunOpened=%t stderr=%q), want exitConfig", code, tunOpened, stderr.String())
+		}
 	}
 }

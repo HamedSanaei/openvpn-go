@@ -242,9 +242,9 @@ func TestLinuxBackendPartialApplyAndRuleCleanupUnit(t *testing.T) {
 						}
 						pfx := netip.MustParsePrefix(strings.TrimPrefix(key, fam+" "))
 						if pfx.IsSingleIP() {
-							items = append(items, `{"priority":11050,"src":"all","dst":"`+pfx.Addr().String()+`","table":"1050"}`)
+							items = append(items, `{"priority":1050,"src":"all","dst":"`+pfx.Addr().String()+`","table":"1050"}`)
 						} else {
-							items = append(items, `{"priority":11050,"src":"all","dst":"`+pfx.Addr().String()+`","dstlen":`+string(rune('0'+pfx.Bits()/10))+string(rune('0'+pfx.Bits()%10))+`,"table":"1050"}`)
+							items = append(items, `{"priority":1050,"src":"all","dst":"`+pfx.Addr().String()+`","dstlen":`+string(rune('0'+pfx.Bits()/10))+string(rune('0'+pfx.Bits()%10))+`,"table":"1050"}`)
 						}
 					}
 					return []byte("[" + strings.Join(items, ",") + "]"), nil, 0, nil
@@ -460,5 +460,151 @@ func TestLinuxManagedRoutingAndRulesInNamespace(t *testing.T) {
 			t.Fatalf("policy rule leaked after normal rollback: %+v", r)
 		}
 	}
+
+	// Pre-existing foreign rule at priority 1050 MUST be preserved untouched and
+	// cause Configure to fail closed with ErrScopeConflict before any side effect.
+	runIP("-4", "rule", "add", "to", "203.0.113.0/24", "lookup", "main", "pref", "1050")
+	t.Cleanup(func() {
+		exec.Command(ipCommand, "-4", "rule", "del", "to", "203.0.113.0/24", "lookup", "main", "pref", "1050").Run()
+	})
+	if rbForeign, err := recovered.Configure(ctx, gen); rbForeign != nil || !errors.Is(err, ErrScopeConflict) {
+		t.Fatalf("foreign rule at pref 1050 = (rb=%v, %v), want ErrScopeConflict", rbForeign != nil, err)
+	}
+	if out := runIP("-j", "-4", "rule", "show", "pref", "1050"); !strings.Contains(out, "203.0.113.0") {
+		t.Fatalf("foreign rule at pref 1050 was disturbed: %s", out)
+	}
+	runIP("-4", "rule", "del", "to", "203.0.113.0/24", "lookup", "main", "pref", "1050")
+
+	// Distinct tables and priorities (1050 and 1051) coexist cleanly across two links.
+	runIP("link", "add", "testvpn2", "type", "dummy")
+	t.Cleanup(func() { exec.Command(ipCommand, "link", "delete", "testvpn2").Run() })
+	runIP("link", "set", "testvpn2", "up")
+	pol2 := Policy{
+		Link:              "testvpn2",
+		Table:             1051,
+		AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.52.0.0/24")},
+		RouteAllow:        []netip.Prefix{netip.MustParsePrefix("10.53.0.0/24")},
+		ManagePolicyRules: true,
+	}
+	cfg2 := tunnel.Configuration{
+		Topology:    tunnel.TopologySubnet,
+		IPv4:        netip.MustParsePrefix("10.52.0.2/24"),
+		GatewayIPv4: netip.MustParseAddr("10.52.0.1"),
+	}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.53.0.0/24")}}, tunnel.DNSConfig{})
+	jDir2 := filepath.Join(t.TempDir(), "journal2")
+	if err := EnsureJournalDir(jDir2); err != nil {
+		t.Fatal(err)
+	}
+	journal2, err := OpenJournal(jDir2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal2.Close()
+	backend2, err := LinuxBackend("testvpn2", 1051, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl2, err := New(pol2, backend2, journal2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbA, err := recovered.Configure(ctx, gen)
+	if err != nil {
+		t.Fatalf("first concurrent client Configure failed: %v", err)
+	}
+	defer rbA()
+	rbB, err := ctrl2.Configure(ctx, client.TunnelGeneration{
+		Number:     1,
+		RemoteAddr: netip.MustParseAddr("198.51.100.11"),
+		Control:    client.ControlInfo{Tunnel: cfg2},
+	})
+	if err != nil {
+		t.Fatalf("second concurrent client Configure failed: %v", err)
+	}
+	defer rbB()
+	if out := runIP("-4", "route", "get", "10.49.0.1"); !strings.Contains(out, "dev testvpn") || !strings.Contains(out, "table 1050") {
+		t.Fatalf("first client route lookup broken during coexistence: %s", out)
+	}
+	if out := runIP("-4", "route", "get", "10.52.0.1"); !strings.Contains(out, "dev testvpn2") || !strings.Contains(out, "table 1051") {
+		t.Fatalf("second client route lookup broken during coexistence: %s", out)
+	}
 	_ = rollback // intentionally unused because simulated crash skipped rollback
+}
+
+func TestLinuxScopeReservationAndForeignRuleUnit(t *testing.T) {
+	scopeDir := filepath.Join(t.TempDir(), "scopes")
+
+	// 1. Atomic scope reservation rejects duplicate table and duplicate priority.
+	lock1, err := ReserveScope(scopeDir, 1050, 1050)
+	if err != nil {
+		t.Fatalf("ReserveScope(1050, 1050) = %v", err)
+	}
+	if dup, err := ReserveScope(scopeDir, 1050, 1050); !errors.Is(err, ErrScopeConflict) {
+		if dup != nil {
+			_ = dup.Close()
+		}
+		t.Fatalf("duplicate table/prio reservation = %v, want ErrScopeConflict", err)
+	}
+	// Different table sharing the same explicit priority must also fail closed.
+	if dupPrio, err := ReserveScope(scopeDir, 40001, 1050); !errors.Is(err, ErrScopeConflict) {
+		if dupPrio != nil {
+			_ = dupPrio.Close()
+		}
+		t.Fatalf("conflicting priority reservation = %v, want ErrScopeConflict", err)
+	}
+	// Distinct table + priority (11050 previously collided modulo 10000) coexists cleanly!
+	lock2, err := ReserveScope(scopeDir, 11050, 11050)
+	if err != nil {
+		_ = lock1.Close()
+		t.Fatalf("ReserveScope(11050, 11050) failed: %v", err)
+	}
+	_ = lock2.Close()
+	_ = lock1.Close()
+	// After release, 1050 can be re-reserved cleanly.
+	lockRe, err := ReserveScope(scopeDir, 1050, 1050)
+	if err != nil {
+		t.Fatalf("ReserveScope after release = %v", err)
+	}
+	_ = lockRe.Close()
+
+	// 2. Pre-existing foreign rule at chosen priority causes Configure to fail
+	// BEFORE saving journal or calling any mutating ip command.
+	mutated := false
+	runner := func(_ context.Context, _ string, args ...string) ([]byte, []byte, int, error) {
+		cmd := strings.Join(args, " ")
+		if strings.Contains(cmd, " rule show ") {
+			return []byte(`[{"priority":1050,"src":"all","dst":"203.0.113.0","dstlen":24,"table":"main"}]`), nil, 0, nil
+		}
+		mutated = true
+		return nil, nil, 0, nil
+	}
+	backend, err := newLinuxBackend("testvpn", 1050, false, runner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := new(memoryJournal)
+	pol := Policy{
+		Link:              "testvpn",
+		Table:             1050,
+		AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.49.0.0/24")},
+		ManagePolicyRules: true,
+	}
+	ctrl, err := New(pol, backend, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gen := client.TunnelGeneration{
+		Number:     1,
+		RemoteAddr: netip.MustParseAddr("198.51.100.10"),
+		Control: client.ControlInfo{Tunnel: tunnel.Configuration{
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+		}},
+	}
+	if rb, err := ctrl.Configure(t.Context(), gen); rb != nil || !errors.Is(err, ErrScopeConflict) {
+		t.Fatalf("Configure with foreign rule = (rb=%v, %v), want ErrScopeConflict", rb != nil, err)
+	}
+	if mutated || store.pending != nil {
+		t.Fatalf("foreign rule check allowed host mutation (%t) or journal save (%v)", mutated, store.pending)
+	}
 }

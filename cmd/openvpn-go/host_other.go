@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"net/netip"
 	"runtime"
 
 	"github.com/hamedsanaei/openvpn-go/integrations/hostnet"
@@ -49,10 +48,22 @@ func openPlatformJournal(string) (noopJournal, error) {
 	return noopJournal{}, tun.ErrUnsupported
 }
 
+type noopScopeLock struct{}
+
+func (noopScopeLock) Close() error { return nil }
+
+func reservePlatformScope(string, uint32, uint32) (noopScopeLock, error) {
+	return noopScopeLock{}, tun.ErrUnsupported
+}
+
 func setInterfaceLinkUp(context.Context, string, int) (func(), error) {
 	return nil, tun.ErrUnsupported
 }
 
-func configureServerInterface(context.Context, string, int, netip.Prefix, netip.Prefix) (func(), error) {
-	return nil, tun.ErrUnsupported
+func applyPlatformServerInterface(context.Context, hostnet.Plan, int) error {
+	return tun.ErrUnsupported
+}
+
+func clearPlatformServerInterface(context.Context, hostnet.Plan) error {
+	return tun.ErrUnsupported
 }

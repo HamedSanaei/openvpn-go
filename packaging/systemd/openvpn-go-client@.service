@@ -6,10 +6,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-# Optional protected per-instance path settings (never place credential contents
-# in this file or in ExecStart; only reference protected files such as
-# OPENVPN_GO_CREDENTIALS_FILE=/etc/openvpn-go/client-%i.auth and
-# OPENVPN_GO_PROFILE_ROOT=/etc/openvpn-go/pki-%i).
+# Per-instance path and routing-scope settings (never place credential contents
+# in this file or in ExecStart). Each managed client instance MUST define a
+# unique OPENVPN_GO_ROUTE_TABLE (1000..30000) in /etc/openvpn-go/client-%i.env,
+# and may optionally set OPENVPN_GO_RULE_PRIORITY, OPENVPN_GO_CREDENTIALS_FILE
+# and OPENVPN_GO_PROFILE_ROOT.
 EnvironmentFile=-/etc/openvpn-go/client-%i.env
 ExecStartPre=/usr/local/bin/openvpn-go client validate --config /etc/openvpn-go/client-%i.ovpn --service
 ExecStart=/usr/local/bin/openvpn-go client run --config /etc/openvpn-go/client-%i.ovpn --tun ovpn-%i --journal-dir /var/lib/openvpn-go/journal-%i --service

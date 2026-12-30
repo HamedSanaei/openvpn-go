@@ -310,10 +310,10 @@ func TestManagedPolicyRulesPeerGatewayAndEndpointExclusion(t *testing.T) {
 			t.Fatalf("Routes = %v, want %v", plan.Routes, wantRoutes)
 		}
 		wantRules := []PolicyRule{
-			{Prefix: netip.MustParsePrefix("10.49.0.1/32"), Priority: 11050},
-			{Prefix: netip.MustParsePrefix("fd00:49::1/128"), Priority: 11050},
-			{Prefix: netip.MustParsePrefix("10.9.0.0/24"), Priority: 11050},
-			{Prefix: netip.MustParsePrefix("fd00:50::/48"), Priority: 11050},
+			{Prefix: netip.MustParsePrefix("10.49.0.1/32"), Priority: 1050},
+			{Prefix: netip.MustParsePrefix("fd00:49::1/128"), Priority: 1050},
+			{Prefix: netip.MustParsePrefix("10.9.0.0/24"), Priority: 1050},
+			{Prefix: netip.MustParsePrefix("fd00:50::/48"), Priority: 1050},
 		}
 		if !slices.Equal(plan.Rules, wantRules) {
 			t.Fatalf("Rules = %v, want %v", plan.Rules, wantRules)
@@ -333,7 +333,7 @@ func TestManagedPolicyRulesPeerGatewayAndEndpointExclusion(t *testing.T) {
 			t.Fatalf("p2p plan failed: %v", err)
 		}
 		if !slices.Equal(plan.Routes, []netip.Prefix{netip.MustParsePrefix("10.49.0.1/32")}) ||
-			!slices.Equal(plan.Rules, []PolicyRule{{Prefix: netip.MustParsePrefix("10.49.0.1/32"), Priority: 11050}}) {
+			!slices.Equal(plan.Rules, []PolicyRule{{Prefix: netip.MustParsePrefix("10.49.0.1/32"), Priority: 1050}}) {
 			t.Fatalf("unexpected p2p plan: routes=%v rules=%v", plan.Routes, plan.Rules)
 		}
 	})
@@ -414,9 +414,79 @@ func TestManagedPolicyRulesPeerGatewayAndEndpointExclusion(t *testing.T) {
 		}
 		pol = managedPolicy()
 		pol.ManagePolicyRules = false
-		pol.RulePriority = 11050
+		pol.RulePriority = 1050
 		if _, err := New(pol, &simulatedHost{}, new(memoryJournal)); !errors.Is(err, ErrPolicy) {
 			t.Fatalf("RulePriority without ManagePolicyRules should fail with ErrPolicy, got %v", err)
 		}
+		// Distinct tables 1050 and 11050 must map injectively without modulo collision.
+		polA := managedPolicy()
+		polA.Table = 1050
+		polB := managedPolicy()
+		polB.Table = 11050
+		if polA.EffectiveRulePriority() == polB.EffectiveRulePriority() {
+			t.Fatalf("tables 1050 and 11050 collided at priority %d", polA.EffectiveRulePriority())
+		}
+		if polA.EffectiveRulePriority() != 1050 || polB.EffectiveRulePriority() != 11050 {
+			t.Fatalf("expected injective priorities 1050 and 11050, got %d and %d", polA.EffectiveRulePriority(), polB.EffectiveRulePriority())
+		}
+		// Table above 30000 without explicit RulePriority must fail closed.
+		polHigh := managedPolicy()
+		polHigh.Table = 40000
+		if _, err := New(polHigh, &simulatedHost{}, new(memoryJournal)); !errors.Is(err, ErrPolicy) {
+			t.Fatalf("Table=40000 without explicit RulePriority should fail with ErrPolicy, got %v", err)
+		}
+		polHigh.RulePriority = 25000
+		if _, err := New(polHigh, &simulatedHost{}, new(memoryJournal)); err != nil {
+			t.Fatalf("Table=40000 with explicit RulePriority=25000 failed: %v", err)
+		}
+	})
+
+	t.Run("uses_generation_remote_addr_for_hostname_and_fails_closed_when_unresolved", func(t *testing.T) {
+		pol := managedPolicy()
+		pol.ExcludeEndpoints = nil
+		store := new(memoryJournal)
+		backend := &simulatedHost{journal: store}
+		c, err := New(pol, backend, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := tunnel.Configuration{
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+		}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.9.0.0/24")}}, tunnel.DNSConfig{})
+
+		// Active socket resolved hostname to 10.9.0.42 -> route 10.9.0.0/24 must be rejected.
+		genCaptured := client.TunnelGeneration{
+			Number:     1,
+			Endpoint:   client.Endpoint{Host: "vpn.example.test", Port: 1194},
+			RemoteAddr: netip.MustParseAddr("10.9.0.42"),
+			Control:    client.ControlInfo{Tunnel: cfg},
+		}
+		if rb, err := c.Configure(t.Context(), genCaptured); !errors.Is(err, ErrPolicy) || rb != nil || store.pending != nil {
+			t.Fatalf("route capturing active RemoteAddr was not rejected: rb=%v err=%v", rb != nil, err)
+		}
+
+		// Hostname endpoint with unknown RemoteAddr and no ExcludeEndpoints must fail closed when routes exist.
+		genUnknown := client.TunnelGeneration{
+			Number:   1,
+			Endpoint: client.Endpoint{Host: "vpn.example.test", Port: 1194},
+			Control:  client.ControlInfo{Tunnel: cfg},
+		}
+		if rb, err := c.Configure(t.Context(), genUnknown); !errors.Is(err, ErrPolicy) || rb != nil || store.pending != nil {
+			t.Fatalf("unidentified hostname endpoint with routes was not rejected fail-closed: rb=%v err=%v", rb != nil, err)
+		}
+
+		// Hostname endpoint whose active RemoteAddr is outside tunnel routes succeeds cleanly.
+		genSafe := client.TunnelGeneration{
+			Number:     1,
+			Endpoint:   client.Endpoint{Host: "vpn.example.test", Port: 1194},
+			RemoteAddr: netip.MustParseAddr("198.51.100.77"),
+			Control:    client.ControlInfo{Tunnel: cfg},
+		}
+		rb, err := c.Configure(t.Context(), genSafe)
+		if err != nil || rb == nil {
+			t.Fatalf("safe hostname generation with RemoteAddr failed: %v", err)
+		}
+		rb()
 	})
 }

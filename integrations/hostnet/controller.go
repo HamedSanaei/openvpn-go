@@ -15,11 +15,12 @@ import (
 )
 
 var (
-	ErrPolicy  = errors.New("host network settings exceed lease policy")
-	ErrPending = errors.New("host network lease requires cleanup")
-	ErrJournal = errors.New("host network journal unavailable")
-	ErrApply   = errors.New("host network setup failed")
-	ErrCleanup = errors.New("host network cleanup failed")
+	ErrPolicy        = errors.New("host network settings exceed lease policy")
+	ErrPending       = errors.New("host network lease requires cleanup")
+	ErrJournal       = errors.New("host network journal unavailable")
+	ErrApply         = errors.New("host network setup failed")
+	ErrCleanup       = errors.New("host network cleanup failed")
+	ErrScopeConflict = errors.New("host network routing table or rule priority is already in use")
 )
 
 type setupCleanupError struct{ error }
@@ -49,7 +50,9 @@ type Policy struct {
 	// narrowly scoped destination policy rules selecting Table.
 	ManagePolicyRules bool
 	// RulePriority optionally sets the policy rule priority in 1000..30000 when
-	// ManagePolicyRules is true. Zero derives a deterministic priority from Table.
+	// ManagePolicyRules is true. Zero uses Table directly (injective mapping
+	// requiring Table in 1000..30000); tables above 30000 must set RulePriority
+	// explicitly so distinct tables never collide modulo a smaller range.
 	RulePriority uint32
 }
 
@@ -104,6 +107,9 @@ func New(policy Policy, backend Backend, journal Journal) (*Controller, error) {
 	if policy.RulePriority != 0 && !validRulePriority(policy.RulePriority) {
 		return nil, ErrPolicy
 	}
+	if policy.ManagePolicyRules && !validRulePriority(policy.effectiveRulePriority()) {
+		return nil, ErrPolicy
+	}
 	if validator, ok := backend.(interface{ acceptsPolicy(Policy) bool }); ok && !validator.acceptsPolicy(policy) {
 		return nil, ErrPolicy
 	}
@@ -156,14 +162,29 @@ func (c *Controller) Configure(ctx context.Context, gen client.TunnelGeneration)
 		return nil, err
 	}
 	var endpointAddr netip.Addr
-	if rawHost := strings.TrimSpace(gen.Endpoint.Host); rawHost != "" {
-		if parsed, err := netip.ParseAddr(rawHost); err == nil && parsed.IsValid() && parsed.Zone() == "" {
+	if gen.RemoteAddr.IsValid() && !gen.RemoteAddr.Is4In6() && gen.RemoteAddr.Zone() == "" {
+		endpointAddr = gen.RemoteAddr.Unmap()
+	}
+	endpointHost := strings.TrimSpace(gen.Endpoint.Host)
+	if !endpointAddr.IsValid() && endpointHost != "" {
+		if parsed, err := netip.ParseAddr(endpointHost); err == nil && parsed.IsValid() && parsed.Zone() == "" {
 			endpointAddr = parsed.Unmap()
 		}
 	}
-	plan, err := c.policy.planWithEndpoint(gen.Control.Tunnel, endpointAddr)
+	plan, err := c.policy.planWithEndpoint(gen.Control.Tunnel, endpointAddr, endpointHost)
 	if err != nil {
 		return nil, err
+	}
+	if prechecker, ok := c.backend.(interface{ precheck(context.Context, Plan) error }); ok {
+		preCtx, stopPre := context.WithTimeout(ctx, 5*time.Second)
+		preErr := prechecker.precheck(preCtx, plan)
+		stopPre()
+		if preErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, preErr
+		}
 	}
 	if err := c.journal.Save(plan); err != nil {
 		c.cleanup, c.intentOnly = ErrJournal, true
@@ -178,7 +199,11 @@ func (c *Controller) Configure(ctx context.Context, gen client.TunnelGeneration)
 		c.rollback()
 		cause := ctx.Err()
 		if cause == nil {
-			cause = ErrApply
+			if errors.Is(err, ErrScopeConflict) {
+				cause = errors.Join(ErrApply, ErrScopeConflict)
+			} else {
+				cause = ErrApply
+			}
 		}
 		if c.cleanup != nil {
 			cause = errors.Join(cause, setupCleanupError{c.cleanup})
@@ -266,14 +291,28 @@ func (p Policy) effectiveRulePriority() uint32 {
 	if p.RulePriority != 0 {
 		return p.RulePriority
 	}
-	return 10000 + (p.Table % 10000)
+	return p.Table
+}
+
+// EffectiveRulePriority returns the policy rule priority selected for Policy
+// when ManagePolicyRules is enabled (injectively Table in 1000..30000 unless
+// RulePriority is explicitly configured). Returns 0 when invalid or unmanaged.
+func (p Policy) EffectiveRulePriority() uint32 {
+	if !p.ManagePolicyRules {
+		return 0
+	}
+	prio := p.effectiveRulePriority()
+	if !validRulePriority(prio) {
+		return 0
+	}
+	return prio
 }
 
 func (p Policy) plan(cfg tunnel.Configuration) (Plan, error) {
-	return p.planWithEndpoint(cfg, netip.Addr{})
+	return p.planWithEndpoint(cfg, netip.Addr{}, "")
 }
 
-func (p Policy) planWithEndpoint(cfg tunnel.Configuration, endpointAddr netip.Addr) (Plan, error) {
+func (p Policy) planWithEndpoint(cfg tunnel.Configuration, endpointAddr netip.Addr, endpointHost string) (Plan, error) {
 	// Applying only the enclosing route could capture an excluded destination.
 	if len(cfg.ExcludedRoutes()) != 0 || cfg.BlockOutsideDNS || cfg.Redirect != (tunnel.Redirect{}) {
 		return Plan{}, ErrPolicy
@@ -358,6 +397,12 @@ func (p Policy) planWithEndpoint(cfg tunnel.Configuration, endpointAddr netip.Ad
 	}
 
 	if p.ManagePolicyRules && len(plan.Routes) > 0 {
+		// Fail closed if a hostname endpoint is active and its resolved socket
+		// IP could not be identified, so proposed tunnel routes can never
+		// silently capture an unknown outer transport peer.
+		if endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
+			return Plan{}, ErrPolicy
+		}
 		prio := p.effectiveRulePriority()
 		plan.Rules = make([]PolicyRule, 0, len(plan.Routes))
 		for _, route := range plan.Routes {

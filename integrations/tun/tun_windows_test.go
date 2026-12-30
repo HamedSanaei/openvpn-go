@@ -216,16 +216,77 @@ func TestWindowsDevicePacketContractAndCancellation(t *testing.T) {
 	}
 }
 
+func TestWintunAdapterLockExclusivityAndPreExistingRejection(t *testing.T) {
+	lock1, err := acquireWintunAdapterLock("ovpnlock0")
+	if err != nil {
+		t.Fatalf("acquire lock1: %v", err)
+	}
+	// Second concurrent owner for same adapter name (case-insensitive) must fail closed.
+	if lock2, err := acquireWintunAdapterLock("OVPNLOCK0"); !errors.Is(err, ErrAdapterBusy) {
+		if lock2 != nil {
+			_ = lock2.Close()
+		}
+		t.Fatalf("concurrent same-name lock = %v, want ErrAdapterBusy", err)
+	}
+	// Distinct adapter name can coexist.
+	lockOther, err := acquireWintunAdapterLock("ovpnlock1")
+	if err != nil {
+		_ = lock1.Close()
+		t.Fatalf("acquire distinct lock: %v", err)
+	}
+	if err := lockOther.Close(); err != nil {
+		_ = lock1.Close()
+		t.Fatalf("close lockOther: %v", err)
+	}
+	// After release, the original adapter name can be cleanly re-acquired.
+	if err := lock1.Close(); err != nil {
+		t.Fatalf("close lock1: %v", err)
+	}
+	lockReacquired, err := acquireWintunAdapterLock("ovpnlock0")
+	if err != nil {
+		t.Fatalf("reacquire after close: %v", err)
+	}
+	if err := lockReacquired.Close(); err != nil {
+		t.Fatalf("close lockReacquired: %v", err)
+	}
+
+	// Pre-existing adapter detection must close the probe handle and fail closed.
+	var closedHandle uintptr
+	err = ensureFreshAdapter(
+		"ovpnexist0",
+		func() uintptr { return 0xdeadbeef },
+		func(h uintptr) { closedHandle = h },
+	)
+	if !errors.Is(err, ErrAdapterBusy) || closedHandle != 0xdeadbeef {
+		t.Fatalf("pre-existing adapter probe = (%v, closed=%#x), want ErrAdapterBusy and handle closed", err, closedHandle)
+	}
+	if err := ensureFreshAdapter("ovpnfresh0", func() uintptr { return 0 }, func(uintptr) {
+		t.Fatal("unexpected close on absent adapter")
+	}); err != nil {
+		t.Fatalf("absent adapter probe failed: %v", err)
+	}
+}
+
 func TestWindowsLiveWintunAdapter(t *testing.T) {
 	if os.Getenv("OPENVPN_WINTUN_TEST") != "1" {
 		t.Skip("requires Administrator privileges and a pinned official wintun.dll (set OPENVPN_WINTUN_TEST=1)")
 	}
-	dev, err := Open(Config{Name: "ovpntest0", MTU: 1500, WintunDLL: os.Getenv("OPENVPN_WINTUN_DLL")})
-	if err != nil {
-		t.Fatalf("Open live Wintun adapter: %v", err)
-	}
-	defer dev.Close()
-	if dev.LUID() == 0 {
-		t.Fatal("expected nonzero interface LUID")
+	// Exercise repeated Open/Close on the same adapter name and verify the
+	// nonpersistent Wintun 0.14.1 adapter is removed after Close.
+	for i := range 2 {
+		dev, err := Open(Config{Name: "ovpntest0", MTU: 1500, WintunDLL: os.Getenv("OPENVPN_WINTUN_DLL")})
+		if err != nil {
+			t.Fatalf("iteration %d Open live Wintun adapter: %v", i, err)
+		}
+		t.Cleanup(func() { _ = dev.Close() })
+		if dev.LUID() == 0 {
+			t.Fatalf("iteration %d expected nonzero interface LUID", i)
+		}
+		if err := dev.Close(); err != nil {
+			t.Fatalf("iteration %d Close live Wintun adapter: %v", i, err)
+		}
+		if iface, err := net.InterfaceByName("ovpntest0"); err == nil {
+			t.Fatalf("iteration %d Wintun adapter %q still present after Close: %+v", i, iface.Name, iface)
+		}
 	}
 }

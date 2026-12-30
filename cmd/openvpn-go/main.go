@@ -11,7 +11,9 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"slices"
+	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,9 +34,11 @@ const (
 )
 
 type runtimeHooks struct {
-	openTUN        func(tun.Config) (tunnel.PacketConn, string, error)
-	newHostBackend func(link string, table uint32, enableDNS bool) (hostnet.Backend, error)
-	setLinkUp      func(ctx context.Context, link string, mtu int) (func(), error)
+	openTUN              func(tun.Config) (tunnel.PacketConn, string, error)
+	newHostBackend       func(link string, table uint32, enableDNS bool) (hostnet.Backend, error)
+	setLinkUp            func(ctx context.Context, link string, mtu int) (func(), error)
+	applyServerInterface func(ctx context.Context, plan hostnet.Plan, mtu int) error
+	clearServerInterface func(ctx context.Context, plan hostnet.Plan) error
 }
 
 func defaultHooks() runtimeHooks {
@@ -46,8 +50,10 @@ func defaultHooks() runtimeHooks {
 			}
 			return dev, dev.Name(), nil
 		},
-		newHostBackend: newPlatformHostBackend,
-		setLinkUp:      setInterfaceLinkUp,
+		newHostBackend:       newPlatformHostBackend,
+		setLinkUp:            setInterfaceLinkUp,
+		applyServerInterface: applyPlatformServerInterface,
+		clearServerInterface: clearPlatformServerInterface,
 	}
 }
 
@@ -91,6 +97,12 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if hooks.setLinkUp == nil {
 		hooks.setLinkUp = setInterfaceLinkUp
+	}
+	if hooks.applyServerInterface == nil {
+		hooks.applyServerInterface = applyPlatformServerInterface
+	}
+	if hooks.clearServerInterface == nil {
+		hooks.clearServerInterface = clearPlatformServerInterface
 	}
 	if len(args) == 0 {
 		fmt.Fprint(stderr, rootUsage)
@@ -571,46 +583,38 @@ func parseStringCSV(raw string) []string {
 	return out
 }
 
-func collectExcludedEndpointAddrs(ctx context.Context, endpoints []client.Endpoint) []netip.Addr {
-	var out []netip.Addr
-	add := func(addr netip.Addr) {
-		addr = addr.Unmap()
-		if !addr.IsValid() || addr.Is4In6() || addr.Zone() != "" || len(out) >= 64 {
-			return
-		}
-		if !slices.Contains(out, addr) {
-			out = append(out, addr)
-		}
+func parseEnvUint(name string) (uint, bool, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return 0, false, nil
 	}
-	for _, ep := range endpoints {
-		host := strings.TrimSpace(ep.Host)
-		if host == "" {
-			continue
-		}
-		if addr, err := netip.ParseAddr(host); err == nil {
-			add(addr)
-			continue
-		}
-		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
-		cancel()
-		if err == nil {
-			for _, addr := range addrs {
-				add(addr)
-			}
-		}
+	val, err := strconv.ParseUint(raw, 10, 32)
+	if err != nil {
+		return 0, true, fmt.Errorf("invalid %s=%q", name, raw)
 	}
-	return out
+	return uint(val), true, nil
 }
 
 func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, hooks runtimeHooks) int {
+	envTable, hasEnvTable, envTableErr := parseEnvUint("OPENVPN_GO_ROUTE_TABLE")
+	defaultTable := uint(1050)
+	if hasEnvTable && envTableErr == nil {
+		defaultTable = envTable
+	}
+	envPrio, hasEnvPrio, envPrioErr := parseEnvUint("OPENVPN_GO_RULE_PRIORITY")
+	defaultPrio := uint(0)
+	if hasEnvPrio && envPrioErr == nil {
+		defaultPrio = envPrio
+	}
+
 	fs := flag.NewFlagSet("openvpn-go client run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "path to client .ovpn profile")
 	tunName := fs.String("tun", "ovpn0", "fresh nonpersistent Layer-3 TUN interface name")
 	mtu := fs.Int("mtu", tun.DefaultMTU, "TUN adapter packet ceiling")
 	mode := fs.String("mode", "managed", "host network mode: managed (transactional IP/route/DNS) or manual (TUN device only)")
-	table := fs.Uint("table", 1050, "dedicated host routing table / scope ID (1000..2147483647) for managed mode")
+	table := fs.Uint("table", defaultTable, "dedicated host routing table / scope ID (1000..30000 default; >30000 requires --rule-priority; default $OPENVPN_GO_ROUTE_TABLE or 1050)")
+	rulePriority := fs.Uint("rule-priority", defaultPrio, "explicit Linux policy rule priority (1000..30000; 0 uses --table injectively; default $OPENVPN_GO_RULE_PRIORITY)")
 	addrAllowRaw := fs.String("address-allow", "", "comma-separated CIDR allowlist for assigned tunnel IPs (default RFC1918/CGNAT/ULA)")
 	routeAllowRaw := fs.String("route-allow", "", "comma-separated CIDR allowlist for pushed on-link routes (empty ignores pushed routes)")
 	dnsAllowRaw := fs.String("dns-allow", "", "comma-separated allowlist for pushed DNS server IPs (requires --dns-domain)")
@@ -622,7 +626,7 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	var pf profileFlags
 	bindProfileFlags(fs, &pf, true)
 
-	usage := "Usage: openvpn-go client run --config client.ovpn [--credentials-file FILE] [--tun NAME] [--mtu N] [--mode managed|manual] [options]\n"
+	usage := "Usage: openvpn-go client run --config client.ovpn [--credentials-file FILE] [--tun NAME] [--mtu N] [--mode managed|manual] [--table N] [--rule-priority N] [options]\n"
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
@@ -634,6 +638,24 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	if fs.NArg() != 0 || *configPath == "" {
 		fmt.Fprintf(stderr, "openvpn-go client run: --config is required\n%s", usage)
 		return exitUsage
+	}
+	tableFlagSet := false
+	prioFlagSet := false
+	fs.Visit(func(fl *flag.Flag) {
+		switch fl.Name {
+		case "table":
+			tableFlagSet = true
+		case "rule-priority":
+			prioFlagSet = true
+		}
+	})
+	if !tableFlagSet && envTableErr != nil {
+		fmt.Fprintln(stderr, "openvpn-go client run:", envTableErr)
+		return exitConfig
+	}
+	if !prioFlagSet && envPrioErr != nil {
+		fmt.Fprintln(stderr, "openvpn-go client run:", envPrioErr)
+		return exitConfig
 	}
 	netMode := strings.ToLower(strings.TrimSpace(*mode))
 	if netMode != "managed" && netMode != "manual" {
@@ -648,9 +670,23 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		fmt.Fprintf(stderr, "openvpn-go client run: invalid --mtu %d\n", *mtu)
 		return exitConfig
 	}
-	if netMode == "managed" && (*table < 1000 || *table > 2147483647) {
-		fmt.Fprintf(stderr, "openvpn-go client run: --table must be in range 1000..2147483647\n")
-		return exitConfig
+	if netMode == "managed" {
+		if runtime.GOOS == "linux" && *useService && !tableFlagSet && !hasEnvTable {
+			fmt.Fprintln(stderr, "openvpn-go client run: managed Linux --service mode requires an explicit unique --table or OPENVPN_GO_ROUTE_TABLE (1000..30000) per instance")
+			return exitConfig
+		}
+		if *table < 1000 || *table > 2147483647 {
+			fmt.Fprintf(stderr, "openvpn-go client run: --table must be in range 1000..2147483647\n")
+			return exitConfig
+		}
+		if *rulePriority != 0 && (*rulePriority < 1000 || *rulePriority > 30000) {
+			fmt.Fprintf(stderr, "openvpn-go client run: --rule-priority must be in range 1000..30000\n")
+			return exitConfig
+		}
+		if *rulePriority == 0 && *table > 30000 {
+			fmt.Fprintf(stderr, "openvpn-go client run: --table %d exceeds 30000; pass an explicit unique --rule-priority in 1000..30000\n", *table)
+			return exitConfig
+		}
 	}
 
 	addrAllow, err := parsePrefixCSV(*addrAllowRaw)
@@ -719,6 +755,29 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	}
 
 	runErr := runWithServiceLifecycle(ctx, *useService, *serviceName, stderr, func(runCtx context.Context) error {
+		var scopeRelease func()
+		var jDir string
+		if netMode == "managed" {
+			jDir = *journalDir
+			if jDir == "" {
+				var dirErr error
+				jDir, dirErr = defaultPlatformJournalDir(*tunName)
+				if dirErr != nil {
+					return fmt.Errorf("resolve hostnet journal path: %w", dirErr)
+				}
+			}
+			effPrio := uint32(*rulePriority)
+			if effPrio == 0 {
+				effPrio = uint32(*table)
+			}
+			scopeLock, lockErr := reservePlatformScope(filepath.Join(filepath.Dir(jDir), "scopes"), uint32(*table), effPrio)
+			if lockErr != nil {
+				return fmt.Errorf("reserve hostnet routing table %d / priority %d: %w", *table, effPrio, lockErr)
+			}
+			scopeRelease = func() { _ = scopeLock.Close() }
+			defer scopeRelease()
+		}
+
 		dev, devName, err := hooks.openTUN(tun.Config{
 			Name:      *tunName,
 			MTU:       *mtu,
@@ -746,13 +805,6 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			return c.Run(runCtx, dev)
 		}
 
-		jDir := *journalDir
-		if jDir == "" {
-			jDir, err = defaultPlatformJournalDir(devName)
-			if err != nil {
-				return fmt.Errorf("resolve hostnet journal path: %w", err)
-			}
-		}
 		journal, err := openPlatformJournal(jDir)
 		if err != nil {
 			return fmt.Errorf("open hostnet journal: %w", err)
@@ -767,11 +819,11 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		policy := hostnet.Policy{
 			Link:              devName,
 			Table:             uint32(*table),
+			RulePriority:      uint32(*rulePriority),
 			AddressAllow:      addrAllow,
 			RouteAllow:        routeAllow,
 			DNSServers:        dnsAllow,
 			DNSDomains:        dnsDomains,
-			ExcludeEndpoints:  collectExcludedEndpointAddrs(runCtx, cfg.Endpoints),
 			ManagePolicyRules: true,
 		}
 		ctrl, err := hostnet.New(policy, backend, journal)
@@ -948,14 +1000,76 @@ func dryValidateServer(parsed parsedServerConfig) error {
 	return srv.Close()
 }
 
+func configureServerInterfaceWithJournal(
+	ctx context.Context,
+	journal hostnet.Journal,
+	plan hostnet.Plan,
+	mtu int,
+	applyFn func(context.Context, hostnet.Plan, int) error,
+	clearFn func(context.Context, hostnet.Plan) error,
+) (func() error, error) {
+	if journal == nil || applyFn == nil || clearFn == nil {
+		return nil, errors.New("server interface lease dependencies unavailable")
+	}
+	// Recover any stale gateway addresses left behind by a prior crash on this
+	// uniquely owned OpenVPN-Go adapter before applying fresh settings.
+	prev, err := journal.Load()
+	if err != nil {
+		return nil, fmt.Errorf("load server interface journal: %w", err)
+	}
+	if prev != nil {
+		if prev.Link != plan.Link {
+			return nil, fmt.Errorf("server interface journal belongs to link %q, refusing to reconcile %q", prev.Link, plan.Link)
+		}
+		recCtx, cancelRec := context.WithTimeout(ctx, 5*time.Second)
+		recErr := clearFn(recCtx, *prev)
+		cancelRec()
+		if recErr != nil {
+			return nil, fmt.Errorf("recover stale server interface lease on %q: %w", prev.Link, recErr)
+		}
+		if err := journal.Delete(); err != nil {
+			return nil, fmt.Errorf("clear recovered server interface journal: %w", err)
+		}
+	}
+
+	if err := journal.Save(plan); err != nil {
+		return nil, fmt.Errorf("persist server interface journal: %w", err)
+	}
+	if err := applyFn(ctx, plan, mtu); err != nil {
+		rbCtx, cancelRB := context.WithTimeout(context.Background(), 5*time.Second)
+		clearErr := clearFn(rbCtx, plan)
+		cancelRB()
+		if clearErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("rollback server interface %q: %w", plan.Link, clearErr))
+		}
+		if delErr := journal.Delete(); delErr != nil {
+			return nil, errors.Join(err, fmt.Errorf("clear server interface journal: %w", delErr))
+		}
+		return nil, err
+	}
+
+	return func() error {
+		downCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if clearErr := clearFn(downCtx, plan); clearErr != nil {
+			return fmt.Errorf("cleanup server interface %q: %w", plan.Link, clearErr)
+		}
+		if delErr := journal.Delete(); delErr != nil {
+			return fmt.Errorf("delete server interface journal: %w", delErr)
+		}
+		return nil
+	}, nil
+}
+
 func runServerRun(ctx context.Context, args []string, stdout, stderr io.Writer, hooks runtimeHooks) int {
 	fs := flag.NewFlagSet("openvpn-go server run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "path to server.json configuration file")
+	journalDir := fs.String("journal-dir", "", "private directory for server interface crash-recovery journal")
 	wintunDLL := fs.String("wintun-dll", "", "explicit absolute path to verified official wintun.dll on Windows")
 	useService := fs.Bool("service", false, "run under native OS service lifecycle (Windows SCM / non-interactive)")
 	serviceName := fs.String("service-name", "openvpn-go-server", "Windows SCM service name when running with --service")
-	usage := "Usage: openvpn-go server run --config server.json [--wintun-dll PATH] [--service] [--service-name NAME]\n"
+	usage := "Usage: openvpn-go server run --config server.json [--journal-dir DIR] [--wintun-dll PATH] [--service] [--service-name NAME]\n"
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
@@ -1012,11 +1126,43 @@ func runServerRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			return fmt.Errorf("open TUN %q: %w", parsed.TunName, err)
 		}
 
-		rollbackIface := func() {}
+		rollbackIface := func() error { return nil }
+		var srvJournalCloser func() error
 		if parsed.ConfigureInterface {
-			rb, cfgErr := configureServerInterface(runCtx, devName, parsed.TunnelMTU,
-				parsed.ServerConfig.Gateway, parsed.ServerConfig.GatewayIPv6)
+			sjDir := *journalDir
+			if sjDir == "" {
+				sjDir, err = defaultPlatformJournalDir("server-" + devName)
+				if err != nil {
+					_ = srv.Close()
+					_ = dev.Close()
+					return fmt.Errorf("resolve server journal path: %w", err)
+				}
+			}
+			sj, jErr := openPlatformJournal(sjDir)
+			if jErr != nil {
+				_ = srv.Close()
+				_ = dev.Close()
+				return fmt.Errorf("open server interface journal: %w", jErr)
+			}
+			srvJournalCloser = sj.Close
+
+			var addrs []netip.Prefix
+			for _, pfx := range []netip.Prefix{parsed.ServerConfig.Gateway, parsed.ServerConfig.GatewayIPv6} {
+				if pfx.IsValid() {
+					addrs = append(addrs, pfx)
+				}
+			}
+			plan := hostnet.Plan{
+				Link:      devName,
+				Table:     1050,
+				Addresses: addrs,
+			}
+			rb, cfgErr := configureServerInterfaceWithJournal(
+				runCtx, sj, plan, parsed.TunnelMTU,
+				hooks.applyServerInterface, hooks.clearServerInterface,
+			)
 			if cfgErr != nil {
+				_ = sj.Close()
 				_ = srv.Close()
 				_ = dev.Close()
 				return cfgErr
@@ -1028,7 +1174,11 @@ func runServerRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			parsed.Listen, parsed.Network, devName, parsed.TunnelMTU)
 		startErr := srv.Start(runCtx, dev)
 		closeErr := srv.Close()
-		rollbackIface()
+		rbErr := rollbackIface()
+		var jCloseErr error
+		if srvJournalCloser != nil {
+			jCloseErr = srvJournalCloser()
+		}
 		devErr := dev.Close()
 
 		var errs []error
@@ -1037,6 +1187,12 @@ func runServerRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		}
 		if closeErr != nil {
 			errs = append(errs, closeErr)
+		}
+		if rbErr != nil {
+			errs = append(errs, rbErr)
+		}
+		if jCloseErr != nil {
+			errs = append(errs, jCloseErr)
 		}
 		if devErr != nil {
 			errs = append(errs, fmt.Errorf("close TUN: %w", devErr))

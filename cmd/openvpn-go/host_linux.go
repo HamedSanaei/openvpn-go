@@ -120,6 +120,10 @@ func openPlatformJournal(dir string) (*hostnet.FileJournal, error) {
 	return hostnet.OpenJournal(dir)
 }
 
+func reservePlatformScope(dir string, table, priority uint32) (*hostnet.ScopeLock, error) {
+	return hostnet.ReserveScope(dir, table, priority)
+}
+
 func setInterfaceLinkUp(ctx context.Context, link string, mtu int) (func(), error) {
 	if err := exec.CommandContext(ctx, linuxIPCommand, "link", "set", "dev", link, "mtu", strconv.Itoa(mtu), "up").Run(); err != nil {
 		return nil, fmt.Errorf("bring up TUN %q with MTU %d: %w", link, mtu, err)
@@ -131,38 +135,43 @@ func setInterfaceLinkUp(ctx context.Context, link string, mtu int) (func(), erro
 	}, nil
 }
 
-func configureServerInterface(ctx context.Context, link string, mtu int, gw4, gw6 netip.Prefix) (func(), error) {
-	var applied []netip.Prefix
-	rollback := func() {
-		downCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for i := len(applied) - 1; i >= 0; i-- {
-			addr := applied[i]
-			fam := "-4"
-			if addr.Addr().Is6() {
-				fam = "-6"
-			}
-			_ = exec.CommandContext(downCtx, linuxIPCommand, fam, "address", "del", addr.String(), "dev", link).Run()
-		}
-		_ = exec.CommandContext(downCtx, linuxIPCommand, "link", "set", "dev", link, "down").Run()
+func applyPlatformServerInterface(ctx context.Context, plan hostnet.Plan, mtu int) error {
+	if err := exec.CommandContext(ctx, linuxIPCommand, "link", "set", "dev", plan.Link, "mtu", strconv.Itoa(mtu), "up").Run(); err != nil {
+		return fmt.Errorf("set TUN %q up: %w", plan.Link, err)
 	}
-
-	if err := exec.CommandContext(ctx, linuxIPCommand, "link", "set", "dev", link, "mtu", strconv.Itoa(mtu), "up").Run(); err != nil {
-		return nil, fmt.Errorf("set TUN %q up: %w", link, err)
-	}
-	for _, prefix := range []netip.Prefix{gw4, gw6} {
+	for _, prefix := range plan.Addresses {
 		if !prefix.IsValid() {
 			continue
 		}
-		args := []string{"-4", "address", "add", prefix.String(), "dev", link}
+		args := []string{"-4", "address", "add", prefix.String(), "dev", plan.Link}
 		if prefix.Addr().Is6() {
-			args = []string{"-6", "address", "add", prefix.String(), "dev", link, "nodad"}
+			args = []string{"-6", "address", "add", prefix.String(), "dev", plan.Link, "nodad"}
 		}
 		if err := exec.CommandContext(ctx, linuxIPCommand, args...).Run(); err != nil {
-			rollback()
-			return nil, fmt.Errorf("assign gateway %s on %q: %w", prefix, link, err)
+			return fmt.Errorf("assign gateway %s on %q: %w", prefix, plan.Link, err)
 		}
-		applied = append(applied, prefix)
 	}
-	return rollback, nil
+	return nil
+}
+
+func clearPlatformServerInterface(ctx context.Context, plan hostnet.Plan) error {
+	var firstErr error
+	for i := len(plan.Addresses) - 1; i >= 0; i-- {
+		addr := plan.Addresses[i]
+		if !addr.IsValid() {
+			continue
+		}
+		fam := "-4"
+		if addr.Addr().Is6() {
+			fam = "-6"
+		}
+		host := netip.PrefixFrom(addr.Addr(), addr.Addr().BitLen())
+		if err := exec.CommandContext(ctx, linuxIPCommand, fam, "address", "flush", "dev", plan.Link, "to", host.String()).Run(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := exec.CommandContext(ctx, linuxIPCommand, "link", "set", "dev", plan.Link, "down").Run(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }
