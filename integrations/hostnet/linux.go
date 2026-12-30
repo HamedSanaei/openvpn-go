@@ -16,19 +16,26 @@ const ipCommand = "/usr/sbin/ip"
 const resolvedCommand = "/usr/bin/resolvectl"
 const routeProtocol = "222"
 
+type linuxCommandRunner func(ctx context.Context, path string, args ...string) (stdout, stderr []byte, exitCode int, err error)
+
 type linuxBackend struct {
 	link     string
 	table    uint32
 	resolved bool
+	runCmd   linuxCommandRunner
 }
 
 // LinuxBackend manages an exclusively provisioned link and routing table
 // using iproute2. resolved enables explicitly allowlisted per-link DNS.
 func LinuxBackend(link string, table uint32, resolved bool) (Backend, error) {
-	if !validScope(link, table) {
+	return newLinuxBackend(link, table, resolved, defaultLinuxCommand)
+}
+
+func newLinuxBackend(link string, table uint32, resolved bool, run linuxCommandRunner) (Backend, error) {
+	if !validScope(link, table) || run == nil {
 		return nil, ErrPolicy
 	}
-	return linuxBackend{link: link, table: table, resolved: resolved}, nil
+	return linuxBackend{link: link, table: table, resolved: resolved, runCmd: run}, nil
 }
 
 func (b linuxBackend) acceptsPolicy(policy Policy) bool {
@@ -37,11 +44,23 @@ func (b linuxBackend) acceptsPolicy(policy Policy) bool {
 }
 
 func (b linuxBackend) authorized(plan Plan) bool {
+	pol := Policy{
+		Link:              b.link,
+		Table:             b.table,
+		AddressAllow:      []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
+		RouteAllow:        []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
+		DNSServers:        plan.DNSServers,
+		DNSDomains:        plan.DNSDomains,
+		ManagePolicyRules: len(plan.Rules) > 0,
+	}
+	if len(plan.Rules) > 0 {
+		if !validRulePriority(plan.Rules[0].Priority) {
+			return false
+		}
+		pol.RulePriority = plan.Rules[0].Priority
+	}
 	return (b.resolved || len(plan.DNSServers) == 0) &&
-		(Policy{Link: b.link, Table: b.table,
-			AddressAllow: []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
-			RouteAllow:   []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
-			DNSServers:   plan.DNSServers, DNSDomains: plan.DNSDomains}).authorizes(plan) &&
+		pol.authorizes(plan) &&
 		validDNS(plan)
 }
 
@@ -63,17 +82,23 @@ func (b linuxBackend) Apply(ctx context.Context, plan Plan) error {
 	if !b.authorized(plan) {
 		return ErrPolicy
 	}
+	tableStr := strconv.FormatUint(uint64(b.table), 10)
 	for _, address := range plan.Addresses {
 		args := []string{family(address), "address", "add", address.String(), "dev", b.link, "noprefixroute"}
 		if address.Addr().Is6() {
 			args = append(args, "nodad")
 		}
-		if err := command(ctx, ipCommand, args...); err != nil {
+		if err := b.exec(ctx, ipCommand, args...); err != nil {
 			return ErrApply
 		}
 	}
 	for _, route := range plan.Routes {
-		if err := command(ctx, ipCommand, family(route), "route", "add", route.String(), "dev", b.link, "table", strconv.FormatUint(uint64(b.table), 10), "proto", routeProtocol); err != nil {
+		if err := b.exec(ctx, ipCommand, family(route), "route", "add", route.String(), "dev", b.link, "table", tableStr, "proto", routeProtocol); err != nil {
+			return ErrApply
+		}
+	}
+	for _, rule := range plan.Rules {
+		if err := b.exec(ctx, ipCommand, family(rule.Prefix), "rule", "add", "to", rule.Prefix.String(), "lookup", tableStr, "pref", strconv.FormatUint(uint64(rule.Priority), 10)); err != nil {
 			return ErrApply
 		}
 	}
@@ -89,7 +114,7 @@ func (b linuxBackend) Apply(ctx context.Context, plan Plan) error {
 		servers = append(servers, server.String())
 	}
 	for _, args := range [][]string{{"default-route", b.link, "no"}, domains, servers} {
-		if err := command(ctx, resolvedCommand, args...); err != nil {
+		if err := b.exec(ctx, resolvedCommand, args...); err != nil {
 			return ErrApply
 		}
 	}
@@ -100,19 +125,26 @@ func (b linuxBackend) Clear(ctx context.Context, plan Plan) error {
 	if !b.authorized(plan) {
 		return ErrPolicy
 	}
+	tableStr := strconv.FormatUint(uint64(b.table), 10)
 	failed := false
-	if len(plan.DNSServers) != 0 && command(ctx, resolvedCommand, "revert", b.link) != nil {
+	if len(plan.DNSServers) != 0 && b.exec(ctx, resolvedCommand, "revert", b.link) != nil {
 		failed = true
 	}
+	for _, rule := range plan.Rules {
+		if err := b.exec(ctx, ipCommand, family(rule.Prefix), "rule", "del", "to", rule.Prefix.String(), "lookup", tableStr, "pref", strconv.FormatUint(uint64(rule.Priority), 10)); err != nil &&
+			!b.ruleAbsent(ctx, rule) {
+			failed = true
+		}
+	}
 	for _, route := range plan.Routes {
-		if err := command(ctx, ipCommand, family(route), "route", "del", route.String(), "dev", b.link, "table", strconv.FormatUint(uint64(b.table), 10), "proto", routeProtocol); err != nil &&
+		if err := b.exec(ctx, ipCommand, family(route), "route", "del", route.String(), "dev", b.link, "table", tableStr, "proto", routeProtocol); err != nil &&
 			!b.routeAbsent(ctx, route) {
 			failed = true
 		}
 	}
 	for _, address := range plan.Addresses {
 		host := netip.PrefixFrom(address.Addr(), address.Addr().BitLen())
-		if err := command(ctx, ipCommand, family(address), "address", "flush", "dev", b.link, "to", host.String()); err != nil {
+		if err := b.exec(ctx, ipCommand, family(address), "address", "flush", "dev", b.link, "to", host.String()); err != nil {
 			failed = true
 		}
 	}
@@ -122,37 +154,88 @@ func (b linuxBackend) Clear(ctx context.Context, plan Plan) error {
 	return nil
 }
 
+type ipRuleJSON struct {
+	Priority uint32 `json:"priority"`
+	Dst      string `json:"dst"`
+	DstLen   *int   `json:"dstlen"`
+	Table    string `json:"table"`
+}
+
+func (b linuxBackend) ruleAbsent(ctx context.Context, rule PolicyRule) bool {
+	out, _, _, err := b.runCmd(ctx, ipCommand, "-j", family(rule.Prefix), "rule", "show", "pref", strconv.FormatUint(uint64(rule.Priority), 10))
+	if err != nil {
+		return false
+	}
+	var entries []ipRuleJSON
+	if json.Unmarshal(out, &entries) != nil {
+		return false
+	}
+	wantTable := strconv.FormatUint(uint64(b.table), 10)
+	for _, e := range entries {
+		if e.Priority != rule.Priority || e.Table != wantTable || e.Dst == "" || e.Dst == "all" {
+			continue
+		}
+		addr, err := netip.ParseAddr(e.Dst)
+		if err != nil || !addr.IsValid() {
+			continue
+		}
+		bits := addr.BitLen()
+		if e.DstLen != nil {
+			bits = *e.DstLen
+		}
+		if netip.PrefixFrom(addr, bits).Masked() == rule.Prefix {
+			return false
+		}
+	}
+	return true
+}
+
 func (b linuxBackend) routeAbsent(ctx context.Context, route netip.Prefix) bool {
-	cmd := exec.CommandContext(ctx, ipCommand, "-j", family(route), "route", "show", "table",
+	out, stderr, exitCode, err := b.runCmd(ctx, ipCommand, "-j", family(route), "route", "show", "table",
 		strconv.FormatUint(uint64(b.table), 10), "exact", route.String(), "dev", b.link, "proto", routeProtocol)
-	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
-	var out, stderr bytes.Buffer
-	cmd.Stdout = &boundedOutput{out: &out}
-	cmd.Stderr = &boundedOutput{out: &stderr}
-	if err := cmd.Run(); err != nil {
+	if err != nil {
 		// iproute2 reports ENOENT on the dump of an unallocated table.
-		var exit *exec.ExitError
-		diagnostic := stderr.String()
-		return ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 2 &&
+		diagnostic := string(stderr)
+		return ctx.Err() == nil && exitCode == 2 &&
 			(diagnostic == "Error: ipv4: FIB table does not exist.\nDump terminated\n" ||
 				diagnostic == "Error: ipv6: FIB table does not exist.\nDump terminated\n" ||
 				diagnostic == "RTNETLINK answers: No such file or directory\nDump terminated\n")
 	}
 	var entries []json.RawMessage
-	return json.Unmarshal(out.Bytes(), &entries) == nil && len(entries) == 0
+	return json.Unmarshal(out, &entries) == nil && len(entries) == 0
 }
 
 type boundedOutput struct{ out *bytes.Buffer }
 
 func (w *boundedOutput) Write(p []byte) (int, error) {
-	if len(p) > 8192-w.out.Len() {
+	if len(p) > 32768-w.out.Len() {
 		return 0, errors.New("netlink response exceeds limit")
 	}
 	return w.out.Write(p)
 }
 
-func command(ctx context.Context, path string, args ...string) error {
-	return exec.CommandContext(ctx, path, args...).Run()
+func (b linuxBackend) exec(ctx context.Context, path string, args ...string) error {
+	_, _, _, err := b.runCmd(ctx, path, args...)
+	return err
+}
+
+func defaultLinuxCommand(ctx context.Context, path string, args ...string) ([]byte, []byte, int, error) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &boundedOutput{out: &stdout}
+	cmd.Stderr = &boundedOutput{out: &stderr}
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			exitCode = exit.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return stdout.Bytes(), stderr.Bytes(), exitCode, err
 }
 
 func family(prefix netip.Prefix) string {

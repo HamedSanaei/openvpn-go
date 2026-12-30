@@ -269,3 +269,154 @@ func TestJournalDurabilityBlocksAdmission(t *testing.T) {
 		rollback()
 	}
 }
+
+func TestManagedPolicyRulesPeerGatewayAndEndpointExclusion(t *testing.T) {
+	managedPolicy := func() Policy {
+		return Policy{
+			Link:              "testvpn",
+			Table:             1050,
+			AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.49.0.0/24"), netip.MustParsePrefix("fd00:49::/64")},
+			RouteAllow:        []netip.Prefix{netip.MustParsePrefix("10.9.0.0/16"), netip.MustParsePrefix("fd00:50::/48")},
+			ExcludeEndpoints:  []netip.Addr{netip.MustParseAddr("198.51.100.10"), netip.MustParseAddr("2001:db8::10")},
+			ManagePolicyRules: true,
+		}
+	}
+
+	t.Run("derives_minimal_dual_stack_gateway_peer_routes_and_rules", func(t *testing.T) {
+		cfg := tunnel.Configuration{
+			Topology:    tunnel.TopologySubnet,
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+			IPv6:        netip.MustParsePrefix("fd00:49::2/64"),
+			IPv6Peer:    netip.MustParseAddr("fd00:49::1"),
+			GatewayIPv6: netip.MustParseAddr("fd00:49::1"),
+		}
+		cfg = cfg.WithNetworkOptions([]tunnel.Route{
+			{Destination: netip.MustParsePrefix("10.9.0.0/24")},
+			{Destination: netip.MustParsePrefix("fd00:50::/48")},
+		}, tunnel.DNSConfig{})
+
+		plan, err := managedPolicy().plan(cfg)
+		if err != nil {
+			t.Fatalf("plan failed: %v", err)
+		}
+		wantRoutes := []netip.Prefix{
+			netip.MustParsePrefix("10.49.0.1/32"),
+			netip.MustParsePrefix("fd00:49::1/128"),
+			netip.MustParsePrefix("10.9.0.0/24"),
+			netip.MustParsePrefix("fd00:50::/48"),
+		}
+		if !slices.Equal(plan.Routes, wantRoutes) {
+			t.Fatalf("Routes = %v, want %v", plan.Routes, wantRoutes)
+		}
+		wantRules := []PolicyRule{
+			{Prefix: netip.MustParsePrefix("10.49.0.1/32"), Priority: 11050},
+			{Prefix: netip.MustParsePrefix("fd00:49::1/128"), Priority: 11050},
+			{Prefix: netip.MustParsePrefix("10.9.0.0/24"), Priority: 11050},
+			{Prefix: netip.MustParsePrefix("fd00:50::/48"), Priority: 11050},
+		}
+		if !slices.Equal(plan.Rules, wantRules) {
+			t.Fatalf("Rules = %v, want %v", plan.Rules, wantRules)
+		}
+	})
+
+	t.Run("p2p_peer_route_works_without_pushed_routes", func(t *testing.T) {
+		pol := managedPolicy()
+		pol.RouteAllow = nil
+		cfg := tunnel.Configuration{
+			Topology: tunnel.TopologyP2P,
+			IPv4:     netip.MustParsePrefix("10.49.0.2/32"),
+			IPv4Peer: netip.MustParseAddr("10.49.0.1"),
+		}
+		plan, err := pol.plan(cfg)
+		if err != nil {
+			t.Fatalf("p2p plan failed: %v", err)
+		}
+		if !slices.Equal(plan.Routes, []netip.Prefix{netip.MustParsePrefix("10.49.0.1/32")}) ||
+			!slices.Equal(plan.Rules, []PolicyRule{{Prefix: netip.MustParsePrefix("10.49.0.1/32"), Priority: 11050}}) {
+			t.Fatalf("unexpected p2p plan: routes=%v rules=%v", plan.Routes, plan.Rules)
+		}
+	})
+
+	t.Run("rejects_default_route_even_if_route_allow_broad", func(t *testing.T) {
+		pol := managedPolicy()
+		pol.RouteAllow = []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")}
+		for _, def := range []netip.Prefix{netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("::/0")} {
+			cfg := tunnel.Configuration{
+				IPv4: netip.MustParsePrefix("10.49.0.2/24"),
+				IPv6: netip.MustParsePrefix("fd00:49::2/64"),
+			}.WithNetworkOptions([]tunnel.Route{{Destination: def}}, tunnel.DNSConfig{})
+			if _, err := pol.plan(cfg); !errors.Is(err, ErrPolicy) {
+				t.Fatalf("default route %s should be rejected with ErrPolicy, got %v", def, err)
+			}
+		}
+	})
+
+	t.Run("rejects_pushed_route_capturing_physical_endpoint", func(t *testing.T) {
+		pol := managedPolicy()
+		pol.ExcludeEndpoints = []netip.Addr{netip.MustParseAddr("10.9.0.10")}
+		cfg := tunnel.Configuration{
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+		}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.9.0.0/24")}}, tunnel.DNSConfig{})
+		if _, err := pol.plan(cfg); !errors.Is(err, ErrPolicy) {
+			t.Fatalf("route overlapping ExcludeEndpoints should fail with ErrPolicy, got %v", err)
+		}
+	})
+
+	t.Run("rejects_route_capturing_generation_endpoint_host", func(t *testing.T) {
+		store := new(memoryJournal)
+		backend := &simulatedHost{journal: store}
+		c, err := New(managedPolicy(), backend, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := tunnel.Configuration{
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+		}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.9.0.0/24")}}, tunnel.DNSConfig{})
+		gen := client.TunnelGeneration{
+			Number:   1,
+			Endpoint: client.Endpoint{Host: "10.9.0.99", Port: 1194},
+			Control:  client.ControlInfo{Tunnel: cfg},
+		}
+		if rb, err := c.Configure(t.Context(), gen); !errors.Is(err, ErrPolicy) || rb != nil || store.pending != nil {
+			t.Fatalf("route capturing active Endpoint.Host was not rejected: rb=%v err=%v pending=%v", rb != nil, err, store.pending)
+		}
+	})
+
+	t.Run("rejects_unauthorized_gateway_and_pushed_route_inside_address_allow", func(t *testing.T) {
+		pol := managedPolicy()
+		pol.RouteAllow = nil
+		// Unauthorized gateway outside AddressAllow/RouteAllow must fail.
+		cfgBadGW := tunnel.Configuration{
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("203.0.113.1"),
+		}
+		if _, err := pol.plan(cfgBadGW); !errors.Is(err, ErrPolicy) {
+			t.Fatalf("unauthorized gateway should fail with ErrPolicy, got %v", err)
+		}
+		// Pushed route inside AddressAllow must still require explicit RouteAllow.
+		cfgUnallowedPush := tunnel.Configuration{
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+		}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.49.0.55/32")}}, tunnel.DNSConfig{})
+		if _, err := pol.plan(cfgUnallowedPush); !errors.Is(err, ErrPolicy) {
+			t.Fatalf("pushed route without RouteAllow should fail with ErrPolicy, got %v", err)
+		}
+	})
+
+	t.Run("rejects_invalid_rule_priority_and_unmanaged_rules", func(t *testing.T) {
+		pol := managedPolicy()
+		pol.RulePriority = 32766 // collides with Linux main table
+		if _, err := New(pol, &simulatedHost{}, new(memoryJournal)); !errors.Is(err, ErrPolicy) {
+			t.Fatalf("RulePriority=32766 should fail with ErrPolicy, got %v", err)
+		}
+		pol = managedPolicy()
+		pol.ManagePolicyRules = false
+		pol.RulePriority = 11050
+		if _, err := New(pol, &simulatedHost{}, new(memoryJournal)); !errors.Is(err, ErrPolicy) {
+			t.Fatalf("RulePriority without ManagePolicyRules should fail with ErrPolicy, got %v", err)
+		}
+	})
+}

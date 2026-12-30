@@ -62,15 +62,23 @@ func (b windowsBackend) acceptsPolicy(policy Policy) bool {
 }
 
 func (b windowsBackend) authorized(plan Plan) bool {
+	pol := Policy{
+		Link:              b.link,
+		Table:             b.table,
+		AddressAllow:      []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
+		RouteAllow:        []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
+		DNSServers:        plan.DNSServers,
+		DNSDomains:        plan.DNSDomains,
+		ManagePolicyRules: len(plan.Rules) > 0,
+	}
+	if len(plan.Rules) > 0 {
+		if !validRulePriority(plan.Rules[0].Priority) {
+			return false
+		}
+		pol.RulePriority = plan.Rules[0].Priority
+	}
 	return (b.dns || len(plan.DNSServers) == 0) &&
-		(Policy{
-			Link:         b.link,
-			Table:        b.table,
-			AddressAllow: []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
-			RouteAllow:   []netip.Prefix{netip.PrefixFrom(netip.IPv4Unspecified(), 0), netip.PrefixFrom(netip.IPv6Unspecified(), 0)},
-			DNSServers:   plan.DNSServers,
-			DNSDomains:   plan.DNSDomains,
-		}).authorizes(plan) && validWindowsDNS(plan)
+		pol.authorizes(plan) && validWindowsDNS(plan)
 }
 
 func validWindowsDNS(plan Plan) bool {

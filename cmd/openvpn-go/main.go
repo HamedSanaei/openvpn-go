@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/integrations/hostnet"
@@ -538,6 +540,38 @@ func parseStringCSV(raw string) []string {
 	return out
 }
 
+func collectExcludedEndpointAddrs(ctx context.Context, endpoints []client.Endpoint) []netip.Addr {
+	var out []netip.Addr
+	add := func(addr netip.Addr) {
+		addr = addr.Unmap()
+		if !addr.IsValid() || addr.Is4In6() || addr.Zone() != "" || len(out) >= 64 {
+			return
+		}
+		if !slices.Contains(out, addr) {
+			out = append(out, addr)
+		}
+	}
+	for _, ep := range endpoints {
+		host := strings.TrimSpace(ep.Host)
+		if host == "" {
+			continue
+		}
+		if addr, err := netip.ParseAddr(host); err == nil {
+			add(addr)
+			continue
+		}
+		lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		addrs, err := net.DefaultResolver.LookupNetIP(lookupCtx, "ip", host)
+		cancel()
+		if err == nil {
+			for _, addr := range addrs {
+				add(addr)
+			}
+		}
+	}
+	return out
+}
+
 func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, hooks runtimeHooks) int {
 	fs := flag.NewFlagSet("openvpn-go client run", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -625,11 +659,25 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		fmt.Fprintln(stderr, "warning:", w)
 	}
 	if netMode == "managed" {
-		if len(routeAllow) == 0 {
-			cfg.PushPolicy.Routes = tunnel.PushIgnore
+		if len(routeAllow) == 0 && !cfg.PushPolicy.RouteNoPull && cfg.PushPolicy.Routes == tunnel.PushAccept {
+			// Ignore pushed routes when --route-allow is empty while preserving
+			// route-gateway and route-ipv6-gateway metadata needed for tunnel
+			// peer/gateway reachability, and leaving redirect-gateway visible
+			// so hostnet rejects it fail-closed.
+			var filterErr error
+			cfg.PushPolicy, filterErr = cfg.PushPolicy.WithPullFilter(tunnel.PushIgnore, "route ")
+			if filterErr == nil {
+				cfg.PushPolicy, filterErr = cfg.PushPolicy.WithPullFilter(tunnel.PushIgnore, "route-ipv6 ")
+			}
+			if filterErr != nil {
+				fmt.Fprintln(stderr, "openvpn-go client run: configure route policy:", filterErr)
+				return exitConfig
+			}
 		}
 		if len(dnsAllow) == 0 {
 			cfg.PushPolicy.DNS = tunnel.PushIgnore
+		} else if !cfg.PushPolicy.RouteNoPull && cfg.PushPolicy.DNS == tunnel.PushAccept {
+			cfg.AdvertiseDNS = true
 		}
 	}
 
@@ -677,12 +725,14 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			return fmt.Errorf("create hostnet backend: %w", err)
 		}
 		policy := hostnet.Policy{
-			Link:         devName,
-			Table:        uint32(*table),
-			AddressAllow: addrAllow,
-			RouteAllow:   routeAllow,
-			DNSServers:   dnsAllow,
-			DNSDomains:   dnsDomains,
+			Link:              devName,
+			Table:             uint32(*table),
+			AddressAllow:      addrAllow,
+			RouteAllow:        routeAllow,
+			DNSServers:        dnsAllow,
+			DNSDomains:        dnsDomains,
+			ExcludeEndpoints:  collectExcludedEndpointAddrs(runCtx, cfg.Endpoints),
+			ManagePolicyRules: true,
 		}
 		ctrl, err := hostnet.New(policy, backend, journal)
 		if err != nil {
