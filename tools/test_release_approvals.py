@@ -1,6 +1,10 @@
 import copy
 import hashlib
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -10,9 +14,19 @@ from release_approvals import check_approvals
 
 COMMIT = "a" * 40
 MANIFEST = "b" * 64
+RELEASE_TAG = "v0.3.0"
 REVIEWERS = {"security": 101, "provenance": 102}
+TAG_POLICIES = {
+    "total_count": 1,
+    "branch_policies": [{"id": 1, "name": "v*", "type": "tag"}],
+}
 PROTECTED = {
     "name": "beta-release",
+    "can_admins_bypass": False,
+    "deployment_branch_policy": {
+        "protected_branches": False,
+        "custom_branch_policies": True,
+    },
     "protection_rules": [{
         "type": "required_reviewers",
         "prevent_self_review": True,
@@ -66,14 +80,44 @@ class ReleaseFilesTest(unittest.TestCase):
 
 
 class ReleaseApprovalTest(unittest.TestCase):
-    def verify(self, comments, environment=PROTECTED, actor_id=7, actor="release-operator"):
-        return check_approvals(environment, comments, REVIEWERS, actor_id, actor, COMMIT, MANIFEST)
+    def verify(
+        self,
+        comments,
+        environment=PROTECTED,
+        actor_id=7,
+        actor="release-operator",
+        release_tag=RELEASE_TAG,
+        policies=TAG_POLICIES,
+    ):
+        return check_approvals(
+            environment,
+            comments,
+            REVIEWERS,
+            actor_id,
+            actor,
+            COMMIT,
+            MANIFEST,
+            release_tag=release_tag,
+            deployment_branch_policies=policies,
+        )
 
     def test_both_approvals_bind_candidate(self):
         evidence = self.verify([comment("security"), comment("provenance", 2)])
+        self.assertEqual(evidence["release_tag"], RELEASE_TAG)
         self.assertEqual(evidence["commit"], COMMIT)
         self.assertEqual(evidence["sha256sums_sha256"], MANIFEST)
         self.assertEqual(evidence["approvals"]["provenance"]["reviewer_id"], REVIEWERS["provenance"])
+
+    def test_paginated_and_exact_tag_policies(self):
+        security, provenance = comment("security"), comment("provenance", 2)
+        paginated = [
+            {"total_count": 2, "branch_policies": [{"id": 1, "name": "v0.2.*", "type": "tag"}]},
+            {"total_count": 2, "branch_policies": [{"id": 2, "name": "v0.3.0", "type": "tag"}]},
+        ]
+        evidence = self.verify([security, provenance], policies=paginated, release_tag="v0.3.0")
+        self.assertEqual(evidence["release_tag"], "v0.3.0")
+        with self.assertRaisesRegex(ValueError, "do not authorize release tag"):
+            self.verify([security, provenance], policies=paginated, release_tag="v0.3.1")
 
     def test_missing_stale_or_revoked_approval(self):
         security = comment("security")
@@ -98,37 +142,99 @@ class ReleaseApprovalTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing current"):
             self.verify([security, provenance], actor="security-reviewer")
 
-    def test_unprotected_environment(self):
+    def test_unprotected_environment_fails_closed(self):
         security, provenance = comment("security"), comment("provenance", 2)
         self.assertTrue(self.verify([security, provenance]))
-        disabled = copy.deepcopy(PROTECTED)
-        disabled["protection_rules"][0]["prevent_self_review"] = False
+
+        disabled_self_review = copy.deepcopy(PROTECTED)
+        disabled_self_review["protection_rules"][0]["prevent_self_review"] = False
+
         team_only = copy.deepcopy(PROTECTED)
         team_only["protection_rules"][0]["reviewers"][0]["type"] = "Team"
-        open_branches = copy.deepcopy(PROTECTED)
-        open_branches["deployment_branch_policy"] = {
-            "protected_branches": False,
-            "custom_branch_policies": False,
+
+        missing_admin_bypass = copy.deepcopy(PROTECTED)
+        del missing_admin_bypass["can_admins_bypass"]
+
+        missing_branch_policy = copy.deepcopy(PROTECTED)
+        del missing_branch_policy["deployment_branch_policy"]
+
+        # Historical unrestricted environment with only required_reviewers must fail closed.
+        reviewers_only = {
+            "name": "beta-release",
+            "protection_rules": copy.deepcopy(PROTECTED["protection_rules"]),
         }
-        for environment in (
+
+        bad_environments = [
             {},
             {"name": "beta-release"},
-            disabled,
+            reviewers_only,
+            disabled_self_review,
             team_only,
-            open_branches,
+            # can_admins_bypass missing, null, true, or non-bool
+            missing_admin_bypass,
+            {**PROTECTED, "can_admins_bypass": None},
             {**PROTECTED, "can_admins_bypass": True},
-        ):
+            {**PROTECTED, "can_admins_bypass": 0},
+            {**PROTECTED, "can_admins_bypass": "false"},
+            # deployment_branch_policy missing, null, malformed, unrestricted, or protected_branches
+            missing_branch_policy,
+            {**PROTECTED, "deployment_branch_policy": None},
+            {**PROTECTED, "deployment_branch_policy": []},
+            {**PROTECTED, "deployment_branch_policy": "tag"},
+            {**PROTECTED, "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": False}},
+            {**PROTECTED, "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": False}},
+            {**PROTECTED, "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": True}},
+            {**PROTECTED, "deployment_branch_policy": {"protected_branches": 0, "custom_branch_policies": 1}},
+            {**PROTECTED, "deployment_branch_policy": {"custom_branch_policies": True}},
+        ]
+        for environment in bad_environments:
             with self.subTest(environment=environment), self.assertRaises(ValueError):
                 self.verify([security, provenance], environment=environment)
+
+    def test_invalid_deployment_tag_policies_and_tags_fail_closed(self):
+        security, provenance = comment("security"), comment("provenance", 2)
+
+        bad_policies = [
+            None,
+            {},
+            [],
+            {"total_count": 0, "branch_policies": []},
+            {"branch_policies": ["not-a-dict"]},
+            # Branch policy allows arbitrary branch deployments.
+            {"branch_policies": [{"id": 1, "name": "main", "type": "branch"}]},
+            # Mixing a tag policy with a branch policy still allows branches.
+            {"branch_policies": [{"id": 1, "name": "v*", "type": "tag"}, {"id": 2, "name": "main", "type": "branch"}]},
+            # Missing type or malformed pattern.
+            {"branch_policies": [{"id": 1, "name": "v*"}]},
+            {"branch_policies": [{"id": 1, "name": "", "type": "tag"}]},
+            {"branch_policies": [{"id": 1, "name": "v* bad", "type": "tag"}]},
+            # Overly broad wildcard allowing non-version tags.
+            {"branch_policies": [{"id": 1, "name": "*", "type": "tag"}]},
+            # Tag pattern that does not authorize RELEASE_TAG (v0.3.0).
+            {"branch_policies": [{"id": 1, "name": "v0.2.*", "type": "tag"}]},
+        ]
+        for policies in bad_policies:
+            with self.subTest(policies=policies), self.assertRaises(ValueError):
+                self.verify([security, provenance], policies=policies)
+
+        for bad_tag in (None, "", "main", "0.3.0", "v0.3", "v0.3.0;id"):
+            with self.subTest(release_tag=bad_tag), self.assertRaises(ValueError):
+                self.verify([security, provenance], release_tag=bad_tag)
 
     def test_fail_closed_invalid_inputs_bots_and_historical_exceptions(self):
         security, provenance = comment("security"), comment("provenance", 2)
 
         # Invalid commit or manifest hash rejected before inspecting comments.
         with self.assertRaises(ValueError):
-            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 7, "op", "not-a-sha", MANIFEST)
+            check_approvals(
+                PROTECTED, [security, provenance], REVIEWERS, 7, "op", "not-a-sha", MANIFEST,
+                release_tag=RELEASE_TAG, deployment_branch_policies=TAG_POLICIES,
+            )
         with self.assertRaises(ValueError):
-            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 7, "op", COMMIT, "short")
+            check_approvals(
+                PROTECTED, [security, provenance], REVIEWERS, 7, "op", COMMIT, "short",
+                release_tag=RELEASE_TAG, deployment_branch_policies=TAG_POLICIES,
+            )
 
         # Non-positive, boolean or duplicate reviewer IDs rejected.
         for bad_reviewers in (
@@ -138,13 +244,22 @@ class ReleaseApprovalTest(unittest.TestCase):
             {"security": 101},
         ):
             with self.subTest(reviewers=bad_reviewers), self.assertRaises(ValueError):
-                check_approvals(PROTECTED, [security, provenance], bad_reviewers, 7, "op", COMMIT, MANIFEST)
+                check_approvals(
+                    PROTECTED, [security, provenance], bad_reviewers, 7, "op", COMMIT, MANIFEST,
+                    release_tag=RELEASE_TAG, deployment_branch_policies=TAG_POLICIES,
+                )
 
         # Empty actor or non-positive actor_id rejected.
         with self.assertRaises(ValueError):
-            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 0, "op", COMMIT, MANIFEST)
+            check_approvals(
+                PROTECTED, [security, provenance], REVIEWERS, 0, "op", COMMIT, MANIFEST,
+                release_tag=RELEASE_TAG, deployment_branch_policies=TAG_POLICIES,
+            )
         with self.assertRaises(ValueError):
-            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 7, "   ", COMMIT, MANIFEST)
+            check_approvals(
+                PROTECTED, [security, provenance], REVIEWERS, 7, "   ", COMMIT, MANIFEST,
+                release_tag=RELEASE_TAG, deployment_branch_policies=TAG_POLICIES,
+            )
 
         # Bot user, missing timestamp, extra prose or historical exception text rejected.
         bot_sec = copy.deepcopy(security)
@@ -166,6 +281,67 @@ class ReleaseApprovalTest(unittest.TestCase):
             comment("provenance", 4, "approve"),
         ])
         self.assertEqual(reapproved["approvals"]["security"]["comment_id"], 3)
+
+    def test_cli_main_requires_policies_and_tag(self):
+        script = Path(__file__).resolve().parent / "release_approvals.py"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_path = root / "env.json"
+            pol_path = root / "policies.json"
+            comments_path = root / "comments.json"
+            manifest_path = root / "SHA256SUMS"
+
+            manifest_bytes = b"sample-manifest-content\n"
+            manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
+            manifest_path.write_bytes(manifest_bytes)
+            env_path.write_text(json.dumps(PROTECTED), encoding="utf-8")
+            pol_path.write_text(json.dumps(TAG_POLICIES), encoding="utf-8")
+            comments_path.write_text(
+                json.dumps([[
+                    comment("security", 1, "approve", COMMIT, manifest_hash),
+                    comment("provenance", 2, "approve", COMMIT, manifest_hash),
+                ]]),
+                encoding="utf-8",
+            )
+
+            base_env = {
+                **os.environ,
+                "GITHUB_SHA": COMMIT,
+                "GITHUB_ACTOR_ID": "7",
+                "GITHUB_TRIGGERING_ACTOR": "release-operator",
+                "SECURITY_REVIEWER_ID": str(REVIEWERS["security"]),
+                "PROVENANCE_REVIEWER_ID": str(REVIEWERS["provenance"]),
+            }
+            base_env.pop("BETA_ENVIRONMENT_POLICIES_PATH", None)
+            base_env.pop("RELEASE_TAG", None)
+            base_env.pop("GITHUB_REF_NAME", None)
+
+            # Missing policies & tag fails closed.
+            res_missing = subprocess.run(
+                [sys.executable, str(script), str(env_path), str(comments_path), str(manifest_path)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_missing.returncode, 0)
+
+            # Env-supplied policies & tag (matching .github/workflows/release.yml) succeeds.
+            ok_env = {
+                **base_env,
+                "BETA_ENVIRONMENT_POLICIES_PATH": str(pol_path),
+                "RELEASE_TAG": RELEASE_TAG,
+            }
+            res_ok = subprocess.run(
+                [sys.executable, str(script), str(env_path), str(comments_path), str(manifest_path)],
+                env=ok_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+            out = json.loads(res_ok.stdout)
+            self.assertEqual(out["release_tag"], RELEASE_TAG)
+            self.assertEqual(out["commit"], COMMIT)
+            self.assertEqual(out["sha256sums_sha256"], manifest_hash)
 
 
 if __name__ == "__main__":

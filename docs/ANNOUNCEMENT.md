@@ -62,8 +62,11 @@ openvpn-go inspect --config client.ovpn --json
 openvpn-go client validate --config client.ovpn
 ```
 
-See [README.md](../README.md), [docs/INSTALL.md](INSTALL.md),
-[docs/QUICKSTART.md](QUICKSTART.md) and [docs/CLI.md](CLI.md). Never put
+See [README.md](../README.md), [RELEASE.md](RELEASE.md),
+[PROFILE.md](PROFILE.md), [TUNNEL.md](TUNNEL.md) and
+[INTEGRATIONS.md](INTEGRATIONS.md) (dedicated standalone CLI and installer
+guides `docs/INSTALL.md`, `docs/QUICKSTART.md` and `docs/CLI.md` are tracked
+in PR #302 and will be linked here once merged to `main`). Never put
 credentials or private keys in CLI arguments, source files or bug reports.
 
 ## Verified interoperability evidence
@@ -177,8 +180,8 @@ and honest scope boundaries. [repository] [quick start]
 
 [repository]: https://github.com/HamedSanaei/openvpn-go
 [pkg.go.dev]: https://pkg.go.dev/github.com/hamedsanaei/openvpn-go
-[quick start]: https://github.com/HamedSanaei/openvpn-go/blob/main/docs/QUICKSTART.md
-[cli]: https://github.com/HamedSanaei/openvpn-go/blob/main/docs/CLI.md
+[quick start]: https://github.com/HamedSanaei/openvpn-go/blob/main/README.md
+[cli]: https://github.com/HamedSanaei/openvpn-go/blob/main/docs/INTEGRATIONS.md
 [compatibility matrix]: https://github.com/HamedSanaei/openvpn-go/blob/main/docs/COMPATIBILITY_MATRIX.md
 
 ## Publication checklist
