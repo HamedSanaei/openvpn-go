@@ -809,3 +809,24 @@ func TestServerToManagedClientSplitDNSEndToEnd(t *testing.T) {
 		t.Fatalf("server exit = %d, stderr=%s", code, srvErr.String())
 	}
 }
+
+func TestDefaultJournalDirIsStableAndPrivate(t *testing.T) {
+	first, err := defaultPlatformJournalDir("ovpn0")
+	if err != nil {
+		t.Fatalf("defaultPlatformJournalDir = %v", err)
+	}
+	second, err := defaultPlatformJournalDir("ovpn0")
+	if err != nil {
+		t.Fatalf("second defaultPlatformJournalDir = %v", err)
+	}
+	if first != second {
+		t.Fatalf("default journal dir is not stable across restarts: %q vs %q", first, second)
+	}
+	if !filepath.IsAbs(first) || !strings.HasSuffix(first, "journal-ovpn0") {
+		t.Fatalf("unexpected default journal dir: %q", first)
+	}
+	tmpClean := filepath.Clean(os.TempDir())
+	if strings.HasPrefix(strings.ToLower(filepath.Clean(first)), strings.ToLower(tmpClean+string(os.PathSeparator))) {
+		t.Fatalf("default journal dir %q must not live inside shared temp dir %q", first, tmpClean)
+	}
+}

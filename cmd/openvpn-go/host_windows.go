@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/hamedsanaei/openvpn-go/integrations/hostnet"
@@ -66,8 +67,29 @@ func newPlatformHostBackend(link string, table uint32, enableDNS bool) (hostnet.
 	return hostnet.WindowsBackend(link, table, enableDNS)
 }
 
+func defaultPlatformJournalDir(devName string) (string, error) {
+	if windows.GetCurrentProcessToken().IsElevated() {
+		base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+		if err != nil || strings.TrimSpace(base) == "" {
+			base = strings.TrimSpace(os.Getenv("ProgramData"))
+		}
+		if base == "" || !filepath.IsAbs(base) {
+			return "", fmt.Errorf("cannot determine protected ProgramData state directory; pass --journal-dir explicitly")
+		}
+		return filepath.Join(filepath.Clean(base), "openvpn-go", "state", "journal-"+devName), nil
+	}
+	base, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
+	if err != nil || strings.TrimSpace(base) == "" {
+		base = strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
+	}
+	if base == "" || !filepath.IsAbs(base) {
+		return "", fmt.Errorf("cannot determine private LocalAppData state directory; pass --journal-dir explicitly")
+	}
+	return filepath.Join(filepath.Clean(base), "openvpn-go", "state", "journal-"+devName), nil
+}
+
 func openPlatformJournal(dir string) (*hostnet.FileJournal, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := hostnet.EnsureJournalDir(dir); err != nil {
 		return nil, err
 	}
 	return hostnet.OpenJournal(dir)

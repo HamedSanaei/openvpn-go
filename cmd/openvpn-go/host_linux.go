@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -98,11 +99,22 @@ func newPlatformHostBackend(link string, table uint32, enableDNS bool) (hostnet.
 	return hostnet.LinuxBackend(link, table, enableDNS)
 }
 
-func openPlatformJournal(dir string) (*hostnet.FileJournal, error) {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
+func defaultPlatformJournalDir(devName string) (string, error) {
+	if os.Geteuid() == 0 {
+		return filepath.Join("/var/lib/openvpn-go", "journal-"+devName), nil
 	}
-	if err := os.Chmod(dir, 0700); err != nil {
+	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
+		return filepath.Join(filepath.Clean(xdg), "openvpn-go", "journal-"+devName), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" || !filepath.IsAbs(home) {
+		return "", fmt.Errorf("cannot determine private state directory; pass --journal-dir explicitly")
+	}
+	return filepath.Join(filepath.Clean(home), ".local", "state", "openvpn-go", "journal-"+devName), nil
+}
+
+func openPlatformJournal(dir string) (*hostnet.FileJournal, error) {
+	if err := hostnet.EnsureJournalDir(dir); err != nil {
 		return nil, err
 	}
 	return hostnet.OpenJournal(dir)

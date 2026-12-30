@@ -41,6 +41,10 @@ func (noopJournal) Load() (*hostnet.Plan, error) { return nil, tun.ErrUnsupporte
 func (noopJournal) Save(hostnet.Plan) error      { return tun.ErrUnsupported }
 func (noopJournal) Delete() error                { return tun.ErrUnsupported }
 
+func defaultPlatformJournalDir(string) (string, error) {
+	return "", tun.ErrUnsupported
+}
+
 func openPlatformJournal(string) (noopJournal, error) {
 	return noopJournal{}, tun.ErrUnsupported
 }

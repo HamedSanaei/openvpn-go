@@ -8,11 +8,13 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
+	"golang.org/x/sys/unix"
 )
 
 func TestFileJournalSurvivesControllerExit(t *testing.T) {
@@ -49,6 +51,90 @@ func TestFileJournalSurvivesControllerExit(t *testing.T) {
 	}
 	if got, err := second.Load(); err != nil || got != nil {
 		t.Fatalf("delete: %v", err)
+	}
+}
+
+func TestLinuxJournalRejectsSymlinkWrongOwnerAndInsecurePerms(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Fresh directory created via EnsureJournalDir opens with 0700 and survives reopen.
+	fresh := filepath.Join(base, "nested", "journal-ovpn0")
+	if err := EnsureJournalDir(fresh); err != nil {
+		t.Fatalf("EnsureJournalDir(fresh) = %v", err)
+	}
+	info, err := os.Lstat(fresh)
+	if err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("fresh dir mode = %v, err=%v", info.Mode(), err)
+	}
+	j, err := OpenJournal(fresh)
+	if err != nil {
+		t.Fatalf("OpenJournal(fresh) = %v", err)
+	}
+	_ = j.Close()
+
+	// 2. Direct symlink pointing to a legitimate 0700 dir must be rejected.
+	linkPath := filepath.Join(base, "journal-symlink")
+	if err := os.Symlink(fresh, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureJournalDir(linkPath); !errors.Is(err, ErrJournal) {
+		t.Fatalf("EnsureJournalDir(symlink) = %v, want ErrJournal", err)
+	}
+	if got, err := OpenJournal(linkPath); err == nil || !errors.Is(err, ErrJournal) {
+		if got != nil {
+			_ = got.Close()
+		}
+		t.Fatalf("OpenJournal(symlink) = %v, want ErrJournal", err)
+	}
+
+	// 3. Symlink as intermediate ancestor must be rejected.
+	ancestorChild := filepath.Join(linkPath, "child")
+	if err := EnsureJournalDir(ancestorChild); !errors.Is(err, ErrJournal) {
+		t.Fatalf("EnsureJournalDir(ancestor-symlink) = %v, want ErrJournal", err)
+	}
+	if _, err := OpenJournal(ancestorChild); !errors.Is(err, ErrJournal) {
+		t.Fatalf("OpenJournal(ancestor-symlink) = %v, want ErrJournal", err)
+	}
+
+	// 4. Pre-existing directory with insecure mode (0755/0777) must NOT be silently
+	// chmodded and must be rejected by OpenJournal.
+	for _, badMode := range []os.FileMode{0755, 0750, 0777} {
+		badDir := filepath.Join(base, "bad-"+badMode.String())
+		if err := os.Mkdir(badDir, badMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(badDir, badMode); err != nil {
+			t.Fatal(err)
+		}
+		_ = EnsureJournalDir(badDir)
+		after, err := os.Lstat(badDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if after.Mode().Perm() != badMode {
+			t.Fatalf("EnsureJournalDir modified permissions of pre-existing dir from %o to %o", badMode, after.Mode().Perm())
+		}
+		if got, err := OpenJournal(badDir); err == nil || !errors.Is(err, ErrJournal) {
+			if got != nil {
+				_ = got.Close()
+			}
+			t.Fatalf("OpenJournal(mode %o) = %v, want ErrJournal", badMode, err)
+		}
+	}
+
+	// 5. Ownership and special-bit checks fail closed.
+	euid := uint32(os.Geteuid())
+	if validLinuxJournalStat(euid+1, euid, unix.S_IFDIR|0o700) {
+		t.Fatal("wrong UID owner accepted")
+	}
+	if validLinuxJournalStat(euid, euid, unix.S_IFDIR|0o2700) {
+		t.Fatal("setgid 02700 accepted")
+	}
+	if validLinuxJournalStat(euid, euid, unix.S_IFREG|0o700) {
+		t.Fatal("non-directory accepted")
+	}
+	if !validLinuxJournalStat(euid, euid, unix.S_IFDIR|0o700) {
+		t.Fatal("valid 0700 directory owned by euid rejected")
 	}
 }
 

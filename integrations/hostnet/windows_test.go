@@ -6,12 +6,18 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
 func TestWindowsFileJournalSurvivesControllerExit(t *testing.T) {
-	path := t.TempDir()
+	path := filepath.Join(t.TempDir(), "journal")
+	if err := EnsureJournalDir(path); err != nil {
+		t.Fatal(err)
+	}
 	first, err := OpenJournal(path)
 	if err != nil {
 		t.Fatal(err)
@@ -61,7 +67,11 @@ func TestWindowsBackendApplyClearAndRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	journal, err := OpenJournal(t.TempDir())
+	jPath := filepath.Join(t.TempDir(), "journal")
+	if err := EnsureJournalDir(jPath); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := OpenJournal(jPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -134,5 +144,74 @@ func TestWindowsBackendApplyClearAndRollback(t *testing.T) {
 	if len(calls) != 2 || !strings.Contains(calls[0], "ipv6 add address interface=testvpn address=fd00:49::2/64 store=active") ||
 		!strings.Contains(calls[1], "ipv6 add route prefix=fd00:50::/48 interface=testvpn store=active") {
 		t.Fatalf("unexpected IPv6 commands: %v", calls)
+	}
+}
+
+func TestWindowsJournalRejectsReparsePointAndPermissiveACL(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Fresh private journal directory succeeds.
+	validDir := filepath.Join(base, "private-state", "journal-ovpn0")
+	if err := EnsureJournalDir(validDir); err != nil {
+		t.Fatalf("EnsureJournalDir(validDir) = %v", err)
+	}
+	j, err := OpenJournal(validDir)
+	if err != nil {
+		t.Fatalf("OpenJournal(validDir) = %v", err)
+	}
+	_ = j.Close()
+
+	// 2. Unprotected inherited directory (default TempDir child) must be rejected.
+	inheritedDir := filepath.Join(base, "inherited")
+	if err := os.Mkdir(inheritedDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := OpenJournal(inheritedDir); err == nil || !errors.Is(err, ErrJournal) {
+		if got != nil {
+			_ = got.Close()
+		}
+		t.Fatalf("OpenJournal(inheritedDir) = %v, want ErrJournal", err)
+	}
+
+	// 3. Protected directory granting Everyone or Users must be rejected and NEVER silently modified.
+	permissiveDir := filepath.Join(base, "permissive")
+	if err := os.Mkdir(permissiveDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	icacls := filepath.Join(os.Getenv("SystemRoot"), "System32", "icacls.exe")
+	if out, err := exec.Command(icacls, permissiveDir, "/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-1-0:(OI)(CI)RX").CombinedOutput(); err != nil {
+		t.Fatalf("icacls setup failed: %v %s", err, out)
+	}
+	_ = EnsureJournalDir(permissiveDir)
+	if got, err := OpenJournal(permissiveDir); err == nil || !errors.Is(err, ErrJournal) {
+		if got != nil {
+			_ = got.Close()
+		}
+		t.Fatalf("OpenJournal(permissive Everyone ACL) = %v, want ErrJournal", err)
+	}
+
+	// 4. Directory junction (reparse point) targeting a legitimate private directory
+	// must be rejected both directly and as an ancestor component.
+	junctionPath := filepath.Join(base, "journal-junction")
+	cmdExe := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	if out, err := exec.Command(cmdExe, "/c", "mklink", "/J", junctionPath, validDir).CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J failed: %v %s", err, out)
+	}
+	t.Cleanup(func() { _ = os.Remove(junctionPath) })
+	if err := EnsureJournalDir(junctionPath); !errors.Is(err, ErrJournal) {
+		t.Fatalf("EnsureJournalDir(junction) = %v, want ErrJournal", err)
+	}
+	if got, err := OpenJournal(junctionPath); err == nil || !errors.Is(err, ErrJournal) {
+		if got != nil {
+			_ = got.Close()
+		}
+		t.Fatalf("OpenJournal(junction) = %v, want ErrJournal", err)
+	}
+	junctionChild := filepath.Join(junctionPath, "nested")
+	if err := EnsureJournalDir(junctionChild); !errors.Is(err, ErrJournal) {
+		t.Fatalf("EnsureJournalDir(junction/nested) = %v, want ErrJournal", err)
+	}
+	if _, err := OpenJournal(junctionChild); !errors.Is(err, ErrJournal) {
+		t.Fatalf("OpenJournal(junction/nested) = %v, want ErrJournal", err)
 	}
 }

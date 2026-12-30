@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -721,7 +720,10 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 
 		jDir := *journalDir
 		if jDir == "" {
-			jDir = filepath.Join(os.TempDir(), "openvpn-go-journal-"+devName)
+			jDir, err = defaultPlatformJournalDir(devName)
+			if err != nil {
+				return fmt.Errorf("resolve hostnet journal path: %w", err)
+			}
 		}
 		journal, err := openPlatformJournal(jDir)
 		if err != nil {
