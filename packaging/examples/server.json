@@ -1,0 +1,28 @@
+{
+  "network": "udp",
+  "listen": "0.0.0.0:1194",
+  "certificate_file": "/etc/openvpn-go/pki/server.crt",
+  "key_file": "/etc/openvpn-go/pki/server.key",
+  "client_ca_file": "/etc/openvpn-go/pki/ca.crt",
+  "require_client_purpose": true,
+  "auth_mode": "certificate_only",
+  "duplicate_policy": "reject",
+  "gateway": "10.49.0.1/24",
+  "topology": "subnet",
+  "tunnel_mtu": 1500,
+  "tun_name": "ovpn0",
+  "configure_interface": true,
+  "max_sessions": 64,
+  "max_pending": 32,
+  "allow_udp_float": false,
+  "control_protection": {
+    "mode": "none"
+  },
+  "routes": [],
+  "dns": {
+    "servers": [],
+    "search_domains": []
+  },
+  "redirect_ipv4": false,
+  "redirect_ipv6": false
+}
