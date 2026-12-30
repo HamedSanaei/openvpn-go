@@ -217,7 +217,23 @@ class ReleaseApprovalTest(unittest.TestCase):
             with self.subTest(policies=policies), self.assertRaises(ValueError):
                 self.verify([security, provenance], policies=policies)
 
-        for bad_tag in (None, "", "main", "0.3.0", "v0.3", "v0.3.0;id"):
+        for good_tag in ("v1.2.3", "v1.2.3-0", "v1.2.3-0a", "v1.2.3-alpha.0", "v0.1.0-beta.1"):
+            with self.subTest(good_release_tag=good_tag):
+                out = self.verify([security, provenance], release_tag=good_tag)
+                self.assertEqual(out["release_tag"], good_tag)
+        for bad_tag in (
+            None,
+            "",
+            "main",
+            "0.3.0",
+            "v0.3",
+            "v0.3.0;id",
+            "v1.2.3-01",
+            "v1.2.3-alpha.01",
+            "v1.2.3+build.1",
+            "v1.2.3-",
+            "v1.2.3-alpha..1",
+        ):
             with self.subTest(release_tag=bad_tag), self.assertRaises(ValueError):
                 self.verify([security, provenance], release_tag=bad_tag)
 
