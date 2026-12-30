@@ -63,9 +63,24 @@ bash install.sh --version "$VERSION" \
 ### Linux systemd service lifecycle
 
 Systemd unit templates (`openvpn-go-client@.service`,
-`openvpn-go-server@.service`) validate configuration in `ExecStartPre`, run in
-foreground (`Type=simple`), grant only `CAP_NET_ADMIN`, and never auto-start
-after installation.
+`openvpn-go-server@.service`) validate configuration in `ExecStartPre` (with
+`--service`), run in foreground (`Type=simple`), grant only `CAP_NET_ADMIN`,
+and never auto-start after installation.
+
+For client profiles that need a credentials file or external PKI reference root,
+create a root-owned `0600` per-instance environment file
+`/etc/openvpn-go/client-<name>.env` containing **only** protected file/directory
+paths (never credential contents):
+
+```ini
+OPENVPN_GO_CREDENTIALS_FILE=/etc/openvpn-go/client-office.auth
+OPENVPN_GO_PROFILE_ROOT=/etc/openvpn-go/pki-office
+```
+
+Both `ExecStartPre` (`client validate --service`) and `ExecStart` (`client run
+--service`) inherit these path variables identically. Interactive challenge
+profiles (`static-challenge` / `SCRV1` / `CRV1` / `OPEN_URL`) are rejected in
+non-interactive service mode.
 
 ```sh
 # Client service using /etc/openvpn-go/client-office.ovpn
@@ -87,10 +102,12 @@ directly in the foreground under your chosen supervisor.
 
 ### Linux upgrade, rollback and uninstall
 
-Re-running `install.sh --version vNEW` stages new binaries, backs up existing
-binaries, verifies `openvpn-go --version`, and automatically restores the
-previous binaries if verification fails. Existing configs under
-`/etc/openvpn-go` (or `~/.config/openvpn-go`) are never overwritten.
+Re-running `install.sh --version vNEW` pre-validates archive integrity and
+`--install-systemd` prerequisites, backs up existing binaries (and systemd
+units when `--install-systemd` is set), verifies `openvpn-go --version`, and
+automatically restores the previous installation if any post-copy step fails.
+Existing configs under `/etc/openvpn-go` (or `~/.config/openvpn-go`) are never
+overwritten.
 
 ```sh
 sudo bash install.sh --uninstall
@@ -148,13 +165,23 @@ never loads a DLL from the current directory or `PATH`.
 ### Windows native SCM service lifecycle
 
 `openvpn-go.exe` implements native Windows Service Control Manager (`svc.Run`)
-handling directly via `golang.org/x/sys/windows/svc`. From an elevated
-Administrator PowerShell session:
+handling directly via `golang.org/x/sys/windows/svc`. Service registration
+requires placing each service's configuration (and any referenced server private
+keys, `control_protection.key_file`, client `-CredentialsFile` or `-ProfileRoot`)
+inside its own dedicated subdirectory under `$env:ProgramData\openvpn-go\services\`.
+`service.ps1` refuses arbitrary user directories, symlinks/junctions and outside
+key paths, runs `validate --service`, locks ACLs strictly to `SYSTEM` and
+`BUILTIN\Administrators` via `icacls.exe`, verifies the effective ACL via
+`Get-Acl`, and rolls back ACL changes if verification or `New-Service` fails.
+
+From an elevated Administrator PowerShell session:
 
 ```powershell
-# Register client or server service (validates config and restricts config ACLs first; Manual start)
+# Register client service (pass optional -CredentialsFile and -ProfileRoot inside the same service dir)
 & "$env:ProgramFiles\openvpn-go\service.ps1" -Action install -Role client `
-  -ConfigPath "$env:ProgramData\openvpn-go\client.ovpn" -TunName ovpn0
+  -ConfigPath "$env:ProgramData\openvpn-go\services\openvpn-go-client\client.ovpn" `
+  -CredentialsFile "$env:ProgramData\openvpn-go\services\openvpn-go-client\auth.txt" `
+  -TunName ovpn0
 
 # Native PowerShell service management
 Start-Service -Name openvpn-go-client
@@ -162,17 +189,28 @@ Get-Service -Name openvpn-go-client
 Restart-Service -Name openvpn-go-client
 Stop-Service -Name openvpn-go-client
 
-# Inspect service events in Windows Event Viewer / PowerShell
-Get-WinEvent -LogName Application -MaxEvents 20 | Where-Object { $_.Message -like '*openvpn-go*' }
+# Inspect SCM lifecycle transitions in the Windows System log (openvpn-go.exe
+# does not register a custom Application Event Log source; run foreground
+# `openvpn-go client validate` / `client run` for detailed stderr diagnostics)
+Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager' } -MaxEvents 20 |
+  Where-Object { $_.Message -like '*openvpn-go*' }
 
 # Remove service (preserves configuration files)
 & "$env:ProgramFiles\openvpn-go\service.ps1" -Action remove -Role client
 ```
 
+Interactive challenge profiles (`static-challenge` / `SCRV1` / `CRV1` / `OPEN_URL`)
+are rejected in non-interactive `--service` mode. Elevated live Wintun traffic
+and Windows SCM start/stop runtime qualification remain tracked separately in
+the platform matrix.
+
 ### Windows upgrade, rollback and uninstall
 
-Re-running `install.ps1 -Version vNEW` backs up existing executables, verifies
-`openvpn-go.exe --version`, and rolls back automatically on failure without
+Re-running `install.ps1 -Version vNEW` backs up existing managed files
+(`openvpn-go.exe`, `ovpn-inspect.exe`, `service.ps1`, `wintun.dll`,
+`Wintun.LICENSE.txt`), runs verification and all post-copy steps (including
+optional `-InstallWintun` and `-AddToPath`) inside one rollback transaction,
+and automatically restores the previous installation on any failure without
 overwriting user configuration files.
 
 ```powershell

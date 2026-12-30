@@ -24,10 +24,10 @@ const (
 
 func platformRoleSupport() map[string]string {
 	return map[string]string{
-		"client_tun": "supported (Linux /dev/net/tun)",
-		"server_tun": "supported (Linux /dev/net/tun)",
+		"client_tun": "supported (Linux /dev/net/tun + iproute2 policy rules)",
+		"server_tun": "supported (Linux /dev/net/tun + iproute2)",
 		"inspect":    "supported",
-		"service":    "systemd template (Type=simple)",
+		"service":    "implemented (systemd Type=simple templates; live daemon qualification pending)",
 	}
 }
 

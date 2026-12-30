@@ -285,8 +285,11 @@ jobs:
           fi
           python3 tools/check_release_files.py --version "$RELEASE_VERSION" dist
           gh api "repos/$GITHUB_REPOSITORY/environments/beta-release" > "$RUNNER_TEMP/beta-environment.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/environments/beta-release/deployment-branch-policies?per_page=100" > "$RUNNER_TEMP/beta-policies.json" || printf '{}' > "$RUNNER_TEMP/beta-policies.json"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/3/comments?per_page=100" > "$RUNNER_TEMP/beta-reviews.json"
-          python3 tools/release_approvals.py "$RUNNER_TEMP/beta-environment.json" \
+          BETA_ENVIRONMENT_POLICIES_PATH="$RUNNER_TEMP/beta-policies.json" \
+            RELEASE_TAG="$RELEASE_VERSION" \
+            python3 tools/release_approvals.py "$RUNNER_TEMP/beta-environment.json" \
             "$RUNNER_TEMP/beta-reviews.json" dist/SHA256SUMS > dist/RELEASE_APPROVALS.json
       - name: Publish the verified release
         shell: bash

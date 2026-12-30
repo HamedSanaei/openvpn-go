@@ -55,10 +55,16 @@ pass `--allow-compat-hints` (and `--allow-password-only` if applicable). See
 
 ### Connect with transactional IP, route and split-DNS rollback
 
-By default, `--mode managed` applies only the pushed tunnel IP address (within
-private RFC1918/CGNAT/ULA ranges) and ignores pushed routes and DNS until you
-explicitly allowlist them. On reconnect, failure or `Ctrl-C`, owned interface
-settings roll back automatically.
+By default, `--mode managed` applies the pushed tunnel IP address (within
+private RFC1918/CGNAT/ULA ranges), minimal `/32`/`/128` peer/gateway host
+routes, and narrowly scoped IPv4/IPv6 policy rules targeting `--table` while
+excluding the outer OpenVPN transport endpoint. Pushed routes and split DNS
+remain ignored until you explicitly allowlist them (`--route-allow`,
+`--dns-allow` + `--dns-domain`). Managed mode rejects routes with explicit
+gateways or metrics, `redirect-gateway`, `excluded-routes`, `block-outside-dns`
+and unrestricted global DNS fail-closed (see [docs/CLI.md](CLI.md#managed-hostnet-routing-and-dns-limitations)).
+On reconnect, failure or `Ctrl-C`, owned interface settings roll back
+automatically.
 
 Linux (Bash):
 
@@ -115,11 +121,19 @@ ACL-restricted to SYSTEM/Administrators on Windows) and outside version control.
 
 ### Initialize, validate and start the server
 
+`server init` writes portable relative PKI paths (`pki/server.crt`,
+`pki/server.key`, `pki/ca.crt`) that resolve relative to the directory
+containing `server.json` on both Linux and Windows (absolute paths are also
+accepted). Omitting `require_client_purpose` defaults to `true`. To push
+split DNS compatible with managed clients, configure both `dns.servers` and
+`dns.resolve_domains` (global `dns.domain` and `dns.search_domains` are
+rejected in standalone mode).
+
 Linux (Bash):
 
 ```sh
 openvpn-go server init --output /etc/openvpn-go/server.json
-# Edit certificate_file, key_file, client_ca_file and listen address
+# Place server.crt, server.key and ca.crt under /etc/openvpn-go/pki/ (or set explicit paths)
 openvpn-go server validate --config /etc/openvpn-go/server.json
 sudo openvpn-go server run --config /etc/openvpn-go/server.json
 ```
@@ -127,10 +141,12 @@ sudo openvpn-go server run --config /etc/openvpn-go/server.json
 Windows (elevated PowerShell):
 
 ```powershell
-& "$env:ProgramFiles\openvpn-go\openvpn-go.exe" server init --output "$env:ProgramData\openvpn-go\server.json"
-# Edit certificate_file, key_file, client_ca_file and listen address
-& "$env:ProgramFiles\openvpn-go\openvpn-go.exe" server validate --config "$env:ProgramData\openvpn-go\server.json"
-& "$env:ProgramFiles\openvpn-go\openvpn-go.exe" server run --config "$env:ProgramData\openvpn-go\server.json"
+# Use a dedicated per-service directory under ProgramData when registering a Windows service
+New-Item -ItemType Directory -Force -Path "$env:ProgramData\openvpn-go\services\openvpn-go-server\pki" | Out-Null
+& "$env:ProgramFiles\openvpn-go\openvpn-go.exe" server init --output "$env:ProgramData\openvpn-go\services\openvpn-go-server\server.json"
+# Place server.crt, server.key and ca.crt under that service directory's pki\ folder
+& "$env:ProgramFiles\openvpn-go\openvpn-go.exe" server validate --config "$env:ProgramData\openvpn-go\services\openvpn-go-server\server.json"
+& "$env:ProgramFiles\openvpn-go\openvpn-go.exe" server run --config "$env:ProgramData\openvpn-go\services\openvpn-go-server\server.json"
 ```
 
 ### Optional server forwarding and NAT (explicit operator opt-in)

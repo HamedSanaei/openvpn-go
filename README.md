@@ -23,8 +23,9 @@ CLI** (`openvpn-go`).
 
 | Target | Standalone CLI (`openvpn-go`) | Layer-3 TUN runtime | Native service |
 |---|---|---|---|
-| Linux `amd64`, `arm64` | Client, server, inspect, doctor | `/dev/net/tun` + `iproute2` | `systemd` templates |
-| Windows `amd64` | Client, server, inspect, doctor | Verified official Wintun 0.14.1 + `netsh` | Native Windows SCM (`--service`) |
+| Linux `amd64` | Client, server, inspect, doctor | `/dev/net/tun` + `iproute2` policy rules (verified in isolated Linux netns) | `systemd` templates (live daemon qualification pending) |
+| Linux `arm64` | Client, server, inspect, doctor | Implemented (`/dev/net/tun` + `iproute2`; live `arm64` TUN qualification pending) | `systemd` templates (live daemon qualification pending) |
+| Windows `amd64` | Client, server, inspect, doctor | Implemented (verified Wintun 0.14.1 + `netsh`; elevated live Wintun traffic qualification pending) | Native Windows SCM (`--service`; elevated live SCM qualification pending) |
 | macOS `darwin/arm64` | Inspect, validate, `server init`, doctor | Unsupported (`ErrUnsupported`) | Unsupported |
 
 ## Install standalone binaries

@@ -22,10 +22,10 @@ import (
 
 func platformRoleSupport() map[string]string {
 	return map[string]string{
-		"client_tun": "supported (Windows Wintun " + tun.WintunVersion + ")",
-		"server_tun": "supported (Windows Wintun " + tun.WintunVersion + ")",
+		"client_tun": "implemented (Windows Wintun " + tun.WintunVersion + "; elevated live runtime qualification pending)",
+		"server_tun": "implemented (Windows Wintun " + tun.WintunVersion + "; elevated live runtime qualification pending)",
 		"inspect":    "supported",
-		"service":    "native Windows SCM (golang.org/x/sys/windows/svc)",
+		"service":    "implemented (native Windows SCM; elevated live qualification pending)",
 	}
 }
 

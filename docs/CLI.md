@@ -25,7 +25,7 @@ openvpn-go --version
 openvpn-go version [--json]
 openvpn-go doctor [--json] [--config PATH] [--wintun-dll PATH]
 openvpn-go inspect --config client.ovpn [--json] [--root DIR] [capability flags]
-openvpn-go client validate --config client.ovpn [--credentials-file FILE] [--root DIR] [--json] [capability flags]
+openvpn-go client validate --config client.ovpn [--credentials-file FILE] [--root DIR] [--service] [--json] [capability flags]
 openvpn-go client run --config client.ovpn [--credentials-file FILE] [--root DIR] [--tun NAME] [--mtu N] [--mode managed|manual] [options]
 openvpn-go server init --output server.json
 openvpn-go server validate --config server.json [--json]
@@ -36,8 +36,9 @@ openvpn-go server run --config server.json [--wintun-dll PATH] [--service] [--se
 
 | Platform | `inspect` / `validate` / `server init` | `client run` (Layer-3 TUN) | `server run` (Layer-3 TUN) | Native service manager |
 |---|---|---|---|---|
-| Linux `amd64`, `arm64` | Supported | Supported (`/dev/net/tun` + `iproute2`) | Supported (`/dev/net/tun` + `iproute2`) | `systemd` (`Type=simple` unit templates) |
-| Windows `amd64` | Supported | Supported (verified official Wintun 0.14.1 + `netsh`) | Supported (verified official Wintun 0.14.1 + `netsh`) | Native Windows SCM (`--service`) |
+| Linux `amd64` | Supported | Verified in isolated Linux netns (`/dev/net/tun` + `iproute2` policy rules) | Verified in isolated Linux netns (`/dev/net/tun` + `iproute2`) | `systemd` (`Type=simple` templates; live `systemd` daemon qualification pending) |
+| Linux `arm64` | Supported (CI verified) | Implemented (`/dev/net/tun` + `iproute2`; live `arm64` TUN qualification pending) | Implemented (`/dev/net/tun` + `iproute2`; live `arm64` TUN qualification pending) | `systemd` (`Type=simple` templates; live daemon qualification pending) |
+| Windows `amd64` | Supported | Implemented (verified Wintun 0.14.1 + `netsh`; elevated live Wintun traffic qualification pending) | Implemented (verified Wintun 0.14.1 + `netsh`; elevated live Wintun traffic qualification pending) | Native Windows SCM (`--service`; elevated live SCM start/stop qualification pending) |
 | Windows `arm64` | Cross-build verified only | Wintun 0.14.1 digest pinned; hardware runtime unverified | Wintun 0.14.1 digest pinned; hardware runtime unverified | Not yet shipped in release matrix |
 | macOS `darwin/arm64` | Supported | Unsupported (`ErrUnsupported`) | Unsupported (`ErrUnsupported`) | Unsupported |
 
@@ -51,8 +52,8 @@ Shared across `inspect`, `client validate` and `client run`:
 | Flag | Default | Description |
 |---|---|---|
 | `--config PATH` | required | Path to client `.ovpn` profile (`-` reads `stdin` for `inspect`) |
-| `--root DIR` | empty | Authorized directory for referenced files via `os.OpenRoot` |
-| `--credentials-file FILE` | empty | Two-line credential file (username on line 1, password on line 2). Never pass secrets on the command line. |
+| `--root DIR` | `$OPENVPN_GO_PROFILE_ROOT` | Authorized directory for referenced files via `os.OpenRoot` (path-only env fallback for service units) |
+| `--credentials-file FILE` | `$OPENVPN_GO_CREDENTIALS_FILE` | Two-line credential file (username on line 1, password on line 2). Never place secrets on the command line or in environment variable values. |
 | `--allow-password-only` | `false` | Authorize profiles with `auth-user-pass` and no client cert/key |
 | `--allow-compat-hints` | `false` | Ignore curated export hints without enabling scripts, compression or CBC |
 | `--allow-legacy-udp-fragmentation` | `false` | Allow explicit UDP `fragment` directives |
@@ -74,10 +75,32 @@ Additional `client run` flags:
 | `--route-allow CIDRS` | empty | Comma-separated canonical CIDRs authorized for pushed routes (empty ignores pushed routes) |
 | `--dns-allow IPS` | empty | Comma-separated DNS server IPs authorized for split DNS (requires `--dns-domain`) |
 | `--dns-domain DOMAINS` | empty | Comma-separated DNS domains authorized for split DNS (requires `--dns-allow`) |
-| `--journal-dir DIR` | temp per-TUN dir | Private journal directory for transactional lease crash recovery |
+| `--journal-dir DIR` | private per-user or system state dir | Private, non-symlink/non-reparse journal directory (`/var/lib/openvpn-go/journal-<tun>` or `$XDG_STATE_HOME/openvpn-go/journal-<tun>` / `~/.local/state/openvpn-go/journal-<tun>` on Linux; `%ProgramData%\openvpn-go\state\journal-<tun>` or `%LOCALAPPDATA%\openvpn-go\state\journal-<tun>` on Windows) |
 | `--wintun-dll PATH` | auto fixed paths | Explicit absolute path to verified official `wintun.dll` on Windows |
-| `--service` | `false` | Run under native OS service lifecycle (Windows SCM / non-interactive) |
+| `--service` | `false` | Run under native OS service lifecycle (Windows SCM / non-interactive); also accepted by `client validate` to enforce non-interactive checks (interactive `SCRV1`/`CRV1`/`OPEN_URL` challenge profiles are rejected) |
 | `--service-name NAME` | `openvpn-go-client` | Windows SCM service name when `--service` is set |
+
+### Managed `hostnet` routing and DNS limitations
+
+In `--mode managed`, `openvpn-go client run` owns only its dedicated TUN
+interface, its dedicated routing table (`--table`), narrowly scoped IPv4/IPv6
+policy rules (`pref 10000 + table%10000`, strictly between Linux `local` and
+`main`), minimal `/32` and `/128` host routes for authenticated peer/gateway
+reachability, and explicitly allowlisted routes/split-DNS:
+
+- Outer OpenVPN transport endpoints are excluded from tunnel routes and rules;
+  a pushed or derived route that captures a configured transport endpoint is
+  rejected fail-closed with `ErrPolicy`.
+- Pushed routes carrying an explicit `gateway` or `metric` are unsupported and
+  rejected fail-closed in managed mode (only on-link routes without gateway or
+  metric matching `--route-allow` are accepted).
+- `redirect-gateway`, `redirect-private`, `excluded-routes`, `block-outside-dns`
+  and default `/0` routes are unsupported in managed mode and rejected
+  fail-closed (host `main` routing tables are never flushed or replaced).
+- Only explicit split DNS (`--dns-allow` together with `--dns-domain`, matching
+  server `resolve_domains`) is supported; unrestricted global DNS metadata
+  (`domain`, `search_domains`, or servers without `resolve_domains`) is
+  rejected.
 
 ## Server configuration schema (`server.json`)
 
@@ -91,12 +114,12 @@ account databases and panel billing remain Go SDK responsibilities.
 |---|---|---|---|
 | `network` | string | `"udp"` | `"udp"` or `"tcp"` |
 | `listen` | string | required | Explicit numeric `host:port` (no hostnames) |
-| `certificate_file` | string | required | Server PEM certificate path |
-| `key_file` | string | required | Server PEM private key path |
-| `client_ca_file` | string | required | Client trust CA PEM bundle path |
-| `client_crl_file` | string | optional | Construction-time PEM CRL snapshot |
+| `certificate_file` | string | required | Server PEM certificate path (relative paths resolve against the directory containing `server.json`; default template `"pki/server.crt"`) |
+| `key_file` | string | required | Server PEM private key path (relative to `server.json` dir or absolute; default template `"pki/server.key"`) |
+| `client_ca_file` | string | required | Client trust CA PEM bundle path (relative to `server.json` dir or absolute; default template `"pki/ca.crt"`) |
+| `client_crl_file` | string | optional | Construction-time PEM CRL snapshot (relative to `server.json` dir or absolute) |
 | `client_fingerprints` | `[]string` | optional | Additive colon-separated SHA-256 client leaf pins |
-| `require_client_purpose` | bool | `true` | Require DigitalSignature KU and ClientAuth EKU on client certs |
+| `require_client_purpose` | `*bool` | `true` (when omitted) | Require DigitalSignature KU and ClientAuth EKU on client certs; omitting the field defaults to `true` (explicit `false` required to opt out) |
 | `auth_mode` | string | `"certificate_only"` | Only `"certificate_only"` is supported in the standalone CLI |
 | `duplicate_policy` | string | `"reject"` | `"reject"` or `"allow"` duplicate concurrent client identities |
 | `gateway` | string | required* | IPv4 gateway prefix (e.g. `"10.49.0.1/24"`); at least one of `gateway` or `gateway_ipv6` is required |
@@ -109,10 +132,10 @@ account databases and panel billing remain Go SDK responsibilities.
 | `max_pending` | int | `32` | Maximum in-flight pre-auth handshakes |
 | `allow_udp_float` | bool | `false` | Opt-in authenticated UDP source-endpoint migration (UDP only) |
 | `data_ciphers` | `[]string` | default AEAD offer | Optional ordered allow-list (`AES-256-GCM`, `AES-192-GCM`, `AES-128-GCM`, `CHACHA20-POLY1305`) |
-| `control_protection` | object | `{"mode":"none"}` | `mode` (`none`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`), `key_file`, optional `direction` (`0`, `1`, `bidirectional`), optional `digest` |
-| `routes` | `[]object` | `[]` | Pushed client routes (`destination`, optional `gateway`, optional `metric`) |
-| `dns` | object | empty | Pushed client DNS metadata (`servers`, `domain`, `search_domains`) |
-| `redirect_ipv4`, `redirect_ipv6` | bool | `false` | Emit compatible `redirect-gateway` metadata for clients |
+| `control_protection` | object | `{"mode":"none"}` | `mode` (`none`, `tls-auth`, `tls-crypt`, `tls-crypt-v2`), `key_file` (relative to `server.json` dir or absolute), optional `direction` (`0`, `1`, `bidirectional`), optional `digest` |
+| `routes` | `[]object` | `[]` | Pushed client routes (`destination`, optional `gateway`, optional `metric`; note managed `openvpn-go` clients accept only on-link routes without explicit `gateway`/`metric`) |
+| `dns` | object | empty | Split-DNS configuration (`servers` and required `resolve_domains`, mapped to `tunnel.DNSServer.ResolveDomains`); global DNS metadata (`domain`, `search_domains`) and `servers` without `resolve_domains` are rejected in standalone mode |
+| `redirect_ipv4`, `redirect_ipv6` | bool | `false` | Emit compatible `redirect-gateway` metadata for external clients (rejected by managed `openvpn-go` clients) |
 
 ## Preflight checks (`doctor`)
 
