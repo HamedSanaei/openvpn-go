@@ -269,16 +269,38 @@ EMBEDDED_VERSION=$(tr -d '\r\n' < "$STAGE/VERSION")
 for bin in openvpn-go ovpn-inspect ovpn-xray; do
     [ -f "$STAGE/$bin" ] || die "release archive missing binary '$bin'"
 done
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    [ "$(id -u)" -eq 0 ] || die "--install-systemd requires root privileges"
+    for unit in openvpn-go-client@.service openvpn-go-server@.service; do
+        [ -f "$STAGE/systemd/$unit" ] || die "archive missing systemd template '$unit'"
+    done
+fi
 
 mkdir -p "$BIN_DIR" "$CONFIG_DIR"
 
-rollback_binaries() {
+SYSTEMD_BACKUP_DIR="$WORK/systemd-backup"
+mkdir -p "$SYSTEMD_BACKUP_DIR"
+CREATED_EXAMPLES=()
+
+rollback_install() {
     for bin in openvpn-go ovpn-inspect ovpn-xray; do
         if [ -f "$BACKUP_DIR/$bin" ]; then
             mv -f -- "$BACKUP_DIR/$bin" "$BIN_DIR/$bin" || true
         else
             rm -f -- "$BIN_DIR/$bin" || true
         fi
+    done
+    if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+        for unit in openvpn-go-client@.service openvpn-go-server@.service; do
+            if [ -f "$SYSTEMD_BACKUP_DIR/$unit" ]; then
+                mv -f -- "$SYSTEMD_BACKUP_DIR/$unit" "/etc/systemd/system/$unit" || true
+            else
+                rm -f -- "/etc/systemd/system/$unit" || true
+            fi
+        done
+    fi
+    for ex in "${CREATED_EXAMPLES[@]}"; do
+        rm -f -- "$ex" || true
     done
 }
 
@@ -287,6 +309,13 @@ for bin in openvpn-go ovpn-inspect ovpn-xray; do
         cp -p -- "$BIN_DIR/$bin" "$BACKUP_DIR/$bin"
     fi
 done
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    for unit in openvpn-go-client@.service openvpn-go-server@.service; do
+        if [ -f "/etc/systemd/system/$unit" ]; then
+            cp -p -- "/etc/systemd/system/$unit" "$SYSTEMD_BACKUP_DIR/$unit"
+        fi
+    done
+fi
 
 install_ok=1
 for bin in openvpn-go ovpn-inspect ovpn-xray; do
@@ -304,29 +333,41 @@ if [ "$install_ok" -eq 1 ]; then
     fi
 fi
 
-if [ "$install_ok" -ne 1 ]; then
-    rollback_binaries
-    die "installation verification failed; previous binaries restored"
+# Copy example files into config dir only when absent (never overwrite user configs).
+if [ "$install_ok" -eq 1 ] && [ -d "$STAGE/examples" ]; then
+    if ! mkdir -p "$CONFIG_DIR/examples"; then
+        install_ok=0
+    else
+        for f in "$STAGE"/examples/*; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            if [ ! -e "$CONFIG_DIR/examples/$base" ]; then
+                if install -m 0644 "$f" "$CONFIG_DIR/examples/$base"; then
+                    CREATED_EXAMPLES+=("$CONFIG_DIR/examples/$base")
+                else
+                    install_ok=0
+                    break
+                fi
+            fi
+        done
+    fi
 fi
 
-# Copy example files into config dir only when absent (never overwrite user configs).
-if [ -d "$STAGE/examples" ]; then
-    mkdir -p "$CONFIG_DIR/examples"
-    for f in "$STAGE"/examples/*; do
-        [ -f "$f" ] || continue
-        base=$(basename "$f")
-        if [ ! -e "$CONFIG_DIR/examples/$base" ]; then
-            install -m 0644 "$f" "$CONFIG_DIR/examples/$base"
+if [ "$install_ok" -eq 1 ] && [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+    for unit in openvpn-go-client@.service openvpn-go-server@.service; do
+        if ! install -m 0644 "$STAGE/systemd/$unit" "/etc/systemd/system/$unit"; then
+            install_ok=0
+            break
         fi
     done
 fi
 
+if [ "$install_ok" -ne 1 ]; then
+    rollback_install
+    die "installation failed; previous installation restored"
+fi
+
 if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
-    [ "$(id -u)" -eq 0 ] || die "--install-systemd requires root privileges"
-    for unit in openvpn-go-client@.service openvpn-go-server@.service; do
-        [ -f "$STAGE/systemd/$unit" ] || die "archive missing systemd template '$unit'"
-        install -m 0644 "$STAGE/systemd/$unit" "/etc/systemd/system/$unit"
-    done
     printf 'Installed systemd templates into /etc/systemd/system (not enabled or started).\n'
 fi
 

@@ -6,7 +6,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStartPre=/usr/local/bin/openvpn-go client validate --config /etc/openvpn-go/client-%i.ovpn
+# Optional protected per-instance path settings (never place credential contents
+# in this file or in ExecStart; only reference protected files such as
+# OPENVPN_GO_CREDENTIALS_FILE=/etc/openvpn-go/client-%i.auth and
+# OPENVPN_GO_PROFILE_ROOT=/etc/openvpn-go/pki-%i).
+EnvironmentFile=-/etc/openvpn-go/client-%i.env
+ExecStartPre=/usr/local/bin/openvpn-go client validate --config /etc/openvpn-go/client-%i.ovpn --service
 ExecStart=/usr/local/bin/openvpn-go client run --config /etc/openvpn-go/client-%i.ovpn --tun ovpn-%i --journal-dir /var/lib/openvpn-go/journal-%i --service
 StateDirectory=openvpn-go
 StateDirectoryMode=0700

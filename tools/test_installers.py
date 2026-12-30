@@ -214,6 +214,25 @@ class LinuxInstallerTest(unittest.TestCase):
                                      "--archive", str(a1), "--checksums", str(sums), script_copy=script)
             self.assertNotEqual(res.returncode, 0)
 
+            # Failed --install-systemd as non-root must not partially upgrade existing binaries
+            if os.geteuid() != 0:
+                a_good = make_linux_archive(root, "v0.3.0", arch, "#!/usr/bin/env sh\necho 'openvpn-go v0.3.0'\n")
+                sums_good = root / "SHA256SUMS.good"
+                sums_good.write_text(f"{sha256_file(a_good)}  {a_good.name}\n", encoding="utf-8")
+                res = self.run_installer("--version", "v0.3.0", "--prefix", str(prefix), "--config-dir", str(cfg_dir),
+                                         "--archive", str(a_good), "--checksums", str(sums_good), script_copy=script)
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+                a_next = make_linux_archive(root, "v0.3.1", arch, "#!/usr/bin/env sh\necho 'openvpn-go v0.3.1'\n")
+                sums_next = root / "SHA256SUMS.next"
+                sums_next.write_text(f"{sha256_file(a_next)}  {a_next.name}\n", encoding="utf-8")
+                res = self.run_installer("--version", "v0.3.1", "--prefix", str(prefix), "--config-dir", str(cfg_dir),
+                                         "--archive", str(a_next), "--checksums", str(sums_next),
+                                         "--install-systemd", script_copy=script)
+                self.assertNotEqual(res.returncode, 0)
+                out = subprocess.check_output([str(prefix / "bin" / "openvpn-go"), "--version"], text=True)
+                self.assertIn("v0.3.0", out)
+
 
 class WindowsInstallerStaticAndRuntimeTest(unittest.TestCase):
     def test_powershell_scripts_parse_cleanly_on_windows_or_exist(self):
@@ -225,6 +244,260 @@ class WindowsInstallerStaticAndRuntimeTest(unittest.TestCase):
         self.assertIn("e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce", content)
         self.assertNotIn("Set-ExecutionPolicy", content)
         self.assertNotIn("netsh advfirewall", content.lower())
+        svc_content = svc_ps1.read_text(encoding="utf-8")
+        self.assertIn("$LASTEXITCODE -ne 0", svc_content)
+        self.assertIn("Assert-ProtectedAcl", svc_content)
+        self.assertIn("Restore-SavedAcls", svc_content)
+        self.assertIn("CredentialsFile", svc_content)
+        self.assertIn("ProfileRoot", svc_content)
+
+    @unittest.skipUnless(platform.system() == "Windows", "Windows PowerShell runtime tests run on Windows")
+    def test_windows_service_acl_hardening_and_rollback(self):
+        svc_ps1 = ROOT / "packaging" / "windows" / "service.ps1"
+        with TemporaryDirectory() as tmp:
+            ps_script = Path(tmp) / "test_service_acl.ps1"
+            ps_script.write_text(
+                f"""
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+. "{svc_ps1}"
+
+$tmp = "{tmp}"
+$protectedRoot = Join-Path $tmp "protected-services"
+$svcDir = Join-Path $protectedRoot "openvpn-go-server"
+$pkiDir = Join-Path $svcDir "pki"
+New-Item -ItemType Directory -Force -Path $pkiDir | Out-Null
+
+$fakeBin = Join-Path $tmp "openvpn-go.exe"
+Set-Content -LiteralPath $fakeBin -Value "placeholder"
+$cert = Join-Path $pkiDir "server.crt"
+$key = Join-Path $pkiDir "server.key"
+$ca = Join-Path $pkiDir "ca.crt"
+$tlsKey = Join-Path $pkiDir "ta.key"
+Set-Content -LiteralPath $cert -Value "cert"
+Set-Content -LiteralPath $key -Value "key"
+Set-Content -LiteralPath $ca -Value "ca"
+Set-Content -LiteralPath $tlsKey -Value "ta"
+
+$serverJson = Join-Path $svcDir "server.json"
+@{{
+    network = "udp"
+    listen = "127.0.0.1:1194"
+    certificate_file = "pki/server.crt"
+    key_file = "pki/server.key"
+    client_ca_file = "pki/ca.crt"
+    control_protection = @{{ mode = "tls-crypt"; key_file = "pki/ta.key" }}
+}} | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $serverJson -Encoding UTF8
+
+$currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$testAllowedSids = @("S-1-5-18", "S-1-5-32-544", $currentSid) | Select-Object -Unique
+$noopElev = {{ }}
+$noSvc = {{ param($n) $false }}
+$okVal = {{ param($b, $a) $global:LASTEXITCODE = 0 }}
+
+# 1. Unsafe configuration directory (outside ProtectedRoot) must fail before touching ACL or registering service.
+$unsafeDir = Join-Path $tmp "user-desktop"
+New-Item -ItemType Directory -Force -Path $unsafeDir | Out-Null
+$unsafeCfg = Join-Path $unsafeDir "server.json"
+Copy-Item -LiteralPath $serverJson -Destination $unsafeCfg
+$regCalled = $false
+$threw = $false
+try {{
+    Install-OpenVpnService -Role server -ServiceName "test-unsafe" -BinaryPath $fakeBin `
+        -ConfigPath $unsafeCfg -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids `
+        -ElevationCheck $noopElev -ServiceExistsCheck $noSvc -ValidateRunner $okVal `
+        -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
+}} catch {{
+    if ($_.Exception.Message -match "Unsafe configuration directory") {{ $threw = $true }}
+}}
+if (-not $threw -or $regCalled) {{ throw "Test 1 failed: unsafe config dir was not rejected cleanly" }}
+
+# 2. Private key outside protected directory must be rejected before touching ACLs.
+$outsideKey = Join-Path $tmp "outside.key"
+Set-Content -LiteralPath $outsideKey -Value "secret"
+$badKeyJson = Join-Path $svcDir "bad-key-server.json"
+@{{
+    network = "udp"
+    listen = "127.0.0.1:1194"
+    certificate_file = "pki/server.crt"
+    key_file = $outsideKey
+    client_ca_file = "pki/ca.crt"
+}} | ConvertTo-Json | Set-Content -LiteralPath $badKeyJson -Encoding UTF8
+$threw = $false
+try {{
+    Install-OpenVpnService -Role server -ServiceName "test-badkey" -BinaryPath $fakeBin `
+        -ConfigPath $badKeyJson -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids `
+        -ElevationCheck $noopElev -ServiceExistsCheck $noSvc -ValidateRunner $okVal `
+        -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
+}} catch {{
+    if ($_.Exception.Message -match "outside protected service directory") {{ $threw = $true }}
+}}
+if (-not $threw -or $regCalled) {{ throw "Test 2 failed: outside private key was not rejected" }}
+
+# 3. icacls failure (non-zero exit code) must fail and roll back prior SDDL, never calling New-Service.
+$failIcacls = Join-Path $tmp "fail-icacls.cmd"
+Set-Content -LiteralPath $failIcacls -Value "@echo off`r`nexit /b 5"
+$origSddl = (Get-Acl -LiteralPath $svcDir).Sddl
+$threw = $false
+try {{
+    Install-OpenVpnService -Role server -ServiceName "test-icacls-fail" -BinaryPath $fakeBin `
+        -ConfigPath $serverJson -ProtectedRoot $protectedRoot -IcaclsPath $failIcacls `
+        -AllowedSids $testAllowedSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+        -ValidateRunner $okVal -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
+}} catch {{
+    if ($_.Exception.Message -match "icacls.exe failed") {{ $threw = $true }}
+}}
+if (-not $threw -or $regCalled) {{ throw "Test 3 failed: icacls non-zero exit did not abort" }}
+if ((Get-Acl -LiteralPath $svcDir).Sddl -ne $origSddl) {{ throw "Test 3 failed: SDDL not preserved" }}
+
+# 4. ACL verification failure (icacls exits 0 without actually protecting ACL) must fail and never call New-Service.
+$noopIcacls = Join-Path $tmp "noop-icacls.cmd"
+Set-Content -LiteralPath $noopIcacls -Value "@echo off`r`nexit /b 0"
+$threw = $false
+try {{
+    Install-OpenVpnService -Role server -ServiceName "test-acl-verify-fail" -BinaryPath $fakeBin `
+        -ConfigPath $serverJson -ProtectedRoot $protectedRoot -IcaclsPath $noopIcacls `
+        -AllowedSids $testAllowedSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+        -ValidateRunner $okVal -ServiceRegistrar {{ param($n,$b,$r) $script:regCalled = $true }}
+}} catch {{
+    if ($_.Exception.Message -match "ACL verification failed") {{ $threw = $true }}
+}}
+if (-not $threw -or $regCalled) {{ throw "Test 4 failed: ACL verification did not reject unprotected ACL" }}
+
+# 5. Service registration failure must roll back ACLs applied by real icacls.exe.
+$origDirProtected = (Get-Acl -LiteralPath $svcDir).AreAccessRulesProtected
+$origKeyProtected = (Get-Acl -LiteralPath $key).AreAccessRulesProtected
+$threw = $false
+try {{
+    Install-OpenVpnService -Role server -ServiceName "test-reg-fail" -BinaryPath $fakeBin `
+        -ConfigPath $serverJson -ProtectedRoot $protectedRoot -AllowedSids $testAllowedSids `
+        -ElevationCheck $noopElev -ServiceExistsCheck $noSvc -ValidateRunner $okVal `
+        -ServiceRegistrar {{ param($n,$b,$r) throw "simulated SCM registration failure" }}
+}} catch {{
+    if ($_.Exception.Message -match "simulated SCM registration failure") {{ $threw = $true }}
+}}
+if (-not $threw) {{ throw "Test 5 failed: registration failure did not propagate" }}
+if ((Get-Acl -LiteralPath $svcDir).AreAccessRulesProtected -ne $origDirProtected) {{
+    throw "Test 5 failed: svcDir ACL was not rolled back after registration failure"
+}}
+if ((Get-Acl -LiteralPath $key).AreAccessRulesProtected -ne $origKeyProtected) {{
+    throw "Test 5 failed: private key ACL was not rolled back after registration failure"
+}}
+
+# 6. Client role with -CredentialsFile and -ProfileRoot passes identical options to validate and run, protects ACLs.
+$cliSvcDir = Join-Path $protectedRoot "openvpn-go-client"
+$cliRoot = Join-Path $cliSvcDir "pki"
+New-Item -ItemType Directory -Force -Path $cliRoot | Out-Null
+$cliOvpn = Join-Path $cliSvcDir "client.ovpn"
+$cliCreds = Join-Path $cliSvcDir "auth.txt"
+Set-Content -LiteralPath $cliOvpn -Value "client"
+Set-Content -LiteralPath $cliCreds -Value "user`npass"
+$seenValArgs = @()
+$seenBinPath = ""
+Install-OpenVpnService -Role client -ServiceName "test-client-ok" -BinaryPath $fakeBin `
+    -ConfigPath $cliOvpn -ProtectedRoot $protectedRoot -CredentialsFile $cliCreds -ProfileRoot $cliRoot `
+    -AllowedSids $testAllowedSids -ElevationCheck $noopElev -ServiceExistsCheck $noSvc `
+    -ValidateRunner {{ param($b, $a) $script:seenValArgs = $a; $global:LASTEXITCODE = 0 }} `
+    -ServiceRegistrar {{ param($n, $bp, $r) $script:seenBinPath = $bp }}
+if (-not ($seenValArgs -contains "--credentials-file") -or -not ($seenValArgs -contains $cliCreds)) {{
+    throw "Test 6 failed: validate args missing --credentials-file"
+}}
+if (-not ($seenValArgs -contains "--root") -or -not ($seenValArgs -contains $cliRoot)) {{
+    throw "Test 6 failed: validate args missing --root"
+}}
+if (-not ($seenValArgs -contains "--service")) {{
+    throw "Test 6 failed: validate args missing --service"
+}}
+if ($seenBinPath -notlike "*--credentials-file `"$cliCreds`"*" -or $seenBinPath -notlike "*--root `"$cliRoot`"*") {{
+    throw "Test 6 failed: registered service BinaryPathName missing credentials/root options: $seenBinPath"
+}}
+Assert-ProtectedAcl -Path $cliSvcDir -AllowedSids $testAllowedSids
+Assert-ProtectedAcl -Path $cliCreds -AllowedSids $testAllowedSids
+Write-Output "ALL_SERVICE_ACL_TESTS_OK"
+""",
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ps_script)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            self.assertIn("ALL_SERVICE_ACL_TESTS_OK", res.stdout)
+
+    @unittest.skipUnless(platform.system() == "Windows", "Windows install.ps1 rollback test runs on Windows")
+    def test_windows_installer_wintun_failure_rolls_back_upgrade(self):
+        # Build a real minimal executable (or reuse cmd.exe? Better: compile tiny dummy go binary
+        # or test with a real compiled openvpn-go.exe? We can copy cmd / or compile tiny .exe with go!).
+        # Actually, let's check if go.exe is on PATH or locate a valid PE binary, or build a tiny stub!
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            install_dir = root / "install"
+            cfg_dir = root / "config"
+            cfg_dir.mkdir(parents=True)
+            user_cfg = cfg_dir / "client.ovpn"
+            user_cfg.write_text("# user-owned windows config\n", encoding="utf-8")
+
+            # Use real Windows where.exe as a harmless PE binary that exits 0 on `--version`?
+            # No, `where.exe --version` exits 1! Instead, create a tiny real PE via `csc.exe`
+            # (always present in .NET Framework on Windows) that prints the version string!
+            csc = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+            if not csc.is_file():
+                self.skipTest("csc.exe unavailable to compile stub executable")
+
+            def make_exe(version: str) -> bytes:
+                src = root / f"stub_{version}.cs"
+                out = root / f"stub_{version}.exe"
+                src.write_text(
+                    f'using System; class P {{ static int Main() {{ Console.WriteLine("openvpn-go {version}"); return 0; }} }}\n',
+                    encoding="utf-8",
+                )
+                r = subprocess.run([str(csc), "/nologo", f"/out:{out}", str(src)], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                return out.read_bytes()
+
+            exe_v1 = make_exe("v0.3.0")
+            exe_v2 = make_exe("v0.3.1")
+            a1 = make_windows_archive(root, "v0.3.0", exe_v1, extra_entry=("openvpn-go-v0.3.0-windows-amd64/windows/service.ps1", "# v0.3.0\n"))
+            s1 = root / "SHA256SUMS.1"
+            s1.write_text(f"{sha256_file(a1)}  {a1.name}\n", encoding="utf-8")
+
+            r1 = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_PS1),
+                    "-Version", "v0.3.0", "-InstallDir", str(install_dir), "-ConfigDir", str(cfg_dir),
+                    "-ArchivePath", str(a1), "-ChecksumsPath", str(s1),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            out1 = subprocess.check_output([str(install_dir / "openvpn-go.exe"), "--version"], text=True)
+            self.assertIn("v0.3.0", out1)
+            self.assertIn("# v0.3.0", (install_dir / "service.ps1").read_text(encoding="utf-8"))
+
+            # Attempt upgrade to v0.3.1 with a corrupted Wintun ZIP -> must fail AND roll back binaries & service.ps1!
+            a2 = make_windows_archive(root, "v0.3.1", exe_v2, extra_entry=("openvpn-go-v0.3.1-windows-amd64/windows/service.ps1", "# v0.3.1\n"))
+            s2 = root / "SHA256SUMS.2"
+            s2.write_text(f"{sha256_file(a2)}  {a2.name}\n", encoding="utf-8")
+            bad_wintun = root / "bad-wintun.zip"
+            bad_wintun.write_bytes(b"corrupted-not-wintun")
+
+            r2 = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(INSTALL_PS1),
+                    "-Version", "v0.3.1", "-InstallDir", str(install_dir), "-ConfigDir", str(cfg_dir),
+                    "-ArchivePath", str(a2), "-ChecksumsPath", str(s2),
+                    "-InstallWintun", "-WintunArchivePath", str(bad_wintun),
+                ],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(r2.returncode, 0, "expected corrupted Wintun upgrade to fail")
+            # Previous v0.3.0 executable and service.ps1 MUST be restored cleanly!
+            out_after = subprocess.check_output([str(install_dir / "openvpn-go.exe"), "--version"], text=True)
+            self.assertIn("v0.3.0", out_after)
+            self.assertIn("# v0.3.0", (install_dir / "service.ps1").read_text(encoding="utf-8"))
+            self.assertFalse((install_dir / "wintun.dll").exists())
+            self.assertEqual(user_cfg.read_text(encoding="utf-8"), "# user-owned windows config\n")
 
 
 if __name__ == "__main__":

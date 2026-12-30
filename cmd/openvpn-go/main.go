@@ -221,9 +221,11 @@ type profileFlags struct {
 }
 
 func bindProfileFlags(fs *flag.FlagSet, pf *profileFlags, withCredentials bool) {
-	fs.StringVar(&pf.rootDir, "root", "", "authorized directory for external profile file references")
+	defaultRoot := strings.TrimSpace(os.Getenv("OPENVPN_GO_PROFILE_ROOT"))
+	fs.StringVar(&pf.rootDir, "root", defaultRoot, "authorized directory for external profile file references (default $OPENVPN_GO_PROFILE_ROOT)")
 	if withCredentials {
-		fs.StringVar(&pf.credentialsFile, "credentials-file", "", "two-line OpenVPN username/password file")
+		defaultCreds := strings.TrimSpace(os.Getenv("OPENVPN_GO_CREDENTIALS_FILE"))
+		fs.StringVar(&pf.credentialsFile, "credentials-file", defaultCreds, "two-line OpenVPN username/password file (default $OPENVPN_GO_CREDENTIALS_FILE)")
 	}
 	fs.BoolVar(&pf.allowPasswordOnly, "allow-password-only", false, "authorize profiles without client certificate/key")
 	fs.BoolVar(&pf.allowCompatHints, "allow-compat-hints", false, "ignore curated compatibility hints without enabling scripts, compression or CBC")
@@ -266,6 +268,9 @@ func (pf *profileFlags) toOptions() (profile.Options, error) {
 func openProfileMaterial(pf *profileFlags, opts *profile.Options) (func(), error) {
 	var closeRoot func()
 	if pf.credentialsFile != "" {
+		if strings.ContainsAny(pf.credentialsFile, "\r\n\x00") {
+			return nil, errors.New("invalid credentials file path")
+		}
 		creds, err := profile.ReadCredentialsFile(pf.credentialsFile)
 		if err != nil {
 			return nil, err
@@ -273,6 +278,9 @@ func openProfileMaterial(pf *profileFlags, opts *profile.Options) (func(), error
 		opts.Credentials = creds
 	}
 	if pf.rootDir != "" {
+		if strings.ContainsAny(pf.rootDir, "\r\n\x00") {
+			return nil, errors.New("invalid authorized reference root directory")
+		}
 		root, err := os.OpenRoot(pf.rootDir)
 		if err != nil {
 			return nil, errors.New("could not open authorized reference root directory")
@@ -284,6 +292,13 @@ func openProfileMaterial(pf *profileFlags, opts *profile.Options) (func(), error
 		closeRoot = func() {}
 	}
 	return closeRoot, nil
+}
+
+func validateServiceClientConfig(cfg client.Config) error {
+	if cfg.Authentication.Interactive() || cfg.Retry.AuthRetry == client.AuthRetryInteract {
+		return errors.New("interactive authentication or challenge profiles are unsupported in non-interactive --service mode")
+	}
+	return nil
 }
 
 func runInspect(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -433,9 +448,10 @@ func runClientValidate(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(io.Discard)
 	configPath := fs.String("config", "", "path to client .ovpn profile")
 	asJSON := fs.Bool("json", false, "output structured JSON summary")
+	useService := fs.Bool("service", false, "enforce non-interactive service-mode profile restrictions")
 	var pf profileFlags
 	bindProfileFlags(fs, &pf, true)
-	usage := "Usage: openvpn-go client validate --config client.ovpn [--credentials-file FILE] [--root DIR] [--json] [capability flags]\n"
+	usage := "Usage: openvpn-go client validate --config client.ovpn [--credentials-file FILE] [--root DIR] [--service] [--json] [capability flags]\n"
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)
@@ -455,6 +471,12 @@ func runClientValidate(args []string, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintln(stderr, "openvpn-go client validate:", err)
 		return exitConfig
+	}
+	if *useService {
+		if err := validateServiceClientConfig(cfg); err != nil {
+			fmt.Fprintln(stderr, "openvpn-go client validate:", err)
+			return exitConfig
+		}
 	}
 	if *asJSON {
 		out := struct {
@@ -663,6 +685,12 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		}
 		fmt.Fprintln(stderr, "openvpn-go client run:", err)
 		return exitConfig
+	}
+	if *useService {
+		if err := validateServiceClientConfig(cfg); err != nil {
+			fmt.Fprintln(stderr, "openvpn-go client run:", err)
+			return exitConfig
+		}
 	}
 	for _, w := range warnings {
 		fmt.Fprintln(stderr, "warning:", w)

@@ -284,13 +284,20 @@ try {
 
     New-Item -ItemType Directory -Force -Path $InstallDir, $ConfigDir | Out-Null
 
-    # Back up existing binaries for rollback on upgrade failure.
-    foreach ($bin in $bins) {
-        $existing = Join-Path $InstallDir $bin
+    # Back up all managed installation files for full transactional rollback on
+    # any failure, including optional Wintun installation or post-copy steps.
+    $managedFiles = @("openvpn-go.exe", "ovpn-inspect.exe", "service.ps1", "wintun.dll", "Wintun.LICENSE.txt")
+    foreach ($file in $managedFiles) {
+        $existing = Join-Path $InstallDir $file
         if (Test-Path -LiteralPath $existing -PathType Leaf) {
-            Copy-Item -LiteralPath $existing -Destination (Join-Path $backup $bin) -Force
+            Copy-Item -LiteralPath $existing -Destination (Join-Path $backup $file) -Force
         }
     }
+
+    $createdExamples = New-Object System.Collections.Generic.List[string]
+    $pathModified = $false
+    $pathScope = if ($elevated) { "Machine" } else { "User" }
+    $previousPath = $null
 
     try {
         foreach ($bin in $bins) {
@@ -300,53 +307,64 @@ try {
         }
         $svcSrc = Join-Path $stage "windows\service.ps1"
         if (Test-Path -LiteralPath $svcSrc -PathType Leaf) {
-            Copy-Item -LiteralPath $svcSrc -Destination (Join-Path $InstallDir "service.ps1") -Force
+            $tmpSvc = Join-Path $InstallDir ".service.ps1.new"
+            Copy-Item -LiteralPath $svcSrc -Destination $tmpSvc -Force
+            Move-Item -LiteralPath $tmpSvc -Destination (Join-Path $InstallDir "service.ps1") -Force
         }
         $exePath = Join-Path $InstallDir "openvpn-go.exe"
         & $exePath --version | Out-Null
         if ($LASTEXITCODE -ne 0) {
             Fail "installed openvpn-go.exe --version exited with $LASTEXITCODE"
         }
+
+        # Copy examples only if absent; never overwrite user configuration.
+        $exDir = Join-Path $stage "examples"
+        if (Test-Path -LiteralPath $exDir -PathType Container) {
+            $dstExDir = Join-Path $ConfigDir "examples"
+            New-Item -ItemType Directory -Force -Path $dstExDir | Out-Null
+            Get-ChildItem -LiteralPath $exDir -File | ForEach-Object {
+                $dstFile = Join-Path $dstExDir $_.Name
+                if (-not (Test-Path -LiteralPath $dstFile)) {
+                    Copy-Item -LiteralPath $_.FullName -Destination $dstFile
+                    $createdExamples.Add($dstFile)
+                }
+            }
+        }
+
+        if ($InstallWintun) {
+            Install-VerifiedWintun -TargetDir $InstallDir -Arch $arch -LocalZip $WintunArchivePath
+        }
+
+        if ($AddToPath) {
+            $previousPath = [Environment]::GetEnvironmentVariable("Path", $pathScope)
+            $entries = @()
+            if ($previousPath) { $entries = $previousPath.Split(';') | Where-Object { $_ -ne "" } }
+            if (-not ($entries | Where-Object { $_.TrimEnd('\').Equals($InstallDir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) })) {
+                $newPath = ($entries + $InstallDir) -join ';'
+                [Environment]::SetEnvironmentVariable("Path", $newPath, $pathScope)
+                $pathModified = $true
+                Write-Output "Added $InstallDir to $pathScope PATH"
+            }
+        }
     } catch {
-        foreach ($bin in $bins) {
-            $bak = Join-Path $backup $bin
-            $dst = Join-Path $InstallDir $bin
+        foreach ($file in $managedFiles) {
+            $bak = Join-Path $backup $file
+            $dst = Join-Path $InstallDir $file
+            $tmpNew = Join-Path $InstallDir ".$file.new"
+            Remove-Item -LiteralPath $tmpNew -Force -ErrorAction SilentlyContinue
             if (Test-Path -LiteralPath $bak -PathType Leaf) {
                 Copy-Item -LiteralPath $bak -Destination $dst -Force -ErrorAction SilentlyContinue
             } else {
                 Remove-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue
             }
         }
+        foreach ($exFile in $createdExamples) {
+            Remove-Item -LiteralPath $exFile -Force -ErrorAction SilentlyContinue
+        }
+        if ($pathModified) {
+            [Environment]::SetEnvironmentVariable("Path", $previousPath, $pathScope)
+        }
         throw
-    }
-
-    # Copy examples only if absent; never overwrite user configuration.
-    $exDir = Join-Path $stage "examples"
-    if (Test-Path -LiteralPath $exDir -PathType Container) {
-        $dstExDir = Join-Path $ConfigDir "examples"
-        New-Item -ItemType Directory -Force -Path $dstExDir | Out-Null
-        Get-ChildItem -LiteralPath $exDir -File | ForEach-Object {
-            $dstFile = Join-Path $dstExDir $_.Name
-            if (-not (Test-Path -LiteralPath $dstFile)) {
-                Copy-Item -LiteralPath $_.FullName -Destination $dstFile
-            }
-        }
-    }
-
-    if ($InstallWintun) {
-        Install-VerifiedWintun -TargetDir $InstallDir -Arch $arch -LocalZip $WintunArchivePath
-    }
-
-    if ($AddToPath) {
-        $scope = if ($elevated) { "Machine" } else { "User" }
-        $currentPath = [Environment]::GetEnvironmentVariable("Path", $scope)
-        $entries = @()
-        if ($currentPath) { $entries = $currentPath.Split(';') | Where-Object { $_ -ne "" } }
-        if (-not ($entries | Where-Object { $_.TrimEnd('\').Equals($InstallDir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase) })) {
-            $newPath = ($entries + $InstallDir) -join ';'
-            [Environment]::SetEnvironmentVariable("Path", $newPath, $scope)
-            Write-Output "Added $InstallDir to $scope PATH"
-        }
     }
 
     Write-Output "Installed openvpn-go $Version ($target) into $InstallDir"

@@ -830,3 +830,84 @@ func TestDefaultJournalDirIsStableAndPrivate(t *testing.T) {
 		t.Fatalf("default journal dir %q must not live inside shared temp dir %q", first, tmpClean)
 	}
 }
+
+func TestServiceCredentialsAndProfileRootFromEnvAndFlags(t *testing.T) {
+	dir := t.TempDir()
+	pki, _, _, _ := writeTestPKI(t, dir)
+
+	// Write external CA/cert/key inside authorized profile root + separate credentials file.
+	rootDir := filepath.Join(dir, "profile-root")
+	if err := os.MkdirAll(rootDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "ca.crt"), pki.CA, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "client.crt"), pki.Client.Certificate, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootDir, "client.key"), pki.Client.PrivateKey, 0600); err != nil {
+		t.Fatal(err)
+	}
+	credsPath := filepath.Join(dir, "auth.txt")
+	const secretUser = "svc-user-sentinel"
+	const secretPass = "svc-pass-sentinel-98765"
+	if err := os.WriteFile(credsPath, []byte(secretUser+"\n"+secretPass+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ovpn := fmt.Sprintf(
+		"client\ndev tun\nproto udp\nremote %s 1194\nremote-cert-tls server\nauth-user-pass\nca ca.crt\ncert client.crt\nkey client.key\n",
+		testkit.TestServerName,
+	)
+	profilePath := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(profilePath, []byte(ovpn), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without credentials/root paths, validation fails closed.
+	t.Setenv("OPENVPN_GO_CREDENTIALS_FILE", "")
+	t.Setenv("OPENVPN_GO_PROFILE_ROOT", "")
+	var stdout, stderr bytes.Buffer
+	if code := run(t.Context(), []string{"client", "validate", "--config", profilePath, "--service"}, nil, &stdout, &stderr, defaultHooks()); code != exitConfig {
+		t.Fatalf("missing service credentials/root exit = %d, want %d", code, exitConfig)
+	}
+
+	// With path-only env vars (matching systemd EnvironmentFile), validation passes
+	// and never leaks secret credential values into stdout or stderr.
+	t.Setenv("OPENVPN_GO_CREDENTIALS_FILE", credsPath)
+	t.Setenv("OPENVPN_GO_PROFILE_ROOT", rootDir)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{"client", "validate", "--config", profilePath, "--service", "--json"}, nil, &stdout, &stderr, defaultHooks()); code != exitOK {
+		t.Fatalf("env-configured service validate exit = %d, stderr=%s", code, stderr.String())
+	}
+	combined := stdout.String() + stderr.String()
+	if strings.Contains(combined, secretUser) || strings.Contains(combined, secretPass) {
+		t.Fatalf("service validation leaked credentials: %s", combined)
+	}
+
+	// Explicit --credentials-file and --root flags also work identically (Windows service.ps1 path).
+	t.Setenv("OPENVPN_GO_CREDENTIALS_FILE", "")
+	t.Setenv("OPENVPN_GO_PROFILE_ROOT", "")
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{
+		"client", "validate", "--config", profilePath, "--service",
+		"--credentials-file", credsPath, "--root", rootDir,
+	}, nil, &stdout, &stderr, defaultHooks()); code != exitOK {
+		t.Fatalf("flag-configured service validate exit = %d, stderr=%s", code, stderr.String())
+	}
+
+	// Interactive static-challenge profile is rejected in --service mode.
+	interactivePath := filepath.Join(dir, "interactive.ovpn")
+	_ = os.WriteFile(interactivePath, []byte(ovpn+"static-challenge \"Enter OTP\" 1\n"), 0600)
+	stdout.Reset()
+	stderr.Reset()
+	if code := run(t.Context(), []string{
+		"client", "validate", "--config", interactivePath, "--service",
+		"--credentials-file", credsPath, "--root", rootDir,
+	}, nil, &stdout, &stderr, defaultHooks()); code != exitConfig {
+		t.Fatalf("interactive profile in --service mode exit = %d, want %d (stderr=%s)", code, exitConfig, stderr.String())
+	}
+}
