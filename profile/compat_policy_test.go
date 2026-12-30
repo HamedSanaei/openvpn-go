@@ -3,6 +3,8 @@ package profile
 import (
 	"encoding/json"
 	"errors"
+	"io/fs"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -225,20 +227,214 @@ func TestReportRetainsUnmatchedPolicyDiagnostic(t *testing.T) {
 	}
 }
 
-func TestCapabilityImportOptionConflicts(t *testing.T) {
-	for _, opts := range []Options{
-		{ServerTrustMode: ServerTrustCommonName},
-		{ServerTrustMode: ServerTrustRemoteIPSAN, ServerName: "example"},
-		{ServerName: "example"},
-		{AllowCompatHints: true, ExpressVPNManual: true},
+func TestLegacyAndCapabilityImportEquivalence(t *testing.T) {
+	pki := testkit.NewPKI(t)
+	ca, mutualTLS := section("ca", pki.CA), inlinePKI(pki)
+	creds := &client.Credentials{Username: "fixture-user", Password: "fixture-secret-password"}
+	tlsAuth := section("tls-auth", staticFixture())
+	tlsCrypt := section("tls-crypt", staticFixture())
+
+	const protonBody = "client\ndev tun\nremote 192.0.2.9 443 tcp4\nremote 192.0.2.10 8443 tcp4\n" +
+		"remote-random\nauth-user-pass\nremote-cert-tls server\nsetenv CLIENT_CERT 0\n" +
+		"mssfix 0\ntun-mtu 1500\nreneg-sec 0\ncipher AES-256-GCM\nblock-outside-dns\n" + compatDNSHooks
+	const expressBody = "tls-client\npull\ndev tun\nremote vpn.example.test 1194 udp\n" +
+		"ns-cert-type server\nverify-x509-name test-server- name-prefix\nauth-user-pass\n" +
+		"fragment 1300\ncomp-lzo no\nmssfix 1200\nfast-io\nroute-method exe\nroute-delay 2\n" +
+		"sndbuf 524288\nrcvbuf 524288\ncipher AES-256-GCM\nauth SHA512\nkey-direction 1\n"
+	const pritunlBody = "client\ndev tun\nremote vpn.example.test 1194 udp\nremote-cert-tls server\n" +
+		"ignore-unknown-option data-ciphers\nignore-unknown-option block-outside-dns\n" +
+		"setenv UV_ID synthetic-id\nsetenv UV_NAME synthetic-name\nmute 4\npush-peer-info\n" +
+		"ping 10\nping-restart 60\nsndbuf 393216\nrcvbuf 393216\ncipher AES-256-CBC\n" +
+		"data-ciphers AES-256-GCM:AES-256-CBC\nreneg-sec 2592000\nblock-outside-dns\n"
+	const accessAutoBody = "client\ndev tun\nremote vpn.example.test 1194 udp\nremote vpn.example.test 443 tcp\n" +
+		"remote-cert-tls server\ntls-version-min 1.3\nreneg-sec 604800\ntun-mtu 1420\n" +
+		"cipher AES-256-CBC\npush-peer-info\nverb 3\n"
+	const accessLockedBody = "client\ndev tun\nremote vpn.example.test 1194 udp\nremote-cert-tls server\n" +
+		"auth-user-pass\nsetenv CLIENT_CERT 0\ncipher AES-256-CBC\npush-peer-info\n"
+
+	for _, tc := range []struct {
+		name    string
+		body    string
+		legacy  Options
+		generic Options
+		express bool
+	}{
+		{
+			name:    "ProtonVPN exact CN",
+			body:    protonBody + ca + tlsCrypt,
+			legacy:  Options{ProtonVPNServerName: testkit.TestServerName, AllowPasswordOnly: true, Credentials: creds},
+			generic: Options{AllowCompatHints: true, AllowPasswordOnly: true, ServerTrustMode: ServerTrustCommonName, ServerName: testkit.TestServerName, Credentials: creds},
+		},
+		{
+			name:    "ProtonVPN remote IP SAN",
+			body:    protonBody + ca + tlsCrypt,
+			legacy:  Options{ProtonVPNVerifyIP: true, AllowPasswordOnly: true, Credentials: creds},
+			generic: Options{AllowCompatHints: true, AllowPasswordOnly: true, ServerTrustMode: ServerTrustRemoteIPSAN, Credentials: creds},
+		},
+		{
+			name:    "ExpressVPN UDP manual",
+			body:    expressBody + mutualTLS + tlsAuth,
+			legacy:  Options{ExpressVPNManual: true, Credentials: creds},
+			generic: Options{AllowCompatHints: true, AllowLegacyUDPFragmentation: true, AllowCNPrefixFallback: true, Credentials: creds},
+			express: true,
+		},
+		{
+			name:    "Pritunl export",
+			body:    pritunlBody + mutualTLS,
+			legacy:  Options{PritunlServerName: testkit.TestServerName},
+			generic: Options{AllowCompatHints: true, ServerTrustMode: ServerTrustCommonName, ServerName: testkit.TestServerName},
+		},
+		{
+			name:    "Access Server auto-login",
+			body:    accessAutoBody + mutualTLS,
+			legacy:  Options{AccessServerName: "OpenVPN Server"},
+			generic: Options{AllowCompatHints: true, ServerTrustMode: ServerTrustCommonName, ServerName: "OpenVPN Server"},
+		},
+		{
+			name:    "Access Server locked password-only",
+			body:    accessLockedBody + ca,
+			legacy:  Options{AccessServerName: "OpenVPN Server", AllowPasswordOnly: true, Credentials: creds},
+			generic: Options{AllowCompatHints: true, AllowPasswordOnly: true, ServerTrustMode: ServerTrustCommonName, ServerName: "OpenVPN Server", Credentials: creds},
+		},
 	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.legacy.ValidateImportPolicy(); err != nil {
+				t.Fatalf("legacy ValidateImportPolicy: %v", err)
+			}
+			if err := tc.generic.ValidateImportPolicy(); err != nil {
+				t.Fatalf("generic ValidateImportPolicy: %v", err)
+			}
+			legacyCfg, legacyWarn, err := Parse(strings.NewReader(tc.body), tc.legacy)
+			if err != nil {
+				t.Fatalf("legacy Parse: %v", err)
+			}
+			genericCfg, genericWarn, err := Parse(strings.NewReader(tc.body), tc.generic)
+			if err != nil {
+				t.Fatalf("generic Parse: %v", err)
+			}
+			if len(legacyCfg.Endpoints) != len(genericCfg.Endpoints) ||
+				legacyCfg.RemoteRandom != genericCfg.RemoteRandom ||
+				legacyCfg.RekeyInterval != genericCfg.RekeyInterval ||
+				legacyCfg.DisableTimedRekey != genericCfg.DisableTimedRekey ||
+				legacyCfg.TLS.RequireServerUsage != genericCfg.TLS.RequireServerUsage ||
+				legacyCfg.TLS.AllowPasswordOnly != genericCfg.TLS.AllowPasswordOnly ||
+				legacyCfg.TLS.MinVersion != genericCfg.TLS.MinVersion ||
+				legacyCfg.Control.Mode != genericCfg.Control.Mode ||
+				legacyCfg.Control.Direction != genericCfg.Control.Direction ||
+				legacyCfg.Control.Digest != genericCfg.Control.Digest ||
+				!slices.Equal(legacyCfg.DataCiphers, genericCfg.DataCiphers) {
+				t.Fatalf("config divergence:\nlegacy:  %+v\ngeneric: %+v", legacyCfg, genericCfg)
+			}
+			for i := range legacyCfg.Endpoints {
+				le, ge := legacyCfg.Endpoints[i], genericCfg.Endpoints[i]
+				if tc.express {
+					if le.ExpressVPNFragmentSize != 1300 || le.FragmentSize != 0 ||
+						ge.ExpressVPNFragmentSize != 0 || ge.FragmentSize != 1300 || !ge.UncompressedLZO {
+						t.Fatalf("unexpected ExpressVPN framing mapping: legacy=%+v generic=%+v", le, ge)
+					}
+					le.ExpressVPNFragmentSize, ge.FragmentSize, ge.UncompressedLZO = 0, 0, false
+				}
+				if le != ge {
+					t.Fatalf("endpoint[%d] divergence:\nlegacy:  %+v\ngeneric: %+v", i, le, ge)
+				}
+			}
+			if !slices.Equal(legacyWarn, genericWarn) {
+				t.Fatalf("warnings divergence:\nlegacy:  %v\ngeneric: %v", legacyWarn, genericWarn)
+			}
+			for _, pair := range []struct {
+				label string
+				cfg   client.Config
+				opts  Options
+			}{
+				{"legacy", legacyCfg, tc.legacy},
+				{"generic", genericCfg, tc.generic},
+			} {
+				c, err := client.New(pair.cfg)
+				if err != nil {
+					t.Fatalf("%s client.New: %v", pair.label, err)
+				}
+				c.Close()
+				report, err := InspectWithOptions(strings.NewReader(tc.body), pair.opts)
+				if err != nil || report.Incomplete {
+					t.Fatalf("%s InspectWithOptions: report=%+v err=%v", pair.label, report, err)
+				}
+				for _, entry := range report.Entries {
+					if entry.Capability == Rejected || entry.Capability == PolicyDisabled {
+						t.Fatalf("%s InspectWithOptions rejected directive: %+v", pair.label, entry)
+					}
+				}
+				raw, err := json.Marshal(report)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, secret := range []string{"fixture-user", "fixture-secret-password", "synthetic-id", "synthetic-name"} {
+					if strings.Contains(string(raw), secret) {
+						t.Fatalf("%s InspectWithOptions leaked secret %q", pair.label, secret)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCapabilityImportOptionConflicts(t *testing.T) {
+	conflictCases := []struct {
+		name      string
+		opts      Options
+		code      Code
+		directive string
+	}{
+		{"common-name without name", Options{ServerTrustMode: ServerTrustCommonName}, CodeConflict, "verify-x509-name"},
+		{"remote-ip-san with name", Options{ServerTrustMode: ServerTrustRemoteIPSAN, ServerName: "example"}, CodeConflict, "verify-x509-name"},
+		{"auto trust with name", Options{ServerName: "example"}, CodeConflict, "verify-x509-name"},
+		{"unknown trust mode", Options{ServerTrustMode: ServerTrustMode("unknown")}, CodeValue, "verify-x509-name"},
+		{"control char server name", Options{ServerTrustMode: ServerTrustCommonName, ServerName: "bad\x00name"}, CodeValue, "verify-x509-name"},
+		{"legacy express + compat hints", Options{AllowCompatHints: true, ExpressVPNManual: true}, CodeConflict, "verify-x509-name"},
+		{"legacy express + udp frag", Options{AllowLegacyUDPFragmentation: true, ExpressVPNManual: true}, CodeConflict, "verify-x509-name"},
+		{"legacy express + stub framing", Options{AllowStubFraming: true, ExpressVPNManual: true}, CodeConflict, "verify-x509-name"},
+		{"legacy express + cn prefix", Options{AllowCNPrefixFallback: true, ExpressVPNManual: true}, CodeConflict, "verify-x509-name"},
+		{"legacy proton + server trust", Options{ProtonVPNServerName: "vpn.example.test", ServerTrustMode: ServerTrustRemoteIPSAN}, CodeConflict, "verify-x509-name"},
+		{"legacy proton ip + compat hints", Options{ProtonVPNVerifyIP: true, AllowCompatHints: true}, CodeConflict, "verify-x509-name"},
+		{"legacy access + stub framing", Options{AccessServerName: "OpenVPN Server", AllowStubFraming: true}, CodeConflict, "verify-x509-name"},
+		{"legacy pritunl + cn prefix", Options{PritunlServerName: "vpn.example.test", AllowCNPrefixFallback: true}, CodeConflict, "verify-x509-name"},
+		{"two legacy modes proton+access", Options{ProtonVPNServerName: "vpn.example.test", AccessServerName: "OpenVPN Server"}, CodeConflict, "verify-x509-name"},
+		{"two legacy modes pritunl+express", Options{PritunlServerName: "vpn.example.test", ExpressVPNManual: true}, CodeConflict, "verify-x509-name"},
+		{"legacy pritunl + password only", Options{PritunlServerName: "vpn.example.test", AllowPasswordOnly: true}, CodeConflict, "verify-x509-name"},
+		{"legacy express + password only", Options{ExpressVPNManual: true, AllowPasswordOnly: true}, CodeConflict, "verify-x509-name"},
+	}
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, parseErr := Parse(nil, tc.opts)
+			_, inspectErr := InspectWithOptions(nil, tc.opts)
+			for _, err := range []error{tc.opts.ValidateImportPolicy(), parseErr, inspectErr} {
+				var diag *Diagnostic
+				if !errors.As(err, &diag) || diag.Code != tc.code || diag.Directive != tc.directive {
+					t.Fatalf("expected %s (%s) before reading input, got %v", tc.code, tc.directive, err)
+				}
+			}
+		})
+	}
+
+	t.Run("root and resolver conflict", func(t *testing.T) {
+		root, err := os.OpenRoot(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer root.Close()
+		opts := Options{
+			Root: root,
+			Resolver: func(string) (fs.File, error) {
+				t.Fatal("resolver should not run when options conflict")
+				return nil, nil
+			},
+		}
 		_, _, parseErr := Parse(nil, opts)
 		_, inspectErr := InspectWithOptions(nil, opts)
 		for _, err := range []error{opts.ValidateImportPolicy(), parseErr, inspectErr} {
 			var diag *Diagnostic
-			if !errors.As(err, &diag) || diag.Code != CodeConflict || diag.Directive != "verify-x509-name" {
-				t.Fatalf("expected the same conflict before reading input, got %v", err)
+			if !errors.As(err, &diag) || diag.Code != CodeConflict || diag.Directive != "" {
+				t.Fatalf("expected root/resolver conflict, got %v", err)
 			}
 		}
-	}
+	})
 }

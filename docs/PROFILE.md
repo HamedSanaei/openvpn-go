@@ -290,8 +290,18 @@ channel uses AEAD, active compression remains prohibited, and the
 
 The vendor-specific `Options` fields are deprecated. Existing callers can
 keep using them with their original restrictions. For new imports, use
-the options above. Supply at most one legacy mode and use generic policy
-options independently of legacy selections.
+the capability options above. Supply at most one legacy mode and do not
+combine legacy vendor fields with generic capability or trust options
+(`ValidateImportPolicy`, `InspectWithOptions` and `Parse` all fail closed
+with `conflicting_directive`).
+
+| Deprecated vendor option | Vendor-neutral capability replacement |
+|---|---|
+| `ProtonVPNServerName: cn` | `AllowCompatHints: true`, `ServerTrustMode: ServerTrustCommonName`, `ServerName: cn` (plus `AllowPasswordOnly: true` for password-only exports) |
+| `ProtonVPNVerifyIP: true` | `AllowCompatHints: true`, `ServerTrustMode: ServerTrustRemoteIPSAN` (plus `AllowPasswordOnly: true` for password-only exports) |
+| `ExpressVPNManual: true` | `AllowCompatHints: true`, `AllowLegacyUDPFragmentation: true`, `AllowCNPrefixFallback: true` (populates `Endpoint.FragmentSize` and `UncompressedLZO` instead of legacy `ExpressVPNFragmentSize`) |
+| `AccessServerName: cn` | `AllowCompatHints: true`, `ServerTrustMode: ServerTrustCommonName`, `ServerName: cn` (plus `AllowPasswordOnly: true` for server-locked v2 exports) |
+| `PritunlServerName: cn` | `AllowCompatHints: true`, `ServerTrustMode: ServerTrustCommonName`, `ServerName: cn` |
 
 `static-challenge` is a caller-authorized interactive authentication setting:
 profile text alone cannot enable interaction, and the callback must be supplied
