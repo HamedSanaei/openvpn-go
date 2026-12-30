@@ -50,5 +50,17 @@ from the single-session prototype, make these changes.
    reconcile final snapshots and close its device. Remove only its host
    resources before restarting with a new instance ID.
 
-Check the [compatibility matrix](COMPATIBILITY_MATRIX.md) and
+Check the [compatibility matrix](COMPATIBILITY_MATRIX.md),
+[CLI and installation guides](INSTALL.md) and
 [release gates](RELEASE.md) before rollout.
+
+## Standalone CLI adoption
+
+Existing SDK embedders and `ovpn-inspect`/`ovpn-xray` callers do not need to
+migrate; all existing packages, flags and module paths remain unchanged.
+Operators deploying standalone tunnels without writing Go code can adopt
+`cmd/openvpn-go` (`openvpn-go` / `openvpn-go.exe`) following
+[docs/INSTALL.md](INSTALL.md) and [docs/QUICKSTART.md](QUICKSTART.md).
+Profile callers migrating away from deprecated vendor-specific
+`profile.Options` fields should consult the capability replacement table in
+[docs/PROFILE.md](PROFILE.md#import-capabilities).

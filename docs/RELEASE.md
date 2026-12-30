@@ -1,123 +1,116 @@
-# Beta release policy
+# Release Policy and Pipeline
 
-`v0.1.0-beta` covers the Go client, profile inspector and Linux Xray
-adapter. Artifacts target Linux amd64 and arm64, Windows amd64 and
-macOS arm64. Linux archives include `ovpn-xray`. The Go packages are
-distributed as source through the versioned module.
+Releases distribute the Go module source (via Git tags on the canonical path
+`github.com/hamedsanaei/openvpn-go`) together with reproducible standalone
+binaries, installers, service templates, license notices, an SPDX SBOM,
+`SHA256SUMS` and GitHub build provenance attestations.
 
-The beta release requires the recorded M6 independent security review
-and the independent license and provenance sign-off. Review the exact
-revision that will be tagged. Attach the review record to the release
-and resolve all critical or high findings. Test evidence and the
-provenance record accompany the release candidate.
-[Independent audit plan](INDEPENDENT_AUDIT_PLAN.md) · [Hardening evidence](HARDENING.md) · [Source provenance](CLEAN_ROOM.md#release-gate)
+## Release artifact matrix
 
-## SDK candidate evidence
+Every validated SemVer release (`vMAJOR.MINOR.PATCH` or
+`vMAJOR.MINOR.PATCH-prerelease`) builds and verifies one authoritative asset
+set defined in [tools/check_release_files.py](../tools/check_release_files.py):
 
-The [SDK release task](https://github.com/HamedSanaei/openvpn-go/issues/265)
-is open. The native server is experimental source in the module. The beta
-build packages the inspector and, on Linux, the Xray adapter. It produces
-no standalone server daemon.
+| Asset | Contents & platform scope |
+|---|---|
+| `openvpn-go-<VER>-linux-amd64.tar.gz` | `openvpn-go`, `ovpn-inspect`, `ovpn-xray`, `install.sh`, `systemd/` unit templates, `examples/`, `docs/{CLI,INSTALL,QUICKSTART}.md`, `README.md`, `CHANGELOG.md`, `VERSION`, `BUILD_METADATA.json`, `LICENSE`, `licenses/*`, `sbom.spdx.json` |
+| `openvpn-go-<VER>-linux-arm64.tar.gz` | Same layout for Linux `arm64` |
+| `openvpn-go-<VER>-windows-amd64.zip` | Deterministic ZIP containing `openvpn-go.exe`, `ovpn-inspect.exe`, `install.ps1`, `windows/service.ps1`, `examples/`, `docs/{CLI,INSTALL,QUICKSTART}.md`, `README.md`, `CHANGELOG.md`, `VERSION`, `BUILD_METADATA.json`, `LICENSE`, `licenses/*`, `sbom.spdx.json`. Does **not** bundle proprietary Wintun binaries (`install.ps1 -InstallWintun` verifies and installs official Wintun 0.14.1 separately). |
+| `openvpn-go-<VER>-darwin-arm64.tar.gz` | Tooling archive (`openvpn-go` inspect/validate/init, `ovpn-inspect`, docs, notices, SBOM). Native macOS TUN runtime is unsupported (`ErrUnsupported`). |
+| `install.sh` | Standalone Linux installer (SLSA provenance attested) |
+| `install.ps1` | Standalone Windows PowerShell installer (SLSA provenance attested) |
+| `sbom.spdx.json` | Standalone SPDX 2.3 runtime dependency inventory |
+| `SHA256SUMS` | Exact sorted canonical SHA-256 manifest covering the seven assets above |
+| `RELEASE_APPROVALS.json` | Attached on approved publication; binds two independent `#3` decisions to exact commit and `SHA256SUMS` digest |
 
-Before requesting approval, attach the following to the candidate record.
+Windows `arm64` is cross-build tested and has a pinned Wintun 0.14.1 DLL
+digest in `integrations/tun`, but is not yet included in the release matrix
+pending dedicated Windows `arm64` hardware runtime verification.
 
-- Full commit SHA, pinned toolchain, build flags, CI, race, fuzz and
-  [pinned real-peer results](../tests/interop/README.md). Identify each
-  peer digest and distinguish skipped cases and constructed peers from
-  live results. Record [remaining compatibility limits](COMPATIBILITY_MATRIX.md).
-- [Server load qualification](https://github.com/HamedSanaei/openvpn-go/issues/263)
-  for the candidate, including workload, hardware and acceptance results.
-  Existing client throughput measurements cannot establish server capacity.
-  [Epoch data](EPOCH_DATA.md) remains unsupported pending
-  [separate evaluation](https://github.com/HamedSanaei/openvpn-go/issues/264).
-- [Dependency and license check](PROVENANCE.md#dependency-policy), verified
-  archive and SBOM attestations and the SHA-256 of the exact `SHA256SUMS`
-  manifest.
+> **Historical releases:** `v0.1.0-beta` shipped `ovpn-inspect` and Linux
+> `ovpn-xray` under a one-time maintainer-directed exception to `#3`. `v0.1.1`
+> and `v0.2.0` were Go-module tags without uploaded binary assets. Historical
+> tags are not retroactively rewritten or overwritten.
 
-The independent reviewers then record their security and provenance decisions
-against that same commit and manifest under
-[issue #3](https://github.com/HamedSanaei/openvpn-go/issues/3). The exact
-manifest and both decisions remain outstanding. Keep tagging and publication
-blocked until the approval gate passes. A changed commit or manifest needs
-a new matching review.
+## Candidate build and reproducibility
 
-## Candidate build and publication
+Build any target locally with Go pinned to `go.mod` (`1.26.11`), Python 3.11+
+and GNU tar:
 
-Build a candidate with Go pinned to `go.mod` and GNU tar.
+```sh
+bash tools/build-release.sh v0.3.0 linux amd64 dist
+bash tools/build-release.sh v0.3.0 windows amd64 dist
+```
 
-~~~sh
-bash tools/build-release.sh v0.1.0-beta linux amd64 dist
-~~~
+`tools/build-release.sh` validates strict SemVer syntax, runs
+`python3 tools/release_audit.py --check docs/sbom.spdx.json`, builds with
+`CGO_ENABLED=0`, `-mod=readonly`, `-trimpath`, `-buildvcs=false` and
+reproducible `-ldflags` (`version`, `commit`, `buildDate`), and packages
+deterministic `.tar.gz` (Linux/Darwin) and `.zip` (Windows) archives using
+`SOURCE_DATE_EPOCH`.
 
-The script verifies the reviewed dependency inventory and builds with
-CGO disabled, path trimming and no embedded build ID. It packages
-the changelog, license notices and SPDX inventory with each archive.
-The archive timestamp uses the source commit time, or
-`SOURCE_DATE_EPOCH` when explicitly set. The release workflow runs the
-hardening workflow and compares archives built under umasks 022 and
-077. The staging tree uses mode 0755 for directories and executables
-and mode 0644 for text files. Local builds for all four targets produced
-identical archives under umasks 022, 077 and 002.
+In [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
-The release workflow attests each archive's build provenance and SPDX
-SBOM. A separate job verifies both attestations against the workflow and
-source commit, compares the archives' SHA-256 sums and checks that each
-packaged SBOM matches the standalone copy. That job uploads
-`verified-beta-candidate` and records the SHA-256 of its `SHA256SUMS`
-manifest in the run summary. The manifest covers the four archives and
-the standalone SBOM. Before upload and again after download the workflow
-rejects extra, missing or changed files and any mismatch with the canonical
-manifest. Run `python3 tools/check_release_files.py dist` with Python 3.11 or
-newer on the extracted candidate to repeat that check. The Go toolchain's patent notice ships with the
-other license notices.
-[Release workflow](../.github/workflows/release.yml)
+1. **`prepare`** validates SemVer syntax, verifies tag/input alignment,
+   rejects overwriting an existing GitHub release, and (when publishing)
+   verifies `CHANGELOG.md` contains an exact `## <VERSION>` section.
+2. **`verify`** runs the full [`hardening.yml`](../.github/workflows/hardening.yml)
+   suite (real-peer interop, differential Core, Xray, fuzzing, vulnerability
+   scan, SBOM audit and benchmark budgets).
+3. **`build`** and **`installers`** build every target twice under umasks
+   `022` and `077`, verify byte-for-byte equality (`cmp`), and attest SLSA
+   build provenance and SPDX SBOM.
+4. **`candidate`** downloads all artifacts, independently verifies every
+   checksum and attestation against the exact commit and workflow, validates
+   all seven assets and internal archive contents (binaries, `VERSION`,
+   `BUILD_METADATA.json`, `sbom.spdx.json`, zero symlinks/traversal) via
+   `python3 tools/check_release_files.py --version <VERSION> dist`, prints
+   verified install commands with exact installer SHA-256 digests to the run
+   summary, and uploads `verified-release-candidate`. Pushing a `v*` tag runs
+   only up to this verified candidate stage and never auto-publishes.
 
-## Independent approval
+## Independent approval gate (#3)
 
-Dispatch the release workflow with publication disabled on the candidate
-commit. Select two independent people with GitHub user accounts. Assign
-one to security and the other to licenses and provenance. Configure both
-as required reviewers in the `beta-release` environment. Enable **Prevent
-self-review**, disable administrator bypass where GitHub supports it and
-limit deployments to the release tag. Set the environment variables
-`BETA_SECURITY_REVIEWER_ID` and `BETA_PROVENANCE_REVIEWER_ID` to the two
-numeric GitHub user IDs. [GitHub deployment environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
+Publication remains blocked until two independent human reviewers (security
+and license/provenance) inspect the exact candidate commit, attestations and
+`SHA256SUMS` digest and record unedited decisions on
+[issue #3](https://github.com/HamedSanaei/openvpn-go/issues/3):
 
-After examining the exact candidate and both attestations, each reviewer
-records their respective approval on the release-gate issue using the
-full commit and manifest hashes from the run summary. Use one unedited
-comment per decision with one of these lines, replacing the two
-placeholders. A new comment using `revoke` cancels an earlier approval
-for the same candidate. [Release-gate issue](https://github.com/HamedSanaei/openvpn-go/issues/3)
-
-~~~text
+```text
 openvpn-go approve security COMMIT_SHA MANIFEST_SHA256
 openvpn-go approve provenance COMMIT_SHA MANIFEST_SHA256
-~~~
+```
 
-After both sign-offs, target the reviewed commit with the
-`v0.1.0-beta` tag and dispatch with publication enabled. The publication
-job checks the environment, reviewer identities, commit and manifest
-against the rebuilt archives before creating the prerelease. The release
-includes the SBOM, SHA-256 manifest and `RELEASE_APPROVALS.json` with the
-two linked decisions.
-[Approval verifier](../tools/release_approvals.py)
+Repository owners must configure the protected `beta-release` deployment
+environment with:
 
-## Upgrades and scope
+- Two distinct human GitHub user accounts as required reviewers.
+- **Prevent self-review** enabled.
+- Administrator bypass disabled where GitHub supports it.
+- Deployment branches/tags restricted to release tags.
+- Environment/repository variables `BETA_SECURITY_REVIEWER_ID` and
+  `BETA_PROVENANCE_REVIEWER_ID` set to the two numeric GitHub user IDs.
 
-Follow the [SDK migration guide](MIGRATION.md) for client configuration,
-the persistent server lifecycle and 3x-ui ownership.
+The one-time `v0.1.0-beta` exception recorded in `#3` does not extend to
+future releases. When both approvals are present, dispatch `release.yml` on
+`refs/tags/<VERSION>` with `version=<VERSION>` and `publish=true`. The
+`publish` job re-verifies `check_release_files.py`, runs
+`tools/release_approvals.py` fail-closed, extracts version-specific notes from
+`CHANGELOG.md`, and creates the GitHub release using the exact canonical asset
+list.
 
-Pin an exact beta version. During the pre-1.0 series, check the changelog
-for source API, directive and interoperability changes before replacing
-an existing deployment. Save the working binary and profile.
-Revalidate the profile, TLS identity, transport and actual packet
-traffic in the destination environment. For panel deployments, test
-against the exact Xray binary and recheck interface-bound routing.
+## SDK candidate evidence (#265)
 
-The compatibility matrix lists verified configurations. The beta uses
-the TLS client mode, an IP packet tunnel and negotiated AEAD.
-Server mode, TAP, static-key data mode, legacy ciphers and compression
-are outside its configuration policy. The beta is intended for
-integration and operational evaluation.
-[Compatibility matrix](COMPATIBILITY_MATRIX.md) · [Changelog](../CHANGELOG.md)
+Before requesting production release approval, attach to the candidate record:
+
+- Exact commit SHA, pinned Go toolchain (`1.26.11`), CI, race, fuzz and
+  pinned real-peer interoperability results ([`tests/interop/README.md`](../tests/interop/README.md)).
+- Server load qualification ([`#263`](https://github.com/HamedSanaei/openvpn-go/issues/263))
+  on representative independent hardware, distinguishing short local tests
+  from sustained capacity gates.
+- Dependency, license and SBOM verification ([`PROVENANCE.md`](PROVENANCE.md)),
+  verified archive/installer attestations, and `SHA256SUMS` digest.
+- Any remaining platform or compatibility limitations
+  ([`COMPATIBILITY_MATRIX.md`](COMPATIBILITY_MATRIX.md)).
+
+[Independent audit plan](INDEPENDENT_AUDIT_PLAN.md) · [Hardening evidence](HARDENING.md) · [Migration guide](MIGRATION.md) · [Changelog](../CHANGELOG.md)

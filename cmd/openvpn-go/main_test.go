@@ -471,3 +471,31 @@ func TestStandaloneTCPEndToEndTraffic(t *testing.T) {
 		t.Fatalf("TCP server exit = %d, stderr=%s", code, srvErr.String())
 	}
 }
+
+func TestCLIDocumentationCoversAllCommandsAndExitCodes(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "CLI.md"))
+	if err != nil {
+		t.Fatalf("read docs/CLI.md: %v", err)
+	}
+	doc := string(raw)
+	for _, want := range []string{
+		"openvpn-go --help",
+		"openvpn-go --version",
+		"openvpn-go version",
+		"openvpn-go doctor",
+		"openvpn-go inspect",
+		"openvpn-go client validate",
+		"openvpn-go client run",
+		"openvpn-go server init",
+		"openvpn-go server validate",
+		"openvpn-go server run",
+		"--credentials-file",
+		"--wintun-dll",
+		"--service",
+		"certificate_only",
+	} {
+		if !strings.Contains(doc, want) {
+			t.Fatalf("docs/CLI.md missing documented CLI contract item %q", want)
+		}
+	}
+}

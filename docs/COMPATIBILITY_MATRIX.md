@@ -7,6 +7,7 @@
 | Common path | Verified TLS over UDP or TCP, exporter keys and AEAD DATA_V2 | TLS over UDP or TCP, exporter keys and AEAD DATA_V2, bounded multi-client admission |
 | Explicit compatibility options | [Classic KM2 and AES-192-GCM](#explicit-aes-192-gcm-and-classic-km2-qualification-b01b02), [fragmentation and uncompressed framing](#client-fragmentation-and-uncompressed-framing) | AES-192-GCM and authenticated UDP client source changes are opt-in. Classic KM2 and DATA_V1 are unsupported. |
 | Tunnel settings | [Live route and DNS updates](#client-live-updates-b06) with callback approval, constructed-peer evidence only | Typed initial pushes. No live update emission. |
+| Standalone CLI & host adapters | `cmd/openvpn-go` (`client`/`server`/`inspect`/`doctor`) with Linux `/dev/net/tun` + `iproute2`/`systemd` and Windows verified Wintun 0.14.1 + `netsh`/SCM (`amd64`). End-to-end encrypted UDP/TCP loopback CLI tests pass on Linux and Windows; privileged real-TUN/Wintun/service runtime qualification remains tracked separately per environment. | Certificate-only server mode in standalone CLI (`server.json`); custom password verifiers remain SDK-only. macOS (`darwin/arm64`) ships inspect/validate tooling only (`ErrUnsupported` for host TUN). |
 | Outside scope | TAP, active compression, CBC data ciphers, epoch data, DCO and server endpoint migration | TAP, active compression, CBC data ciphers, epoch data, DCO, host provisioning and production capacity claims |
 
 Use the individual peer results below to determine which combinations were
