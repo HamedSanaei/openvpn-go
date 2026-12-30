@@ -3,7 +3,9 @@
 package hostnet
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -14,7 +16,7 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-type commandRunner func(ctx context.Context, path string, args ...string) error
+type commandRunner func(ctx context.Context, path string, args ...string) ([]byte, error)
 
 type windowsBackend struct {
 	link       string
@@ -52,8 +54,24 @@ func newWindowsBackend(link string, table uint32, dns bool, netshPath, psPath st
 	}, nil
 }
 
-func defaultWindowsCommand(ctx context.Context, path string, args ...string) error {
-	return exec.CommandContext(ctx, path, args...).Run()
+type windowsBoundedOutput struct{ out *bytes.Buffer }
+
+func (w *windowsBoundedOutput) Write(p []byte) (int, error) {
+	const limit = 1 << 20
+	if len(p) > limit-w.out.Len() {
+		return 0, errors.New("command output exceeds limit")
+	}
+	return w.out.Write(p)
+}
+
+func defaultWindowsCommand(ctx context.Context, path string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	var combined bytes.Buffer
+	w := &windowsBoundedOutput{out: &combined}
+	cmd.Stdout = w
+	cmd.Stderr = w
+	err := cmd.Run()
+	return combined.Bytes(), err
 }
 
 func (b windowsBackend) acceptsPolicy(policy Policy) bool {
@@ -122,7 +140,7 @@ func (b windowsBackend) Apply(ctx context.Context, plan Plan) error {
 				"store=active",
 			}
 		}
-		if err := b.runCommand(ctx, b.netshPath, args...); err != nil {
+		if _, err := b.runCommand(ctx, b.netshPath, args...); err != nil {
 			return ErrApply
 		}
 	}
@@ -137,7 +155,7 @@ func (b windowsBackend) Apply(ctx context.Context, plan Plan) error {
 			"interface=" + b.link,
 			"store=active",
 		}
-		if err := b.runCommand(ctx, b.netshPath, args...); err != nil {
+		if _, err := b.runCommand(ctx, b.netshPath, args...); err != nil {
 			return ErrApply
 		}
 	}
@@ -181,7 +199,7 @@ func (b windowsBackend) applyInterfaceDNS(ctx context.Context, proto string, ser
 				"name=" + b.link, "address=" + srv, "validate=no",
 			}
 		}
-		if err := b.runCommand(ctx, b.netshPath, args...); err != nil {
+		if _, err := b.runCommand(ctx, b.netshPath, args...); err != nil {
 			return err
 		}
 	}
@@ -206,7 +224,8 @@ func (b windowsBackend) applyNRPT(ctx context.Context, domains []string, servers
 			domain, serverList, b.nrptTag(),
 		))
 	}
-	return b.runCommand(ctx, b.psPath, "-NoProfile", "-NonInteractive", "-Command", strings.Join(cmds, "; "))
+	_, err := b.runCommand(ctx, b.psPath, "-NoProfile", "-NonInteractive", "-Command", strings.Join(cmds, "; "))
+	return err
 }
 
 func (b windowsBackend) Clear(ctx context.Context, plan Plan) error {
@@ -219,7 +238,7 @@ func (b windowsBackend) Clear(ctx context.Context, plan Plan) error {
 			"$ErrorActionPreference='Stop'; Get-DnsClientNrptRule | Where-Object { $_.Comment -eq '%s' } | Remove-DnsClientNrptRule -Force",
 			b.nrptTag(),
 		)
-		if err := b.runCommand(ctx, b.psPath, "-NoProfile", "-NonInteractive", "-Command", script); err != nil {
+		if _, err := b.runCommand(ctx, b.psPath, "-NoProfile", "-NonInteractive", "-Command", script); err != nil {
 			failed = true
 		}
 	}
@@ -233,12 +252,12 @@ func (b windowsBackend) Clear(ctx context.Context, plan Plan) error {
 			}
 		}
 		if hasV4 {
-			if err := b.runCommand(ctx, b.netshPath, "interface", "ipv4", "set", "dnsservers", "name="+b.link, "source=dhcp"); err != nil {
+			if _, err := b.runCommand(ctx, b.netshPath, "interface", "ipv4", "set", "dnsservers", "name="+b.link, "source=dhcp"); err != nil {
 				failed = true
 			}
 		}
 		if hasV6 {
-			if err := b.runCommand(ctx, b.netshPath, "interface", "ipv6", "set", "dnsservers", "name="+b.link, "source=dhcp"); err != nil {
+			if _, err := b.runCommand(ctx, b.netshPath, "interface", "ipv6", "set", "dnsservers", "name="+b.link, "source=dhcp"); err != nil {
 				failed = true
 			}
 		}
@@ -248,8 +267,8 @@ func (b windowsBackend) Clear(ctx context.Context, plan Plan) error {
 		if route.Addr().Is4() {
 			proto = "ipv4"
 		}
-		if err := b.runCommand(ctx, b.netshPath, "interface", proto, "delete", "route",
-			"prefix="+route.String(), "interface="+b.link, "store=active"); err != nil {
+		if _, err := b.runCommand(ctx, b.netshPath, "interface", proto, "delete", "route",
+			"prefix="+route.String(), "interface="+b.link, "store=active"); err != nil && !b.routeAbsent(ctx, route) {
 			failed = true
 		}
 	}
@@ -266,7 +285,7 @@ func (b windowsBackend) Clear(ctx context.Context, plan Plan) error {
 				"interface=" + b.link, "address=" + address.Addr().String(), "store=active",
 			}
 		}
-		if err := b.runCommand(ctx, b.netshPath, args...); err != nil {
+		if _, err := b.runCommand(ctx, b.netshPath, args...); err != nil && !b.addressAbsent(ctx, address) {
 			failed = true
 		}
 	}
@@ -274,4 +293,68 @@ func (b windowsBackend) Clear(ctx context.Context, plan Plan) error {
 		return ErrCleanup
 	}
 	return nil
+}
+
+func (b windowsBackend) routeAbsent(ctx context.Context, route netip.Prefix) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	proto := "ipv6"
+	if route.Addr().Is4() {
+		proto = "ipv4"
+	}
+	out, err := b.runCommand(ctx, b.netshPath, "interface", proto, "show", "route", "store=active")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !lineEndsWithLink(trimmed, b.link) {
+			continue
+		}
+		for _, field := range strings.Fields(trimmed) {
+			pfx, perr := netip.ParsePrefix(field)
+			if perr == nil && pfx.IsValid() && pfx.Masked() == route {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (b windowsBackend) addressAbsent(ctx context.Context, address netip.Prefix) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	var args []string
+	if address.Addr().Is4() {
+		args = []string{"interface", "ipv4", "show", "addresses", "name=" + b.link}
+	} else {
+		args = []string{"interface", "ipv6", "show", "addresses", "interface=" + b.link}
+	}
+	out, err := b.runCommand(ctx, b.netshPath, args...)
+	if err != nil {
+		return false
+	}
+	want := address.Addr().Unmap()
+	for _, line := range strings.Split(string(out), "\n") {
+		for _, field := range strings.Fields(line) {
+			cleaned := strings.Trim(field, ",;:()")
+			if addr, perr := netip.ParseAddr(cleaned); perr == nil && addr.IsValid() && addr.Unmap() == want {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func lineEndsWithLink(trimmed, link string) bool {
+	if !strings.HasSuffix(trimmed, link) {
+		return false
+	}
+	if len(trimmed) == len(link) {
+		return true
+	}
+	prev := trimmed[len(trimmed)-len(link)-1]
+	return prev == ' ' || prev == '\t'
 }
