@@ -126,8 +126,8 @@ func (d *udpDispatcher) readLoop() error {
 		}
 		backoff = 0
 		if d.udpConn != nil {
-			if n <= 0 || n > d.limit || !ap.IsValid() {
-				continue // empty, oversized or truncated datagram
+			if n <= 0 || n > d.limit || !ap.IsValid() || ap.Port() == 0 {
+				continue // empty, oversized, truncated or unusable port-zero datagram
 			}
 			ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 			d.mu.Lock()
@@ -164,15 +164,20 @@ func (d *udpDispatcher) readLoop() error {
 
 func (d *udpDispatcher) registerPeer(remote net.Addr) (*udpPeer, bool) {
 	cloned := cloneAddr(remote)
+	if d.udpConn != nil {
+		if _, ok := udpAddrPort(cloned); !ok {
+			return nil, false
+		}
+	}
 	key := addrKey(cloned)
 	peer := newUDPPeerWithQueue(d, cloned, key, d.queueSize)
 	d.mu.Lock()
-	if _, exists := d.peers[key]; exists || (d.byAddrPort != nil && peer.hasAddr && d.byAddrPort[peer.addrPort] != nil) {
+	if _, exists := d.peers[key]; exists || (d.byAddrPort != nil && d.byAddrPort[peer.addrPort] != nil) {
 		d.mu.Unlock()
 		return nil, false
 	}
 	d.peers[key] = peer
-	if d.byAddrPort != nil && peer.hasAddr {
+	if d.byAddrPort != nil {
 		d.byAddrPort[peer.addrPort] = peer
 	}
 	d.mu.Unlock()
@@ -283,7 +288,10 @@ func (d *udpDispatcher) migratePeerKey(peer *udpPeer, target net.Addr, key strin
 		return false, false
 	}
 	ap, hasAddr := udpAddrPort(target)
-	if d.byAddrPort != nil && hasAddr {
+	if d.byAddrPort != nil {
+		if !hasAddr {
+			return false, false
+		}
 		if owner := d.byAddrPort[ap]; owner != nil && owner != peer {
 			return false, false
 		}

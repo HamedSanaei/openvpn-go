@@ -1373,6 +1373,22 @@ func (r *recordingServerTransport) Close() error {
 	return nil
 }
 
+type deadlineObserveContext struct {
+	context.Context
+	once     sync.Once
+	observed chan struct{}
+}
+
+func (c *deadlineObserveContext) Deadline() (time.Time, bool) {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Deadline()
+}
+
+func (c *deadlineObserveContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.observed) })
+	return c.Context.Done()
+}
+
 func TestServerDataPlaneWriteDeadlineCoversLockAndSeal(t *testing.T) {
 	keys, err := crypt.ExportDataKeys(func(_ string, _ []byte, size int) ([]byte, error) {
 		return make([]byte, size), nil
@@ -1397,16 +1413,33 @@ func TestServerDataPlaneWriteDeadlineCoversLockAndSeal(t *testing.T) {
 	plane := &dataPlane{channel: ch, mtu: 1400}
 	pkt := ipv4Packet("10.49.0.1", "10.49.0.2", []byte("deadline-test"))
 
-	// Hold plane.mu past the finite write deadline. writePacket must start
-	// its budget before acquiring d.mu and must not perform a late send.
+	// Hold plane.mu while writePacket runs. Synchronize via deadlineObserveContext
+	// so we know context.WithTimeout initialized its internal budget before we
+	// wait past the budget and release plane.mu.
+	const budget = 30 * time.Millisecond
+	obsCtx := &deadlineObserveContext{Context: t.Context(), observed: make(chan struct{})}
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(plane.mu.Unlock) }
 	plane.mu.Lock()
-	errCh := make(chan error, 1)
-	go func() { errCh <- plane.writePacket(t.Context(), sess, 30*time.Millisecond, pkt) }()
-	time.Sleep(70 * time.Millisecond)
-	plane.mu.Unlock()
+	defer unlock()
 
-	if err := <-errCh; !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("lock-delayed server writePacket = %v, want DeadlineExceeded", err)
+	errCh := make(chan error, 1)
+	go func() { errCh <- plane.writePacket(obsCtx, sess, budget, pkt) }()
+	select {
+	case <-obsCtx.observed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("writePacket did not initialize its timeout before acquiring plane.mu")
+	}
+	time.Sleep(budget + 30*time.Millisecond)
+	unlock()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("lock-delayed server writePacket = %v, want DeadlineExceeded", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("lock-delayed server writePacket did not return")
 	}
 	if raw.writes.Load() != 0 {
 		t.Fatalf("expired server writePacket sent %d frame(s), want 0", raw.writes.Load())

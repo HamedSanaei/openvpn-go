@@ -600,65 +600,110 @@ func (c *scriptedDeadlinePacketConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+func (c *scriptedDeadlinePacketConn) writeCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writeCalls
+}
+
+func (c *scriptedDeadlinePacketConn) currentDeadline() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline
+}
+
 func TestUDPPeerWriteDeadlineErrorsAndCrossPeerReset(t *testing.T) {
 	addrA := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51001}
 	addrB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51002}
 
 	t.Run("preflight_deadline_error_prevents_write", func(t *testing.T) {
 		sock := newScriptedDeadlinePacketConn()
-		defer sock.Close()
+		t.Cleanup(func() { _ = sock.Close() })
 		want := errors.New("set write deadline unsupported")
 		sock.setErr = func(time.Time, int) error { return want }
 		disp := newUDPDispatcher(t.Context(), sock, transport.DefaultPacketSize)
 		peer := newUDPPeer(disp, addrA)
-		defer peer.Close()
+		t.Cleanup(func() { _ = peer.Close() })
 		if err := peer.WritePacket(t.Context(), []byte("payload")); !errors.Is(err, want) {
 			t.Fatalf("preflight deadline error = %v, want %v", err, want)
 		}
-		if sock.writeCalls != 0 {
-			t.Fatalf("WriteTo called %d times after preflight deadline failure, want 0", sock.writeCalls)
+		if sock.writeCount() != 0 {
+			t.Fatalf("WriteTo called %d times after preflight deadline failure, want 0", sock.writeCount())
 		}
 	})
 
-	t.Run("blocked_timeout_cancel_and_cross_peer_reset", func(t *testing.T) {
+	t.Run("blocked_timeout_unblocks_and_resets_deadline", func(t *testing.T) {
 		sock := newScriptedDeadlinePacketConn()
-		defer sock.Close()
+		t.Cleanup(func() { _ = sock.Close() })
 		disp := newUDPDispatcher(t.Context(), sock, transport.DefaultPacketSize)
 		peerA, ok := disp.registerPeer(addrA)
 		if !ok {
 			t.Fatal("register peerA failed")
 		}
-		defer peerA.Close()
-		peerB, ok := disp.registerPeer(addrB)
-		if !ok {
-			t.Fatal("register peerB failed")
-		}
-		defer peerB.Close()
+		t.Cleanup(func() { _ = peerA.Close() })
 
-		// 1. Blocked write hits context deadline, unblocks and clears socket deadline.
 		sock.mu.Lock()
 		sock.blockNext = true
 		sock.mu.Unlock()
 		timeoutCtx, timeoutCancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
-		defer timeoutCancel()
-		if err := peerA.WritePacket(timeoutCtx, []byte("timeout")); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("blocked timeout write = %v, want DeadlineExceeded", err)
+		t.Cleanup(timeoutCancel)
+		done := make(chan error, 1)
+		go func() { done <- peerA.WritePacket(timeoutCtx, []byte("timeout")) }()
+		select {
+		case <-sock.writeEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked timeout write did not enter WriteTo")
 		}
-		sock.mu.Lock()
-		stale := sock.deadline
-		sock.mu.Unlock()
-		if !stale.IsZero() {
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("blocked timeout write = %v, want DeadlineExceeded", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("blocked timeout write did not return")
+		}
+		if sock.writeCount() != 1 {
+			t.Fatalf("timeout write calls = %d, want 1", sock.writeCount())
+		}
+		if stale := sock.currentDeadline(); !stale.IsZero() {
 			t.Fatalf("stale deadline left after timeout: %v", stale)
 		}
+	})
 
-		// 2. Peer A cancellation while blocked leaves no stale deadline for Peer B or writeStateless.
+	t.Run("blocked_cancel_releases_gate_for_peer_b_and_stateless", func(t *testing.T) {
+		sock := newScriptedDeadlinePacketConn()
+		t.Cleanup(func() { _ = sock.Close() })
+		disp := newUDPDispatcher(t.Context(), sock, transport.DefaultPacketSize)
+		peerA, ok := disp.registerPeer(addrA)
+		if !ok {
+			t.Fatal("register peerA failed")
+		}
+		t.Cleanup(func() { _ = peerA.Close() })
+		peerB, ok := disp.registerPeer(addrB)
+		if !ok {
+			t.Fatal("register peerB failed")
+		}
+		t.Cleanup(func() { _ = peerB.Close() })
+
+		sock.mu.Lock()
+		sock.blockNext = true
+		sock.mu.Unlock()
 		cancelCtx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
 		doneA := make(chan error, 1)
 		go func() { doneA <- peerA.WritePacket(cancelCtx, []byte("cancel-a")) }()
 		select {
 		case <-sock.writeEntered:
 		case <-time.After(2 * time.Second):
 			t.Fatal("peerA did not enter WriteTo")
+		}
+		if sock.writeCount() != 1 {
+			t.Fatalf("peerA write calls before cancel = %d, want 1", sock.writeCount())
+		}
+		select {
+		case err := <-doneA:
+			t.Fatalf("peerA returned before cancellation: %v", err)
+		default:
 		}
 		cancel()
 		select {
@@ -669,28 +714,31 @@ func TestUDPPeerWriteDeadlineErrorsAndCrossPeerReset(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("peerA did not unblock after cancel")
 		}
+		if stale := sock.currentDeadline(); !stale.IsZero() {
+			t.Fatalf("stale deadline left after cancel: %v", stale)
+		}
+
 		sock.mu.Lock()
 		sock.blockNext = false
-		staleAfterCancel := sock.deadline
 		sock.mu.Unlock()
-		if !staleAfterCancel.IsZero() {
-			t.Fatalf("stale deadline left after cancel: %v", staleAfterCancel)
-		}
 		if err := peerB.WritePacket(t.Context(), []byte("peer-b")); err != nil {
 			t.Fatalf("peerB write after peerA cancel failed: %v", err)
 		}
+		if sock.writeCount() != 2 {
+			t.Fatalf("write calls after peerB = %d, want 2", sock.writeCount())
+		}
 		disp.writeStateless([]byte("stateless"), addrB)
-		sock.mu.Lock()
-		staleAfterStateless := sock.deadline
-		sock.mu.Unlock()
-		if !staleAfterStateless.IsZero() {
-			t.Fatalf("stale deadline left after writeStateless: %v", staleAfterStateless)
+		if sock.writeCount() != 3 {
+			t.Fatalf("write calls after writeStateless = %d, want 3", sock.writeCount())
+		}
+		if stale := sock.currentDeadline(); !stale.IsZero() {
+			t.Fatalf("stale deadline left after writeStateless: %v", stale)
 		}
 	})
 
 	t.Run("reset_deadline_error_surfaced_and_next_write_recovers", func(t *testing.T) {
 		sock := newScriptedDeadlinePacketConn()
-		defer sock.Close()
+		t.Cleanup(func() { _ = sock.Close() })
 		resetErr := errors.New("reset write deadline failed")
 		var failReset atomic.Bool
 		failReset.Store(true)
@@ -702,10 +750,10 @@ func TestUDPPeerWriteDeadlineErrorsAndCrossPeerReset(t *testing.T) {
 		}
 		disp := newUDPDispatcher(t.Context(), sock, transport.DefaultPacketSize)
 		peer := newUDPPeer(disp, addrA)
-		defer peer.Close()
+		t.Cleanup(func() { _ = peer.Close() })
 
 		ctxWithDL, cancel := context.WithTimeout(t.Context(), time.Second)
-		defer cancel()
+		t.Cleanup(cancel)
 		if err := peer.WritePacket(ctxWithDL, []byte("first")); !errors.Is(err, resetErr) {
 			t.Fatalf("reset deadline error = %v, want %v", err, resetErr)
 		}
@@ -713,14 +761,19 @@ func TestUDPPeerWriteDeadlineErrorsAndCrossPeerReset(t *testing.T) {
 		if err := peer.WritePacket(t.Context(), []byte("second")); err != nil {
 			t.Fatalf("subsequent write after reset error failed: %v", err)
 		}
-		sock.mu.Lock()
-		after := sock.deadline
-		sock.mu.Unlock()
-		if !after.IsZero() {
+		if sock.writeCount() != 2 {
+			t.Fatalf("recovery write calls = %d, want 2", sock.writeCount())
+		}
+		if after := sock.currentDeadline(); !after.IsZero() {
 			t.Fatalf("deadline not cleared on recovery write: %v", after)
 		}
 	})
 }
+
+type customNonUDPAddr string
+
+func (a customNonUDPAddr) Network() string { return "custom" }
+func (a customNonUDPAddr) String() string  { return string(a) }
 
 func TestUDPDispatcherOwnershipCollisionReleaseAndConcurrentLifecycle(t *testing.T) {
 	serverConn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
@@ -747,10 +800,56 @@ func TestUDPDispatcherOwnershipCollisionReleaseAndConcurrentLifecycle(t *testing
 	mapped1 := &net.UDPAddr{IP: addr1.IP.To16(), Port: addr1.Port}
 	addr2 := sink2.LocalAddr().(*net.UDPAddr)
 
+	// Invalid native endpoints (port zero, out-of-range port, IPv4 zone, invalid IP,
+	// nil or non-UDP addr) must be rejected without populating either map.
+	for _, invalid := range []net.Addr{
+		nil,
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 70000},
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 51000, Zone: "eth0"},
+		&net.UDPAddr{IP: []byte{1, 2, 3}, Port: 51000},
+		customNonUDPAddr("peer-x"),
+	} {
+		if p, ok := disp.registerPeer(invalid); ok || p != nil {
+			t.Fatalf("native registerPeer accepted invalid endpoint %#v", invalid)
+		}
+	}
+	disp.mu.Lock()
+	if len(disp.peers) != 0 || len(disp.byAddrPort) != 0 {
+		disp.mu.Unlock()
+		t.Fatalf("invalid native registrations left map entries: peers=%d byAddrPort=%d", len(disp.peers), len(disp.byAddrPort))
+	}
+	disp.mu.Unlock()
+
 	peer1, ok := disp.registerPeer(addr1)
 	if !ok {
 		t.Fatal("initial registerPeer failed")
 	}
+	// Invalid native migration target must fail and preserve both original mappings.
+	origKey, origAP := peer1.key, peer1.addrPort
+	for _, invalidTarget := range []net.Addr{
+		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+		customNonUDPAddr("invalid-target"),
+	} {
+		if changed, committed := disp.migratePeerKey(peer1, invalidTarget, addrKey(invalidTarget), ctx); changed || committed {
+			t.Fatalf("native migratePeerKey accepted invalid target %#v", invalidTarget)
+		}
+	}
+	disp.mu.Lock()
+	if disp.peers[origKey] != peer1 || disp.byAddrPort[origAP] != peer1 || len(disp.peers) != 1 || len(disp.byAddrPort) != 1 {
+		disp.mu.Unlock()
+		t.Fatal("invalid native migration altered original peer mappings")
+	}
+	disp.mu.Unlock()
+
+	// Valid IPv6 loopback endpoint registers in both maps cleanly.
+	v6Addr := &net.UDPAddr{IP: net.IPv6loopback, Port: 51999}
+	v6Peer, ok := disp.registerPeer(v6Addr)
+	if !ok || !v6Peer.hasAddr {
+		t.Fatal("valid IPv6 native registerPeer failed")
+	}
+	_ = v6Peer.Close()
+
 	// Alternate IPv4-mapped IPv6 representation of the same canonical endpoint must collide.
 	if dup, ok := disp.registerPeer(mapped1); ok || dup != nil {
 		t.Fatal("alternate IPv4-mapped address registered a duplicate owner")
