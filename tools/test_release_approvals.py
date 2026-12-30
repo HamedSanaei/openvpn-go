@@ -103,9 +103,69 @@ class ReleaseApprovalTest(unittest.TestCase):
         self.assertTrue(self.verify([security, provenance]))
         disabled = copy.deepcopy(PROTECTED)
         disabled["protection_rules"][0]["prevent_self_review"] = False
-        for environment in ({}, {"name": "beta-release"}, disabled, {**PROTECTED, "can_admins_bypass": True}):
+        team_only = copy.deepcopy(PROTECTED)
+        team_only["protection_rules"][0]["reviewers"][0]["type"] = "Team"
+        open_branches = copy.deepcopy(PROTECTED)
+        open_branches["deployment_branch_policy"] = {
+            "protected_branches": False,
+            "custom_branch_policies": False,
+        }
+        for environment in (
+            {},
+            {"name": "beta-release"},
+            disabled,
+            team_only,
+            open_branches,
+            {**PROTECTED, "can_admins_bypass": True},
+        ):
             with self.subTest(environment=environment), self.assertRaises(ValueError):
                 self.verify([security, provenance], environment=environment)
+
+    def test_fail_closed_invalid_inputs_bots_and_historical_exceptions(self):
+        security, provenance = comment("security"), comment("provenance", 2)
+
+        # Invalid commit or manifest hash rejected before inspecting comments.
+        with self.assertRaises(ValueError):
+            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 7, "op", "not-a-sha", MANIFEST)
+        with self.assertRaises(ValueError):
+            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 7, "op", COMMIT, "short")
+
+        # Non-positive, boolean or duplicate reviewer IDs rejected.
+        for bad_reviewers in (
+            {"security": -1, "provenance": 102},
+            {"security": True, "provenance": 102},
+            {"security": 101, "provenance": 101},
+            {"security": 101},
+        ):
+            with self.subTest(reviewers=bad_reviewers), self.assertRaises(ValueError):
+                check_approvals(PROTECTED, [security, provenance], bad_reviewers, 7, "op", COMMIT, MANIFEST)
+
+        # Empty actor or non-positive actor_id rejected.
+        with self.assertRaises(ValueError):
+            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 0, "op", COMMIT, MANIFEST)
+        with self.assertRaises(ValueError):
+            check_approvals(PROTECTED, [security, provenance], REVIEWERS, 7, "   ", COMMIT, MANIFEST)
+
+        # Bot user, missing timestamp, extra prose or historical exception text rejected.
+        bot_sec = copy.deepcopy(security)
+        bot_sec["user"]["type"] = "Bot"
+        empty_ts = {**security, "created_at": "", "updated_at": ""}
+        prose = {**security, "body": security["body"] + "\nMaintainer one-time exception"}
+        case_self = copy.deepcopy(security)
+        for bad_comment in (bot_sec, empty_ts, prose):
+            with self.subTest(comment=bad_comment), self.assertRaisesRegex(ValueError, "missing current"):
+                self.verify([bad_comment, provenance])
+        with self.assertRaisesRegex(ValueError, "missing current"):
+            self.verify([case_self, provenance], actor="SECURITY-REVIEWER")
+
+        # Re-approval after an earlier revocation succeeds only if newer unedited approve exists.
+        reapproved = self.verify([
+            comment("security", 1, "approve"),
+            comment("security", 2, "revoke"),
+            comment("security", 3, "approve"),
+            comment("provenance", 4, "approve"),
+        ])
+        self.assertEqual(reapproved["approvals"]["security"]["comment_id"], 3)
 
 
 if __name__ == "__main__":
