@@ -7,9 +7,10 @@ import re
 import subprocess
 import sys
 
-from release_approvals import HEX40, SEMVER_TAG
+from check_release_files import SEMVER_RE
 
 
+HEX40 = re.compile(r"[0-9a-f]{40}")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 DEFAULT_MAX_DEPTH = 8
 
@@ -61,7 +62,7 @@ def verify_tag_commit(
     """Resolve refs/tags/<release_tag> (peeling annotated tags) and verify it matches expected_sha."""
     if not isinstance(repo, str) or REPO_RE.fullmatch(repo) is None:
         raise ValueError(f"invalid GitHub repository {repo!r}")
-    if not isinstance(release_tag, str) or SEMVER_TAG.fullmatch(release_tag) is None:
+    if not isinstance(release_tag, str) or SEMVER_RE.fullmatch(release_tag) is None:
         raise ValueError(f"invalid SemVer release tag {release_tag!r}")
     if not isinstance(expected_sha, str) or HEX40.fullmatch(expected_sha) is None:
         raise ValueError("expected a 40-character lowercase hex commit SHA")
