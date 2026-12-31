@@ -1,10 +1,17 @@
-name: Beta release
+name: Release candidate and publication
 
 on:
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
+      version:
+        description: Validated SemVer release version (e.g. v0.3.0 or v0.3.0-rc.1)
+        type: string
+        required: true
       publish:
-        description: Publish the reviewed v0.1.0-beta tag
+        description: Publish the reviewed tag after independent approvals pass
         type: boolean
         default: false
 
@@ -12,12 +19,70 @@ permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Validate release version and tag identity
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Resolve and validate SemVer version
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            version="$REF_NAME"
+          else
+            version="$INPUT_VERSION"
+            if [ "$REF_TYPE" = "tag" ] && [ "$REF_NAME" != "$version" ]; then
+              echo "Dispatched version '$version' does not match tag '$REF_NAME'" >&2
+              exit 1
+            fi
+          fi
+          python3 -c '
+          import sys
+          sys.path.insert(0, "tools")
+          from check_release_files import validate_semver, is_prerelease
+          v = validate_semver(sys.argv[1])
+          print(v)
+          print("true" if is_prerelease(v) else "false")
+          ' "$version" > "$RUNNER_TEMP/version_info.txt"
+          validated=$(sed -n '1p' "$RUNNER_TEMP/version_info.txt")
+          prerelease=$(sed -n '2p' "$RUNNER_TEMP/version_info.txt")
+          if [ "$INPUT_PUBLISH" = "true" ]; then
+            if [ "$REF_TYPE" != "tag" ] || [ "$REF_NAME" != "$validated" ]; then
+              echo "Publication requires dispatching directly on refs/tags/$validated" >&2
+              exit 1
+            fi
+            if gh release view "$validated" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Refusing to overwrite existing GitHub release '$validated'" >&2
+              exit 1
+            fi
+            python3 tools/check_release_files.py --extract-notes CHANGELOG.md --version "$validated" >/dev/null
+          fi
+          echo "version=$validated" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+
   verify:
+    needs: prepare
     uses: ./.github/workflows/hardening.yml
 
   build:
     name: Package ${{ matrix.target.os }} ${{ matrix.target.arch }}
-    needs: verify
+    needs: [prepare, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
@@ -30,6 +95,7 @@ jobs:
           - {os: darwin, arch: arm64}
     env:
       GOTOOLCHAIN: local
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_OS: ${{ matrix.target.os }}
       RELEASE_ARCH: ${{ matrix.target.arch }}
     permissions:
@@ -48,8 +114,9 @@ jobs:
         id: package
         shell: bash
         run: |
-          first="$(umask 022; bash tools/build-release.sh v0.1.0-beta "$RELEASE_OS" "$RELEASE_ARCH" dist)"
-          second="$(umask 077; bash tools/build-release.sh v0.1.0-beta "$RELEASE_OS" "$RELEASE_ARCH" "$RUNNER_TEMP/reproduction")"
+          set -euo pipefail
+          first="$(umask 022; bash tools/build-release.sh "$RELEASE_VERSION" "$RELEASE_OS" "$RELEASE_ARCH" dist)"
+          second="$(umask 077; bash tools/build-release.sh "$RELEASE_VERSION" "$RELEASE_OS" "$RELEASE_ARCH" "$RUNNER_TEMP/reproduction")"
           cmp "$first" "$second"
           archive="$(basename "$first")"
           (cd dist && sha256sum "$archive" > "$archive.sha256")
@@ -65,61 +132,127 @@ jobs:
           sbom-path: docs/sbom.spdx.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: beta-${{ matrix.target.os }}-${{ matrix.target.arch }}
+          name: release-${{ matrix.target.os }}-${{ matrix.target.arch }}
           path: |
             ${{ steps.package.outputs.path }}
             ${{ steps.package.outputs.path }}.sha256
           if-no-files-found: error
 
+  installers:
+    name: Package and attest installers
+    needs: [prepare, verify]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Stage LF-normalized installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          sed 's/\r$//' scripts/install.sh > dist/install.sh
+          sed 's/\r$//' scripts/install.ps1 > dist/install.ps1
+          chmod 0755 dist/install.sh
+          chmod 0644 dist/install.ps1
+          (cd dist && sha256sum install.sh > install.sh.sha256 && sha256sum install.ps1 > install.ps1.sha256)
+      - name: Attest Linux installer provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/install.sh
+      - name: Attest Windows installer provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: dist/install.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-installers
+          path: |
+            dist/install.sh
+            dist/install.sh.sha256
+            dist/install.ps1
+            dist/install.ps1.sha256
+          if-no-files-found: error
+
   candidate:
-    needs: build
+    needs: [prepare, build, installers]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       attestations: read
     env:
       GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: beta-*
+          pattern: release-*
           path: dist
           merge-multiple: true
-      - name: Independently verify checksums and attestations
+      - name: Independently verify checksums, archive contents and attestations
         shell: bash
         run: |
-          cp docs/sbom.spdx.json dist/
+          set -euo pipefail
+          sed 's/\r$//' docs/sbom.spdx.json > dist/sbom.spdx.json
+          mapfile -t assets < <(python3 tools/check_release_files.py --print-assets --version "$RELEASE_VERSION")
           cd dist
           : > SHA256SUMS
-          for target in darwin-arm64 linux-amd64 linux-arm64 windows-amd64; do
-            name="openvpn-go-v0.1.0-beta-$target"
-            archive="$name.tar.gz"
-            sha256sum "$archive" | cmp - "$archive.sha256"
-            cat "$archive.sha256" >> SHA256SUMS
-            tar -xOf "$archive" "$name/sbom.spdx.json" | cmp - sbom.spdx.json
-            for predicate in 'https://slsa.dev/provenance/v1' 'https://spdx.dev/Document'; do
-              gh attestation verify "$archive" --repo "$GITHUB_REPOSITORY" \
-                --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-                --deny-self-hosted-runners --predicate-type "$predicate"
-            done
+          for asset in "${assets[@]}"; do
+            if [ -f "$asset.sha256" ]; then
+              sha256sum "$asset" | cmp - "$asset.sha256"
+            fi
+            sha256sum "$asset" >> SHA256SUMS
+            case "$asset" in
+              *.tar.gz|*.zip)
+                for predicate in 'https://slsa.dev/provenance/v1' 'https://spdx.dev/Document'; do
+                  gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" \
+                    --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+                    --deny-self-hosted-runners --predicate-type "$predicate"
+                done
+                ;;
+              install.sh|install.ps1)
+                gh attestation verify "$asset" --repo "$GITHUB_REPOSITORY" \
+                  --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+                  --deny-self-hosted-runners --predicate-type 'https://slsa.dev/provenance/v1'
+                ;;
+            esac
           done
-          sha256sum sbom.spdx.json >> SHA256SUMS
-          rm -- ./*.tar.gz.sha256
-          python3 ../tools/check_release_files.py .
-          printf 'Commit `%s`\n\nManifest SHA-256 `%s`\n' "$GITHUB_SHA" \
-            "$(sha256sum SHA256SUMS | cut -d ' ' -f1)" >> "$GITHUB_STEP_SUMMARY"
+          rm -f -- ./*.sha256
+          python3 ../tools/check_release_files.py --version "$RELEASE_VERSION" .
+          manifest_sha=$(sha256sum SHA256SUMS | cut -d ' ' -f1)
+          install_sh_sha=$(sha256sum install.sh | cut -d ' ' -f1)
+          install_ps1_sha=$(sha256sum install.ps1 | cut -d ' ' -f1)
+          {
+            printf '### Verified release candidate `%s`\n\n' "$RELEASE_VERSION"
+            printf -- '- Commit: `%s`\n' "$GITHUB_SHA"
+            printf -- '- `SHA256SUMS` SHA-256: `%s`\n' "$manifest_sha"
+            printf -- '- `install.sh` SHA-256: `%s`\n' "$install_sh_sha"
+            printf -- '- `install.ps1` SHA-256: `%s`\n\n' "$install_ps1_sha"
+            printf '#### Verified Linux install command\n\n```sh\n'
+            printf 'curl -fsSL --proto "=https" --tlsv1.2 -o install.sh "https://github.com/%s/releases/download/%s/install.sh" && printf "%s  install.sh\\n" | sha256sum -c - && bash install.sh --version "%s"\n' \
+              "$GITHUB_REPOSITORY" "$RELEASE_VERSION" "$install_sh_sha" "$RELEASE_VERSION"
+            printf '```\n\n#### Verified Windows PowerShell install command\n\n```powershell\n'
+            printf 'Invoke-WebRequest -Uri "https://github.com/%s/releases/download/%s/install.ps1" -OutFile install.ps1 -UseBasicParsing; if ((Get-FileHash install.ps1 -Algorithm SHA256).Hash.ToLower() -ne "%s") { throw "installer hash mismatch" }; powershell -NoProfile -ExecutionPolicy Bypass -File .\\install.ps1 -Version "%s"\n' \
+              "$GITHUB_REPOSITORY" "$RELEASE_VERSION" "$install_ps1_sha" "$RELEASE_VERSION"
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: verified-beta-candidate
+          name: verified-release-candidate
           path: dist/
           if-no-files-found: error
 
   publish:
-    if: inputs.publish && github.ref == 'refs/tags/v0.1.0-beta'
-    needs: candidate
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == format('refs/tags/{0}', needs.prepare.outputs.version)
+    needs: [prepare, candidate]
     runs-on: ubuntu-24.04
     environment: beta-release
     concurrency: beta-release
@@ -129,29 +262,50 @@ jobs:
       issues: read
     env:
       GH_TOKEN: ${{ github.token }}
+      RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      IS_PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: verified-beta-candidate
+          name: verified-release-candidate
           path: dist
-      - name: Verify two independent approvals
+      - name: Verify exact candidate and two independent approvals
         shell: bash
         env:
           SECURITY_REVIEWER_ID: ${{ vars.BETA_SECURITY_REVIEWER_ID }}
           PROVENANCE_REVIEWER_ID: ${{ vars.BETA_PROVENANCE_REVIEWER_ID }}
         run: |
-          python3 tools/check_release_files.py dist
+          set -euo pipefail
+          if gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Refusing to overwrite existing release $RELEASE_VERSION" >&2
+            exit 1
+          fi
+          python3 tools/check_release_files.py --version "$RELEASE_VERSION" dist
           gh api "repos/$GITHUB_REPOSITORY/environments/beta-release" > "$RUNNER_TEMP/beta-environment.json"
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/environments/beta-release/deployment-branch-policies?per_page=100" > "$RUNNER_TEMP/beta-policies.json" || printf '{}' > "$RUNNER_TEMP/beta-policies.json"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/3/comments?per_page=100" > "$RUNNER_TEMP/beta-reviews.json"
-          python3 tools/release_approvals.py "$RUNNER_TEMP/beta-environment.json" \
+          BETA_ENVIRONMENT_POLICIES_PATH="$RUNNER_TEMP/beta-policies.json" \
+            RELEASE_TAG="$RELEASE_VERSION" \
+            python3 tools/release_approvals.py "$RUNNER_TEMP/beta-environment.json" \
             "$RUNNER_TEMP/beta-reviews.json" dist/SHA256SUMS > dist/RELEASE_APPROVALS.json
-      - name: Publish the prerelease
+      - name: Publish the verified release
         shell: bash
         run: |
-          gh release create v0.1.0-beta \
-            dist/openvpn-go-v0.1.0-beta-{darwin-arm64,linux-amd64,linux-arm64,windows-amd64}.tar.gz \
-            dist/sbom.spdx.json dist/SHA256SUMS dist/RELEASE_APPROVALS.json \
-            --verify-tag --prerelease --title 'v0.1.0-beta' --notes-file CHANGELOG.md
+          set -euo pipefail
+          python3 tools/check_release_files.py --extract-notes CHANGELOG.md --version "$RELEASE_VERSION" > "$RUNNER_TEMP/release-notes.md"
+          mapfile -t assets < <(python3 tools/check_release_files.py --print-assets --version "$RELEASE_VERSION")
+          upload_args=()
+          for asset in "${assets[@]}"; do
+            upload_args+=("dist/$asset")
+          done
+          upload_args+=("dist/SHA256SUMS" "dist/RELEASE_APPROVALS.json")
+          pre_flag=()
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            pre_flag+=(--prerelease)
+          fi
+          gh release create "$RELEASE_VERSION" "${upload_args[@]}" \
+            "${pre_flag[@]}" --verify-tag --title "OpenVPN-Go $RELEASE_VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"

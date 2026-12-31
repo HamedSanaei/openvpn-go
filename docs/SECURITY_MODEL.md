@@ -124,6 +124,22 @@ sessions or shutdown. Require cancelable I/O and prompt callbacks.
   Verify these boundaries and [server limits](COMPATIBILITY_MATRIX.md#experimental-native-server-slices-a02a12)
   independently before using the server in a production deployment.
 
+## Standalone CLI and Windows Wintun adapter boundaries
+
+- `cmd/openvpn-go` validates CLI flags, `.ovpn` profiles and strict
+  `server.json` schemas (unknown fields rejected) before opening any socket,
+  TUN device or host network resource. Secrets are never accepted via CLI
+  arguments and never emitted in diagnostics or JSON reports.
+- Standalone server mode enforces `certificate_only` authentication and
+  explicitly refuses fake or embedded password databases.
+- On Windows, `integrations/tun` never loads `wintun.dll` from the current
+  working directory or `PATH`, rejects UNC paths and reparse points, and
+  enforces exact pinned SHA-256 plus `WinVerifyTrust` Authenticode validation
+  before calling `LoadLibraryEx`. Installers enforce fail-closed HTTPS,
+  `SHA256SUMS` checks, optional SLSA attestation verification, safe extraction
+  against path traversal and symlinks, and atomic rollback without altering
+  firewalls or global PowerShell execution policy.
+
 ## Bounds and cryptographic policy
 
 Use standard Go TLS, X.509, randomness, AES, HMAC and AEAD primitives.

@@ -1,0 +1,24 @@
+# Example OpenVPN-Go client profile (no real keys or endpoints included).
+# Replace remote host/port and provide your own CA, client certificate and key
+# either inline or via --root DIR.
+client
+dev tun
+proto udp
+remote vpn.example.invalid 1194
+remote-cert-tls server
+tls-version-min 1.2
+allow-compression no
+nobind
+persist-key
+persist-tun
+
+# Inline material example (replace placeholders with your real PEM blocks):
+# <ca>
+# ...
+# </ca>
+# <cert>
+# ...
+# </cert>
+# <key>
+# ...
+# </key>

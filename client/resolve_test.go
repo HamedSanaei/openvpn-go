@@ -592,3 +592,312 @@ func TestTCPHandshakeRetryRotatesResolvedCandidate(t *testing.T) {
 		}
 	})
 }
+
+func captureInitialGeneration(t *testing.T, c *Client) TunnelGeneration {
+	t.Helper()
+	c.handshakes[0] = func(_ context.Context, _ Endpoint, raw transport.PacketConn) (tunnel.PacketConn, error) {
+		return metadataLink{PacketConn: raw, done: make(chan struct{})}, nil
+	}
+	if err := c.Connect(t.Context()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	device, peerDevice := testkit.PacketPipe(4, 128)
+	defer device.Close()
+	defer peerDevice.Close()
+
+	runCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var got TunnelGeneration
+	var sawGen bool
+	err := c.RunConfigured(runCtx, device, func(_ context.Context, gen TunnelGeneration) (func(), error) {
+		got = gen
+		sawGen = true
+		cancel()
+		return func() {}, nil
+	})
+	if !sawGen {
+		t.Fatalf("configure callback not invoked (RunConfigured err=%v)", err)
+	}
+	return got
+}
+
+func TestTunnelGenerationRemoteAddrDirectSockets(t *testing.T) {
+	t.Run("direct_ipv4_udp_socket", func(t *testing.T) {
+		ln, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		port := uint16(ln.LocalAddr().(*net.UDPAddr).Port)
+		c, err := New(Config{Endpoints: []Endpoint{{Network: "udp4", Host: "127.0.0.1", Port: port}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		gen := captureInitialGeneration(t, c)
+		want := netip.MustParseAddr("127.0.0.1")
+		if gen.RemoteAddr != want {
+			t.Fatalf("direct UDP4 RemoteAddr = %v, want %v", gen.RemoteAddr, want)
+		}
+	})
+
+	t.Run("direct_ipv6_udp_socket", func(t *testing.T) {
+		ln, err := net.ListenPacket("udp6", "[::1]:0")
+		if err != nil {
+			t.Skip("IPv6 loopback unavailable")
+		}
+		defer ln.Close()
+		port := uint16(ln.LocalAddr().(*net.UDPAddr).Port)
+		c, err := New(Config{Endpoints: []Endpoint{{Network: "udp6", Host: "::1", Port: port}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		gen := captureInitialGeneration(t, c)
+		want := netip.MustParseAddr("::1")
+		if gen.RemoteAddr != want {
+			t.Fatalf("direct UDP6 RemoteAddr = %v, want %v", gen.RemoteAddr, want)
+		}
+	})
+
+	t.Run("direct_tcp_socket", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		go func() {
+			if conn, err := ln.Accept(); err == nil {
+				t.Cleanup(func() { conn.Close() })
+			}
+		}()
+		port := uint16(ln.Addr().(*net.TCPAddr).Port)
+		c, err := New(Config{Endpoints: []Endpoint{{Network: "tcp4", Host: "127.0.0.1", Port: port}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		gen := captureInitialGeneration(t, c)
+		want := netip.MustParseAddr("127.0.0.1")
+		if gen.RemoteAddr != want {
+			t.Fatalf("direct TCP4 RemoteAddr = %v, want %v", gen.RemoteAddr, want)
+		}
+	})
+
+	t.Run("dns_multi_candidate_reports_actual_successful_candidate", func(t *testing.T) {
+		var dialed []string
+		c, err := New(Config{
+			Endpoints: []Endpoint{{Network: "tcp4", Host: "vpn.example.test", Port: 1194}},
+			Resolver: lookupFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{
+					netip.MustParseAddr("192.0.2.10"),
+					netip.MustParseAddr("192.0.2.20"),
+					netip.MustParseAddr("192.0.2.30"),
+				}, nil
+			}),
+			Dialer: testkit.DialerFunc(func(_ context.Context, _, address string) (transport.PacketConn, error) {
+				dialed = append(dialed, address)
+				if address == "192.0.2.10:1194" {
+					return nil, errors.New("first candidate unreachable")
+				}
+				local, peer := testkit.PacketPipe(4, 128)
+				t.Cleanup(func() { peer.Close() })
+				return peerPacketConn{PacketConn: local, peer: netip.MustParseAddr("192.0.2.20")}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		gen := captureInitialGeneration(t, c)
+		want := netip.MustParseAddr("192.0.2.20")
+		if gen.RemoteAddr != want {
+			t.Fatalf("multi-candidate RemoteAddr = %v, want %v (dialed=%v)", gen.RemoteAddr, want, dialed)
+		}
+		if !slices.Equal(dialed, []string{"192.0.2.10:1194", "192.0.2.20:1194"}) {
+			t.Fatalf("unexpected dial order: %v", dialed)
+		}
+	})
+}
+
+func TestTunnelGenerationRemoteAddrCustomAndProxyDialers(t *testing.T) {
+	opaqueDialer := func(t *testing.T) transport.Dialer {
+		t.Helper()
+		return testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+			local, peer := testkit.PacketPipe(4, 128)
+			t.Cleanup(func() { peer.Close() })
+			return local, nil
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		endpoint Endpoint
+	}{
+		{"opaque_hostname_no_peer_ip", Endpoint{Network: "tcp", Host: "vpn.example.test", Port: 443}},
+		{"opaque_literal_ipv4_no_peer_ip", Endpoint{Network: "tcp4", Host: "198.51.100.10", Port: 443}},
+		{"opaque_literal_ipv6_no_peer_ip", Endpoint{Network: "tcp6", Host: "2001:db8::10", Port: 443}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(Config{Endpoints: []Endpoint{tc.endpoint}, Dialer: opaqueDialer(t)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			gen := captureInitialGeneration(t, c)
+			if gen.RemoteAddr.IsValid() {
+				t.Fatalf("%s: RemoteAddr = %v, want invalid", tc.name, gen.RemoteAddr)
+			}
+		})
+	}
+
+	t.Run("custom_dialer_with_peer_ip_reports_actual_peer", func(t *testing.T) {
+		actualPeer := netip.MustParseAddr("203.0.113.5")
+		c, err := New(Config{
+			Endpoints: []Endpoint{{Network: "tcp", Host: "vpn.example.test", Port: 443}},
+			Dialer: testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+				local, peer := testkit.PacketPipe(4, 128)
+				t.Cleanup(func() { peer.Close() })
+				return peerPacketConn{PacketConn: local, peer: actualPeer}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		gen := captureInitialGeneration(t, c)
+		if gen.RemoteAddr != actualPeer {
+			t.Fatalf("custom PeerIP RemoteAddr = %v, want %v", gen.RemoteAddr, actualPeer)
+		}
+	})
+
+	t.Run("proxy_peer_ip_differs_from_literal_vpn_endpoint_ip", func(t *testing.T) {
+		proxySocketPeer := netip.MustParseAddr("203.0.113.55")
+		targetVPNIP := netip.MustParseAddr("198.51.100.10")
+		c, err := New(Config{
+			Endpoints: []Endpoint{{Network: "tcp4", Host: targetVPNIP.String(), Port: 443}},
+			Dialer: testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+				local, peer := testkit.PacketPipe(4, 128)
+				t.Cleanup(func() { peer.Close() })
+				return peerPacketConn{PacketConn: local, peer: proxySocketPeer}, nil
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		gen := captureInitialGeneration(t, c)
+		if gen.RemoteAddr != proxySocketPeer {
+			t.Fatalf("proxy RemoteAddr = %v, want proxy socket peer %v (never target %v)", gen.RemoteAddr, proxySocketPeer, targetVPNIP)
+		}
+	})
+
+	t.Run("socket_dialer_with_dial_context_proxy_never_mistakes_target_ip_for_socket_peer", func(t *testing.T) {
+		for _, ep := range []Endpoint{
+			{Network: "tcp4", Host: "198.51.100.10", Port: 443},
+			{Network: "tcp6", Host: "2001:db8::10", Port: 443},
+		} {
+			proxyDialer := (transport.SocketDialer{}).WithDialContext(func(context.Context, string, string) (net.Conn, error) {
+				a, b := net.Pipe()
+				t.Cleanup(func() { b.Close() })
+				return a, nil
+			})
+			c, err := New(Config{Endpoints: []Endpoint{ep}, Dialer: proxyDialer})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen := captureInitialGeneration(t, c)
+			_ = c.Close()
+			if gen.RemoteAddr.IsValid() {
+				t.Fatalf("WithDialContext proxy for %s reported RemoteAddr = %v, want invalid", ep.Host, gen.RemoteAddr)
+			}
+		}
+	})
+}
+
+func TestTunnelGenerationRemoteAddrReconnectAndPushUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer1 := netip.MustParseAddr("192.0.2.1")
+		peer2 := netip.MustParseAddr("192.0.2.2")
+		dials := 0
+		var links []*updateTestLink
+		c, err := New(Config{
+			Endpoints:  []Endpoint{{Network: "tcp4", Host: "198.51.100.10", Port: 1194}},
+			PushUpdate: true,
+			Retry:      RetryPolicy{MaxAttempts: 3, InitialBackoff: time.Millisecond, MaxBackoff: time.Millisecond},
+			Dialer: testkit.DialerFunc(func(context.Context, string, string) (transport.PacketConn, error) {
+				dials++
+				local, peer := testkit.PacketPipe(4, 128)
+				t.Cleanup(func() { peer.Close() })
+				switch dials {
+				case 1:
+					return peerPacketConn{PacketConn: local, peer: peer1}, nil
+				case 2:
+					return peerPacketConn{PacketConn: local, peer: peer2}, nil
+				default:
+					// Third connection has an opaque transport without PeerIP:
+					// must NOT leak stale peer2 into RemoteAddr.
+					return local, nil
+				}
+			}),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		c.handshakes[0] = func(_ context.Context, _ Endpoint, raw transport.PacketConn) (tunnel.PacketConn, error) {
+			lnk := updateTestLink{
+				metadataLink: metadataLink{PacketConn: raw, done: make(chan struct{})},
+				pending:      make(chan tunnel.Configuration, 1),
+			}
+			links = append(links, &lnk)
+			return lnk, nil
+		}
+		if err := c.Connect(t.Context()); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+
+		device, peerDevice := testkit.PacketPipe(4, 128)
+		defer device.Close()
+		defer peerDevice.Close()
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		type observed struct {
+			reason TunnelReason
+			remote netip.Addr
+		}
+		var seen []observed
+		err = c.RunConfigured(runCtx, device, func(_ context.Context, gen TunnelGeneration) (func(), error) {
+			seen = append(seen, observed{reason: gen.Reason, remote: gen.RemoteAddr})
+			switch len(seen) {
+			case 1:
+				// Trigger a live PushUpdate on connection 1.
+				links[0].pending <- tunnel.Configuration{IPv4: netip.MustParsePrefix("10.49.0.2/24")}
+			case 2:
+				// Drop connection 1 to trigger TunnelReconnect -> peer2.
+				_ = links[0].PacketConn.Close()
+				close(links[0].done)
+			case 3:
+				// Drop connection 2 to trigger TunnelReconnect -> opaque (invalid RemoteAddr).
+				_ = links[1].PacketConn.Close()
+				close(links[1].done)
+			case 4:
+				cancel()
+			}
+			return func() {}, nil
+		})
+		if len(seen) != 4 {
+			t.Fatalf("observed %d generations (%+v), want 4 (err=%v)", len(seen), seen, err)
+		}
+		want := []observed{
+			{TunnelInitial, peer1},
+			{TunnelPushUpdate, peer1},
+			{TunnelReconnect, peer2},
+			{TunnelReconnect, netip.Addr{}},
+		}
+		if !slices.Equal(seen, want) {
+			t.Fatalf("generations = %+v, want %+v", seen, want)
+		}
+	})
+}

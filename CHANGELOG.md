@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- Public SDK addition: `client.TunnelGeneration.RemoteAddr` exposes the exact
+  active remote socket IP when available (used by managed networking to prevent
+  VPN route loops; invalid for opaque custom dialers that do not expose
+  `PeerIP`). Existing `TunnelGeneration.Control` and `RunConfigured` behavior
+  remain unchanged; consumers should prefer keyed struct literals for forward
+  compatibility.
+- Standalone cross-platform `openvpn-go` CLI (`cmd/openvpn-go`) supporting
+  `version`, `doctor`, `inspect`, `client validate`/`run` and
+  `server init`/`validate`/`run` with typed strict `server.json` validation,
+  consistent exit codes, redacted diagnostics and native Linux/Windows service
+  integration. [CLI reference](docs/CLI.md) · [Quick start](docs/QUICKSTART.md)
+- Optional native Windows Layer-3 TUN adapter (`integrations/tun`) backed by
+  verified, SHA-256-pinned, Authenticode-checked official Wintun 0.14.1 plus a
+  Windows transactional `hostnet` backend and exclusive file journal
+  (`integrations/hostnet`) using `golang.org/x/sys/windows` with zero new Go
+  dependencies.
+- Verified Linux (`scripts/install.sh`) and Windows PowerShell
+  (`scripts/install.ps1`) installers with safe extraction, rollback, uninstall
+  and config preservation, plus `systemd` unit templates and Windows SCM
+  service helper (`packaging/`). [Install guide](docs/INSTALL.md)
+- Generalized SemVer release pipeline (`tools/build-release.sh`,
+  `tools/check_release_files.py`, `.github/workflows/release.yml`) producing
+  reproducible Linux/Darwin `.tar.gz` and Windows `.zip` archives, attested
+  installers, exact manifest validation and version-specific changelog notes
+  while retaining `#3` independent approval gates.
 - Experimental multi-client TCP and UDP server with bounded admission,
   address pools, account policy, session accounting, opt-in UDP float and
   a [Linux TUN example](examples/server/README.md).

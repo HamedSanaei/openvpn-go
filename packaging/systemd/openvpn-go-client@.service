@@ -1,0 +1,33 @@
+[Unit]
+Description=OpenVPN-Go Client (%i)
+Documentation=https://github.com/HamedSanaei/openvpn-go
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Per-instance path and routing-scope settings (never place credential contents
+# in this file or in ExecStart). Each managed client instance MUST define a
+# unique OPENVPN_GO_ROUTE_TABLE (1000..30000) in /etc/openvpn-go/client-%i.env,
+# and may optionally set OPENVPN_GO_RULE_PRIORITY, OPENVPN_GO_CREDENTIALS_FILE
+# and OPENVPN_GO_PROFILE_ROOT.
+EnvironmentFile=-/etc/openvpn-go/client-%i.env
+ExecStartPre=/usr/local/bin/openvpn-go client validate --config /etc/openvpn-go/client-%i.ovpn --service
+ExecStart=/usr/local/bin/openvpn-go client run --config /etc/openvpn-go/client-%i.ovpn --tun ovpn-%i --journal-dir /var/lib/openvpn-go/journal-%i --service
+StateDirectory=openvpn-go
+StateDirectoryMode=0700
+ConfigurationDirectory=openvpn-go
+ConfigurationDirectoryMode=0750
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/openvpn-go
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20s
+
+[Install]
+WantedBy=multi-user.target

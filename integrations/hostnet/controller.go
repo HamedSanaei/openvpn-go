@@ -15,17 +15,25 @@ import (
 )
 
 var (
-	ErrPolicy  = errors.New("host network settings exceed lease policy")
-	ErrPending = errors.New("host network lease requires cleanup")
-	ErrJournal = errors.New("host network journal unavailable")
-	ErrApply   = errors.New("host network setup failed")
-	ErrCleanup = errors.New("host network cleanup failed")
+	ErrPolicy        = errors.New("host network settings exceed lease policy")
+	ErrPending       = errors.New("host network lease requires cleanup")
+	ErrJournal       = errors.New("host network journal unavailable")
+	ErrApply         = errors.New("host network setup failed")
+	ErrCleanup       = errors.New("host network cleanup failed")
+	ErrScopeConflict = errors.New("host network routing table or rule priority is already in use")
 )
 
 type setupCleanupError struct{ error }
 
 func (e setupCleanupError) Unwrap() error           { return e.error }
 func (setupCleanupError) TunnelCleanupFailed() bool { return true }
+
+// PolicyRule is one narrowly scoped destination policy rule selecting a
+// dedicated routing table at a deterministic priority.
+type PolicyRule struct {
+	Prefix   netip.Prefix
+	Priority uint32
+}
 
 // Policy is trusted host configuration, independent of the remote profile.
 // It assigns one dedicated link and routing table to one controller.
@@ -35,6 +43,17 @@ type Policy struct {
 	AddressAllow, RouteAllow []netip.Prefix
 	DNSServers               []netip.Addr
 	DNSDomains               []string
+	// ExcludeEndpoints lists outer transport endpoint IPs that must never be
+	// captured by any derived or pushed tunnel route or policy rule.
+	ExcludeEndpoints []netip.Addr
+	// ManagePolicyRules enables deriving minimal peer/gateway host routes and
+	// narrowly scoped destination policy rules selecting Table.
+	ManagePolicyRules bool
+	// RulePriority optionally sets the policy rule priority in 1000..30000 when
+	// ManagePolicyRules is true. Zero uses Table directly (injective mapping
+	// requiring Table in 1000..30000); tables above 30000 must set RulePriority
+	// explicitly so distinct tables never collide modulo a smaller range.
+	RulePriority uint32
 }
 
 // Plan contains only normalized, authorized arguments. Backends must own
@@ -44,6 +63,7 @@ type Plan struct {
 	Table      uint32
 	Addresses  []netip.Prefix
 	Routes     []netip.Prefix
+	Rules      []PolicyRule `json:",omitempty"`
 	DNSServers []netip.Addr
 	DNSDomains []string
 }
@@ -77,7 +97,17 @@ type Controller struct {
 func New(policy Policy, backend Backend, journal Journal) (*Controller, error) {
 	if backend == nil || journal == nil || !validScope(policy.Link, policy.Table) ||
 		len(policy.AddressAllow) > 64 || len(policy.RouteAllow) > 64 ||
-		len(policy.DNSServers) > 8 || len(policy.DNSDomains) > 16 {
+		len(policy.DNSServers) > 8 || len(policy.DNSDomains) > 16 ||
+		len(policy.ExcludeEndpoints) > 64 {
+		return nil, ErrPolicy
+	}
+	if !policy.ManagePolicyRules && policy.RulePriority != 0 {
+		return nil, ErrPolicy
+	}
+	if policy.RulePriority != 0 && !validRulePriority(policy.RulePriority) {
+		return nil, ErrPolicy
+	}
+	if policy.ManagePolicyRules && !validRulePriority(policy.effectiveRulePriority()) {
 		return nil, ErrPolicy
 	}
 	if validator, ok := backend.(interface{ acceptsPolicy(Policy) bool }); ok && !validator.acceptsPolicy(policy) {
@@ -88,6 +118,11 @@ func New(policy Policy, backend Backend, journal Journal) (*Controller, error) {
 			if !prefix.IsValid() || prefix != prefix.Masked() || prefix.Addr().Is4In6() {
 				return nil, ErrPolicy
 			}
+		}
+	}
+	for _, ep := range policy.ExcludeEndpoints {
+		if !ep.IsValid() || ep.Is4In6() || ep.Zone() != "" {
+			return nil, ErrPolicy
 		}
 	}
 	for _, server := range policy.DNSServers {
@@ -104,6 +139,7 @@ func New(policy Policy, backend Backend, journal Journal) (*Controller, error) {
 	policy.RouteAllow = slices.Clone(policy.RouteAllow)
 	policy.DNSServers = slices.Clone(policy.DNSServers)
 	policy.DNSDomains = slices.Clone(policy.DNSDomains)
+	policy.ExcludeEndpoints = slices.Clone(policy.ExcludeEndpoints)
 	return &Controller{policy: policy, backend: backend, journal: journal}, nil
 }
 
@@ -125,9 +161,34 @@ func (c *Controller) Configure(ctx context.Context, gen client.TunnelGeneration)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	plan, err := c.policy.plan(gen.Control.Tunnel)
+	var endpointAddr netip.Addr
+	if gen.RemoteAddr.IsValid() && !gen.RemoteAddr.Is4In6() && gen.RemoteAddr.Zone() == "" {
+		endpointAddr = gen.RemoteAddr.Unmap()
+	}
+	endpointHost := strings.TrimSpace(gen.Endpoint.Host)
+	plan, err := c.policy.planWithEndpoint(gen.Control.Tunnel, endpointAddr, endpointHost)
 	if err != nil {
 		return nil, err
+	}
+	if connChecker, ok := c.backend.(interface {
+		createsConnectedAddressRoutes() bool
+	}); ok && connChecker.createsConnectedAddressRoutes() {
+		if !c.policy.authorizesConnectedAddressRoutes(plan, endpointAddr, endpointHost) {
+			return nil, ErrPolicy
+		}
+	}
+	if prechecker, ok := c.backend.(interface {
+		precheck(context.Context, Plan) error
+	}); ok {
+		preCtx, stopPre := context.WithTimeout(ctx, 5*time.Second)
+		preErr := prechecker.precheck(preCtx, plan)
+		stopPre()
+		if preErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, preErr
+		}
 	}
 	if err := c.journal.Save(plan); err != nil {
 		c.cleanup, c.intentOnly = ErrJournal, true
@@ -142,7 +203,11 @@ func (c *Controller) Configure(ctx context.Context, gen client.TunnelGeneration)
 		c.rollback()
 		cause := ctx.Err()
 		if cause == nil {
-			cause = ErrApply
+			if errors.Is(err, ErrScopeConflict) {
+				cause = errors.Join(ErrApply, ErrScopeConflict)
+			} else {
+				cause = ErrApply
+			}
 		}
 		if c.cleanup != nil {
 			cause = errors.Join(cause, setupCleanupError{c.cleanup})
@@ -226,23 +291,130 @@ func (c *Controller) deleteIntent() error {
 	return nil
 }
 
+func (p Policy) effectiveRulePriority() uint32 {
+	if p.RulePriority != 0 {
+		return p.RulePriority
+	}
+	return p.Table
+}
+
+// EffectiveRulePriority returns the policy rule priority selected for Policy
+// when ManagePolicyRules is enabled (injectively Table in 1000..30000 unless
+// RulePriority is explicitly configured). Returns 0 when invalid or unmanaged.
+func (p Policy) EffectiveRulePriority() uint32 {
+	if !p.ManagePolicyRules {
+		return 0
+	}
+	prio := p.effectiveRulePriority()
+	if !validRulePriority(prio) {
+		return 0
+	}
+	return prio
+}
+
 func (p Policy) plan(cfg tunnel.Configuration) (Plan, error) {
+	return p.planWithEndpoint(cfg, netip.Addr{}, "")
+}
+
+func (p Policy) planWithEndpoint(cfg tunnel.Configuration, endpointAddr netip.Addr, endpointHost string) (Plan, error) {
 	// Applying only the enclosing route could capture an excluded destination.
 	if len(cfg.ExcludedRoutes()) != 0 || cfg.BlockOutsideDNS || cfg.Redirect != (tunnel.Redirect{}) {
 		return Plan{}, ErrPolicy
 	}
+	if cfg.BlockIPv6 && (cfg.IPv6.IsValid() || cfg.IPv6Peer.IsValid() || cfg.GatewayIPv6.IsValid()) {
+		return Plan{}, ErrPolicy
+	}
+	if (cfg.IPv4Peer.IsValid() || cfg.GatewayIPv4.IsValid()) && !cfg.IPv4.IsValid() {
+		return Plan{}, ErrPolicy
+	}
+	if (cfg.IPv6Peer.IsValid() || cfg.GatewayIPv6.IsValid()) && !cfg.IPv6.IsValid() {
+		return Plan{}, ErrPolicy
+	}
+
+	excluded := p.ExcludeEndpoints
+	if endpointAddr.IsValid() && !slices.Contains(excluded, endpointAddr) {
+		excluded = append(slices.Clone(excluded), endpointAddr)
+	}
+
 	plan := Plan{Link: p.Link, Table: p.Table}
 	for _, addr := range []netip.Prefix{cfg.IPv4, cfg.IPv6} {
 		if addr.IsValid() {
 			plan.Addresses = append(plan.Addresses, addr)
 		}
 	}
+
+	addRoute := func(prefix netip.Prefix) {
+		if !slices.Contains(plan.Routes, prefix) {
+			plan.Routes = append(plan.Routes, prefix)
+		}
+	}
+
+	if p.ManagePolicyRules {
+		// Derive only the minimum /32 and /128 host routes needed for tunnel
+		// peer/gateway reachability without installing implicit default or
+		// unrequested subnet routes.
+		for _, peer := range []struct {
+			addr   netip.Addr
+			local  netip.Prefix
+			isIPv4 bool
+		}{
+			{cfg.IPv4Peer, cfg.IPv4, true},
+			{cfg.GatewayIPv4, cfg.IPv4, true},
+			{cfg.IPv6Peer, cfg.IPv6, false},
+			{cfg.GatewayIPv6, cfg.IPv6, false},
+		} {
+			if !peer.addr.IsValid() {
+				continue
+			}
+			if peer.addr.Is4() != peer.isIPv4 || !validServer(peer.addr) {
+				return Plan{}, ErrPolicy
+			}
+			if peer.addr == peer.local.Addr() {
+				continue
+			}
+			host := netip.PrefixFrom(peer.addr, peer.addr.BitLen())
+			if routeCapturesAny(host, excluded) {
+				return Plan{}, ErrPolicy
+			}
+			if !allowedPrefix(p.AddressAllow, host) && !allowedPrefix(p.RouteAllow, host) {
+				return Plan{}, ErrPolicy
+			}
+			addRoute(host)
+		}
+	}
+
 	for _, route := range cfg.Routes() {
 		if route.Gateway.IsValid() || route.HasMetric {
 			return Plan{}, ErrPolicy
 		}
-		plan.Routes = append(plan.Routes, route.Destination)
+		dest := route.Destination
+		if !dest.IsValid() || dest != dest.Masked() || dest.Bits() == 0 || dest.Addr().Is4In6() {
+			return Plan{}, ErrPolicy
+		}
+		if cfg.BlockIPv6 && dest.Addr().Is6() {
+			return Plan{}, ErrPolicy
+		}
+		if !allowedPrefix(p.RouteAllow, dest) || routeCapturesAny(dest, excluded) {
+			return Plan{}, ErrPolicy
+		}
+		addRoute(dest)
 	}
+
+	if len(plan.Routes) > 0 && endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
+		// Fail closed if an active remote endpoint is present and its actual
+		// transport socket IP could not be established (for example with an
+		// opaque custom/proxy dialer), unless the operator explicitly supplied
+		// ExcludeEndpoints. Never assume Endpoint.Host is the socket peer.
+		return Plan{}, ErrPolicy
+	}
+	if p.ManagePolicyRules && len(plan.Routes) > 0 {
+		prio := p.effectiveRulePriority()
+		plan.Rules = make([]PolicyRule, 0, len(plan.Routes))
+		for _, route := range plan.Routes {
+			plan.Rules = append(plan.Rules, PolicyRule{Prefix: route, Priority: prio})
+		}
+	}
+
 	dns := cfg.DNS()
 	if dns.Domain != "" || len(dns.SearchDomains) != 0 || len(dns.Servers) > 1 {
 		return Plan{}, ErrPolicy
@@ -268,7 +440,7 @@ func (p Policy) plan(cfg tunnel.Configuration) (Plan, error) {
 
 func (p Policy) authorizes(plan Plan) bool {
 	if plan.Link != p.Link || plan.Table != p.Table || len(plan.Addresses) == 0 ||
-		len(plan.Addresses) > 2 || len(plan.Routes) > 64 ||
+		len(plan.Addresses) > 2 || len(plan.Routes) > 64 || len(plan.Rules) > 64 ||
 		len(plan.DNSServers) > 8 || len(plan.DNSDomains) > 16 ||
 		(len(plan.DNSServers) == 0) != (len(plan.DNSDomains) == 0) {
 		return false
@@ -278,9 +450,52 @@ func (p Policy) authorizes(plan Plan) bool {
 			return false
 		}
 	}
+	seenRoutes := make(map[netip.Prefix]struct{}, len(plan.Routes))
 	for _, route := range plan.Routes {
-		if !route.IsValid() || route != route.Masked() || !allowedPrefix(p.RouteAllow, route) {
+		if !route.IsValid() || route != route.Masked() || route.Bits() == 0 || route.Addr().Is4In6() {
 			return false
+		}
+		if _, dup := seenRoutes[route]; dup {
+			return false
+		}
+		seenRoutes[route] = struct{}{}
+		if routeCapturesAny(route, p.ExcludeEndpoints) {
+			return false
+		}
+		routeOK := allowedPrefix(p.RouteAllow, route) ||
+			(p.ManagePolicyRules && route.IsSingleIP() && allowedPrefix(p.AddressAllow, route))
+		if !routeOK {
+			return false
+		}
+	}
+	if !p.ManagePolicyRules {
+		if len(plan.Rules) != 0 {
+			return false
+		}
+	} else {
+		if len(plan.Rules) != len(plan.Routes) {
+			return false
+		}
+		wantPrio := p.effectiveRulePriority()
+		if !validRulePriority(wantPrio) {
+			return false
+		}
+		seenRules := make(map[netip.Prefix]struct{}, len(plan.Rules))
+		for _, rule := range plan.Rules {
+			if !rule.Prefix.IsValid() || rule.Prefix != rule.Prefix.Masked() || rule.Prefix.Bits() == 0 ||
+				rule.Prefix.Addr().Is4In6() || rule.Priority != wantPrio {
+				return false
+			}
+			if _, ok := seenRoutes[rule.Prefix]; !ok {
+				return false
+			}
+			if _, dup := seenRules[rule.Prefix]; dup {
+				return false
+			}
+			seenRules[rule.Prefix] = struct{}{}
+			if routeCapturesAny(rule.Prefix, p.ExcludeEndpoints) {
+				return false
+			}
 		}
 	}
 	for _, address := range plan.DNSServers {
@@ -294,6 +509,44 @@ func (p Policy) authorizes(plan Plan) bool {
 		}
 	}
 	return true
+}
+
+func (p Policy) authorizesConnectedAddressRoutes(plan Plan, endpointAddr netip.Addr, endpointHost string) bool {
+	excluded := p.ExcludeEndpoints
+	if endpointAddr.IsValid() && !slices.Contains(excluded, endpointAddr) {
+		excluded = append(slices.Clone(excluded), endpointAddr)
+	}
+	// Backends without noprefixroute (e.g. Windows netsh add address) install an
+	// on-link connected subnet route for every assigned address prefix. Fail
+	// closed if an active remote socket IP is unknown (without explicit
+	// ExcludeEndpoints) or if any connected subnet route is a /0 prefix or
+	// would capture an excluded transport peer.
+	if len(plan.Addresses) > 0 && endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
+		return false
+	}
+	for _, addr := range plan.Addresses {
+		if !addr.IsValid() || addr.Bits() == 0 || addr.Addr().Is4In6() {
+			return false
+		}
+		subnet := addr.Masked()
+		if !allowedPrefix(p.AddressAllow, addr) || routeCapturesAny(subnet, excluded) {
+			return false
+		}
+	}
+	return true
+}
+
+func routeCapturesAny(prefix netip.Prefix, endpoints []netip.Addr) bool {
+	for _, ep := range endpoints {
+		if ep.IsValid() && prefix.Contains(ep) {
+			return true
+		}
+	}
+	return false
+}
+
+func validRulePriority(prio uint32) bool {
+	return prio >= 1000 && prio <= 30000
 }
 
 func allowedPrefix(allowed []netip.Prefix, value netip.Prefix) bool {
