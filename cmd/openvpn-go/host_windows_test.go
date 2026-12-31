@@ -880,3 +880,75 @@ func (b *conflictServerBackend) Clear(_ context.Context, plan hostnet.Plan) erro
 	_ = b.rec.Clear(context.Background(), plan)
 	return b.onClear()
 }
+
+func TestWindowsDoctorDetectsPowerShellAndGetNetRoute(t *testing.T) {
+	origSysDir := windowsSystemDirFn
+	origProbe := checkWindowsPowerShellRouteCmdlet
+	t.Cleanup(func() {
+		windowsSystemDirFn = origSysDir
+		checkWindowsPowerShellRouteCmdlet = origProbe
+	})
+
+	findCheck := func(checks []doctorCheck, name string) (doctorCheck, bool) {
+		for _, c := range checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return doctorCheck{}, false
+	}
+
+	// 1. Real Windows host: system powershell.exe and NetTCPIP Get-NetRoute are present.
+	t.Run("real_host_powershell_and_get_netroute_ok", func(t *testing.T) {
+		checks := collectPlatformDoctor("")
+		psCheck, ok := findCheck(checks, "powershell_routing")
+		if !ok {
+			t.Fatalf("collectPlatformDoctor missing powershell_routing check: %+v", checks)
+		}
+		if psCheck.Status != "ok" || !strings.Contains(psCheck.Detail, "Get-NetRoute") {
+			t.Fatalf("powershell_routing = %+v, want status=ok mentioning Get-NetRoute", psCheck)
+		}
+	})
+
+	// 2. Missing PowerShell binary reports a warning for managed routing without
+	// marking doctor as fail (manual TUN mode remains unblocked).
+	t.Run("missing_powershell_reports_warn_and_does_not_fail_manual_mode", func(t *testing.T) {
+		emptySys := t.TempDir()
+		windowsSystemDirFn = func() (string, error) { return emptySys, nil }
+		probeCalled := false
+		checkWindowsPowerShellRouteCmdlet = func(string) error {
+			probeCalled = true
+			return nil
+		}
+		checks := collectPlatformDoctor("")
+		psCheck, ok := findCheck(checks, "powershell_routing")
+		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "manual TUN") {
+			t.Fatalf("missing PowerShell check = %+v (found=%t), want status=warn noting manual TUN", psCheck, ok)
+		}
+		if probeCalled {
+			t.Fatal("cmdlet probe should not run when powershell.exe is missing")
+		}
+	})
+
+	// 3. Present PowerShell executable with unavailable Get-NetRoute cmdlet reports
+	// a clear warning without failing doctor for manual mode.
+	t.Run("unavailable_get_netroute_reports_warn", func(t *testing.T) {
+		fakeSys := t.TempDir()
+		psDir := filepath.Join(fakeSys, "WindowsPowerShell", "v1.0")
+		if err := os.MkdirAll(psDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(psDir, "powershell.exe"), []byte("stub"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		windowsSystemDirFn = func() (string, error) { return fakeSys, nil }
+		checkWindowsPowerShellRouteCmdlet = func(string) error {
+			return errors.New("NetTCPIP module unavailable")
+		}
+		checks := collectPlatformDoctor("")
+		psCheck, ok := findCheck(checks, "powershell_routing")
+		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "Get-NetRoute") || !strings.Contains(psCheck.Detail, "manual TUN") {
+			t.Fatalf("unavailable Get-NetRoute check = %+v (found=%t), want status=warn mentioning Get-NetRoute and manual TUN", psCheck, ok)
+		}
+	})
+}

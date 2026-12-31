@@ -203,5 +203,6 @@ Run `openvpn-go doctor` (or `openvpn-go doctor --json --config PATH`) before
 starting a tunnel. `doctor` checks OS/arch, `CAP_NET_ADMIN` or Windows
 Administrator elevation, `/dev/net/tun` or verified pinned Wintun 0.14.1 DLL
 (SHA-256 + Windows Authenticode), required host tools (`iproute2`,
-`resolvectl`, `netsh.exe`), service manager availability, and optional config
-validity.
+`resolvectl`, `netsh.exe`, and system `powershell.exe` / `NetTCPIP`
+`Get-NetRoute` for managed Windows routing), service manager availability, and
+optional config validity.

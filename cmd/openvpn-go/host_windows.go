@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/hamedsanaei/openvpn-go/integrations/hostnet"
 	"github.com/hamedsanaei/openvpn-go/integrations/tun"
@@ -23,6 +24,42 @@ func platformRoleSupport() map[string]string {
 		"server_tun": "implemented (Windows Wintun " + tun.WintunVersion + "; elevated live runtime qualification pending)",
 		"inspect":    "supported",
 		"service":    "implemented (native Windows SCM; elevated live qualification pending)",
+	}
+}
+
+var (
+	windowsSystemDirFn                = windows.GetSystemDirectory
+	checkWindowsPowerShellRouteCmdlet = probeWindowsPowerShellRouteCmdlet
+)
+
+func probeWindowsPowerShellRouteCmdlet(psPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, psPath, "-NoProfile", "-NonInteractive", "-Command",
+		"$ErrorActionPreference='Stop'; $null = Get-Command -Name Get-NetRoute -Module NetTCPIP -ErrorAction Stop")
+	return cmd.Run()
+}
+
+func checkWindowsPowerShellRouting(sysDir string) doctorCheck {
+	psPath := filepath.Join(sysDir, "WindowsPowerShell", "v1.0", "powershell.exe")
+	if _, err := os.Stat(psPath); err != nil {
+		return doctorCheck{
+			Name:   "powershell_routing",
+			Status: "warn",
+			Detail: "system PowerShell not found at " + psPath + "; required for managed Windows route prechecks (manual TUN mode remains available)",
+		}
+	}
+	if err := checkWindowsPowerShellRouteCmdlet(psPath); err != nil {
+		return doctorCheck{
+			Name:   "powershell_routing",
+			Status: "warn",
+			Detail: "NetTCPIP Get-NetRoute cmdlet unavailable via " + psPath + "; required for managed Windows route prechecks (manual TUN mode remains available)",
+		}
+	}
+	return doctorCheck{
+		Name:   "powershell_routing",
+		Status: "ok",
+		Detail: psPath + " (NetTCPIP Get-NetRoute available)",
 	}
 }
 
@@ -45,17 +82,24 @@ func collectPlatformDoctor(wintunDLL string) []doctorCheck {
 		checks = append(checks, doctorCheck{Name: "tunnel_backend", Status: "ok", Detail: fmt.Sprintf("verified Wintun %s (%s) Authenticode+SHA-256 at %s", v.Version, v.Arch, v.Path)})
 	}
 
-	if sysDir, err := windows.GetSystemDirectory(); err == nil {
+	if sysDir, err := windowsSystemDirFn(); err == nil {
 		netsh := filepath.Join(sysDir, "netsh.exe")
 		if _, err := os.Stat(netsh); err == nil {
 			checks = append(checks, doctorCheck{Name: "netsh", Status: "ok", Detail: netsh})
 		} else {
 			checks = append(checks, doctorCheck{Name: "netsh", Status: "warn", Detail: "netsh.exe not found in System32"})
 		}
+		checks = append(checks, checkWindowsPowerShellRouting(sysDir))
 		sc := filepath.Join(sysDir, "sc.exe")
 		if _, err := os.Stat(sc); err == nil {
 			checks = append(checks, doctorCheck{Name: "service_manager", Status: "ok", Detail: "Windows Service Control Manager available"})
 		}
+	} else {
+		checks = append(checks, doctorCheck{
+			Name:   "powershell_routing",
+			Status: "warn",
+			Detail: "Windows System32 directory unavailable; managed Windows route prechecks require system PowerShell and NetTCPIP Get-NetRoute (manual TUN mode remains available)",
+		})
 	}
 	return checks
 }
