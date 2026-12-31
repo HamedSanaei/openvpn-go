@@ -82,6 +82,13 @@ func (b linuxBackend) precheck(ctx context.Context, plan Plan) error {
 	if !b.authorized(plan) {
 		return ErrPolicy
 	}
+	busyTable, err := b.tableHasRoutes(ctx)
+	if err != nil {
+		return ErrApply
+	}
+	if busyTable {
+		return ErrScopeConflict
+	}
 	checked := make(map[uint32]struct{}, 1)
 	for _, rule := range plan.Rules {
 		if _, done := checked[rule.Priority]; done {
@@ -99,6 +106,27 @@ func (b linuxBackend) precheck(ctx context.Context, plan Plan) error {
 	return nil
 }
 
+func (b linuxBackend) tableHasRoutes(ctx context.Context) (bool, error) {
+	tableStr := strconv.FormatUint(uint64(b.table), 10)
+	for _, fam := range []string{"-4", "-6"} {
+		out, stderr, exitCode, err := b.runCmd(ctx, ipCommand, "-j", fam, "route", "show", "table", tableStr)
+		if err != nil {
+			if isUnallocatedTableError(ctx, out, stderr, exitCode) {
+				continue
+			}
+			return false, err
+		}
+		var entries []json.RawMessage
+		if err := json.Unmarshal(out, &entries); err != nil || entries == nil {
+			return false, errors.New("malformed route table JSON")
+		}
+		if len(entries) > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (b linuxBackend) priorityHasRules(ctx context.Context, priority uint32) (bool, error) {
 	prioStr := strconv.FormatUint(uint64(priority), 10)
 	for _, fam := range []string{"-4", "-6"} {
@@ -107,8 +135,8 @@ func (b linuxBackend) priorityHasRules(ctx context.Context, priority uint32) (bo
 			return false, err
 		}
 		var entries []ipRuleJSON
-		if err := json.Unmarshal(out, &entries); err != nil {
-			return false, err
+		if err := json.Unmarshal(out, &entries); err != nil || entries == nil {
+			return false, errors.New("malformed rule JSON")
 		}
 		if len(entries) > 0 {
 			return true, nil
@@ -229,19 +257,29 @@ func (b linuxBackend) ruleAbsent(ctx context.Context, rule PolicyRule) bool {
 	return true
 }
 
+func isUnallocatedTableError(ctx context.Context, out, stderr []byte, exitCode int) bool {
+	if ctx.Err() != nil || exitCode != 2 {
+		return false
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) != 0 && !bytes.Equal(trimmed, []byte("[]")) {
+		return false
+	}
+	diagnostic := string(stderr)
+	return diagnostic == "Error: ipv4: FIB table does not exist.\nDump terminated\n" ||
+		diagnostic == "Error: ipv6: FIB table does not exist.\nDump terminated\n" ||
+		diagnostic == "RTNETLINK answers: No such file or directory\nDump terminated\n"
+}
+
 func (b linuxBackend) routeAbsent(ctx context.Context, route netip.Prefix) bool {
 	out, stderr, exitCode, err := b.runCmd(ctx, ipCommand, "-j", family(route), "route", "show", "table",
 		strconv.FormatUint(uint64(b.table), 10), "exact", route.String(), "dev", b.link, "proto", routeProtocol)
 	if err != nil {
 		// iproute2 reports ENOENT on the dump of an unallocated table.
-		diagnostic := string(stderr)
-		return ctx.Err() == nil && exitCode == 2 &&
-			(diagnostic == "Error: ipv4: FIB table does not exist.\nDump terminated\n" ||
-				diagnostic == "Error: ipv6: FIB table does not exist.\nDump terminated\n" ||
-				diagnostic == "RTNETLINK answers: No such file or directory\nDump terminated\n")
+		return isUnallocatedTableError(ctx, out, stderr, exitCode)
 	}
 	var entries []json.RawMessage
-	return json.Unmarshal(out, &entries) == nil && len(entries) == 0
+	return json.Unmarshal(out, &entries) == nil && entries != nil && len(entries) == 0
 }
 
 type boundedOutput struct{ out *bytes.Buffer }

@@ -257,11 +257,20 @@ func TestLinuxBackendPartialApplyAndRuleCleanupUnit(t *testing.T) {
 					return nil, nil, 0, nil
 				case strings.Contains(cmd, " route show "):
 					fam := args[1]
-					key := fam + " " + args[7]
-					if routesPresent[key] {
-						return []byte(`[{"dst":"` + args[7] + `"}]`), nil, 0, nil
+					if len(args) >= 8 && args[6] == "exact" {
+						key := fam + " " + args[7]
+						if routesPresent[key] {
+							return []byte(`[{"dst":"` + args[7] + `"}]`), nil, 0, nil
+						}
+						return []byte(`[]`), nil, 0, nil
 					}
-					return []byte(`[]`), nil, 0, nil
+					var items []string
+					for key := range routesPresent {
+						if dst, ok := strings.CutPrefix(key, fam+" "); ok {
+							items = append(items, `{"dst":"`+dst+`"}`)
+						}
+					}
+					return []byte("[" + strings.Join(items, ",") + "]"), nil, 0, nil
 				case strings.Contains(cmd, " address flush "):
 					return nil, nil, 0, nil
 				default:
@@ -572,6 +581,9 @@ func TestLinuxScopeReservationAndForeignRuleUnit(t *testing.T) {
 	mutated := false
 	runner := func(_ context.Context, _ string, args ...string) ([]byte, []byte, int, error) {
 		cmd := strings.Join(args, " ")
+		if strings.Contains(cmd, " route show ") {
+			return []byte(`[]`), nil, 0, nil
+		}
 		if strings.Contains(cmd, " rule show ") {
 			return []byte(`[{"priority":1050,"src":"all","dst":"203.0.113.0","dstlen":24,"table":"main"}]`), nil, 0, nil
 		}
@@ -606,5 +618,456 @@ func TestLinuxScopeReservationAndForeignRuleUnit(t *testing.T) {
 	}
 	if mutated || store.pending != nil {
 		t.Fatalf("foreign rule check allowed host mutation (%t) or journal save (%v)", mutated, store.pending)
+	}
+}
+
+type countingJournal struct {
+	memoryJournal
+	saveCalls int
+}
+
+func (j *countingJournal) Save(plan Plan) error {
+	j.saveCalls++
+	return j.memoryJournal.Save(plan)
+}
+
+func TestLinuxPrecheckTableOwnershipUnit(t *testing.T) {
+	pol := Policy{
+		Link:              "testvpn",
+		Table:             1050,
+		AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.49.0.0/24")},
+		RouteAllow:        []netip.Prefix{netip.MustParsePrefix("10.9.0.0/16")},
+		ManagePolicyRules: true,
+	}
+	cfg := tunnel.Configuration{
+		Topology:    tunnel.TopologySubnet,
+		IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+		GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+	}.WithNetworkOptions([]tunnel.Route{
+		{Destination: netip.MustParsePrefix("10.9.0.0/16")},
+	}, tunnel.DNSConfig{})
+	gen := client.TunnelGeneration{
+		Number:     1,
+		RemoteAddr: netip.MustParseAddr("198.51.100.10"),
+		Control:    client.ControlInfo{Tunnel: cfg},
+	}
+
+	type routeResp struct {
+		out  string
+		errS string
+		code int
+		err  error
+	}
+
+	t.Run("empty_and_unallocated_tables_succeed", func(t *testing.T) {
+		cases := []struct {
+			name string
+			v4   routeResp
+			v6   routeResp
+		}{
+			{
+				name: "empty_ipv4_and_ipv6_tables",
+				v4:   routeResp{out: "[]\n"},
+				v6:   routeResp{out: "[]\n"},
+			},
+			{
+				name: "unallocated_fib_tables_with_empty_json",
+				v4:   routeResp{out: "[]\n", errS: "Error: ipv4: FIB table does not exist.\nDump terminated\n", code: 2, err: errors.New("exit status 2")},
+				v6:   routeResp{out: "[]\n", errS: "Error: ipv6: FIB table does not exist.\nDump terminated\n", code: 2, err: errors.New("exit status 2")},
+			},
+			{
+				name: "unallocated_rtnetlink_enoent_empty_stdout",
+				v4:   routeResp{errS: "RTNETLINK answers: No such file or directory\nDump terminated\n", code: 2, err: errors.New("exit status 2")},
+				v6:   routeResp{out: "[]"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var v4Checked, v6Checked bool
+				routesAdded := map[string]bool{}
+				runner := func(_ context.Context, _ string, args ...string) ([]byte, []byte, int, error) {
+					cmd := strings.Join(args, " ")
+					switch {
+					case cmd == "-j -4 route show table 1050":
+						v4Checked = true
+						return []byte(tc.v4.out), []byte(tc.v4.errS), tc.v4.code, tc.v4.err
+					case cmd == "-j -6 route show table 1050":
+						v6Checked = true
+						return []byte(tc.v6.out), []byte(tc.v6.errS), tc.v6.code, tc.v6.err
+					case strings.Contains(cmd, " rule show "):
+						return []byte("[]"), nil, 0, nil
+					case strings.Contains(cmd, " route add "):
+						routesAdded[args[0]+" "+args[3]] = true
+						return nil, nil, 0, nil
+					case strings.Contains(cmd, " route del "):
+						delete(routesAdded, args[0]+" "+args[3])
+						return nil, nil, 0, nil
+					default:
+						return nil, nil, 0, nil
+					}
+				}
+				backend, err := newLinuxBackend("testvpn", 1050, false, runner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store := &countingJournal{}
+				ctrl, err := New(pol, backend, store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rb, err := ctrl.Configure(t.Context(), gen)
+				if err != nil || rb == nil {
+					t.Fatalf("Configure = (rb=%v, %v), want success", rb != nil, err)
+				}
+				if !v4Checked || !v6Checked {
+					t.Fatalf("expected both IPv4 and IPv6 table checks, got v4=%t v6=%t", v4Checked, v6Checked)
+				}
+				if store.saveCalls != 1 {
+					t.Fatalf("saveCalls = %d, want 1", store.saveCalls)
+				}
+				rb()
+				if ctrl.CleanupError() != nil {
+					t.Fatalf("CleanupError = %v", ctrl.CleanupError())
+				}
+			})
+		}
+	})
+
+	t.Run("foreign_routes_malformed_json_and_command_failures_fail_closed", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			v4      routeResp
+			v6      routeResp
+			wantErr error
+		}{
+			{
+				name:    "foreign_more_specific_ipv4_route",
+				v4:      routeResp{out: `[{"dst":"10.9.1.0/24","dev":"eth0","protocol":"boot","scope":"link"}]`},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrScopeConflict,
+			},
+			{
+				name:    "foreign_ipv6_route",
+				v4:      routeResp{out: `[]`},
+				v6:      routeResp{out: `[{"dst":"fd00:50:1::/64","dev":"eth0","metric":1024}]`},
+				wantErr: ErrScopeConflict,
+			},
+			{
+				name:    "foreign_ipv4_default_route",
+				v4:      routeResp{out: `[{"dst":"default","gateway":"192.0.2.1","dev":"eth0"}]`},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrScopeConflict,
+			},
+			{
+				name:    "foreign_ipv6_default_route",
+				v4:      routeResp{out: `[]`},
+				v6:      routeResp{out: `[{"dst":"default","gateway":"fe80::1","dev":"eth0"}]`},
+				wantErr: ErrScopeConflict,
+			},
+			{
+				name:    "foreign_blackhole_route",
+				v4:      routeResp{out: `[{"type":"blackhole","dst":"10.9.2.0/24"}]`},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrScopeConflict,
+			},
+			{
+				name:    "foreign_unicast_route",
+				v4:      routeResp{out: `[{"type":"unicast","dst":"10.9.3.0/24","dev":"eth0"}]`},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrScopeConflict,
+			},
+			{
+				name:    "malformed_json_syntax",
+				v4:      routeResp{out: `[{"dst":`},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrApply,
+			},
+			{
+				name:    "malformed_json_null",
+				v4:      routeResp{out: `null`},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrApply,
+			},
+			{
+				name:    "malformed_json_object",
+				v4:      routeResp{out: `[]`},
+				v6:      routeResp{out: `{"dst":"fd00::/64"}`},
+				wantErr: ErrApply,
+			},
+			{
+				name:    "malformed_empty_stdout_on_zero_exit",
+				v4:      routeResp{out: ``},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrApply,
+			},
+			{
+				name:    "permission_error_exit_2",
+				v4:      routeResp{errS: "RTNETLINK answers: Operation not permitted\n", code: 2, err: errors.New("exit status 2")},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrApply,
+			},
+			{
+				name:    "unexpected_command_failure",
+				v4:      routeResp{out: `[]`},
+				v6:      routeResp{errS: "Cannot open netlink socket\n", code: 1, err: errors.New("exit status 1")},
+				wantErr: ErrApply,
+			},
+			{
+				name:    "enoent_stderr_with_nonempty_route_stdout",
+				v4:      routeResp{out: `[{"dst":"10.9.1.0/24"}]`, errS: "Error: ipv4: FIB table does not exist.\nDump terminated\n", code: 2, err: errors.New("exit status 2")},
+				v6:      routeResp{out: `[]`},
+				wantErr: ErrApply,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				foreignRoute := tc.v4.out
+				if foreignRoute == "[]" {
+					foreignRoute = tc.v6.out
+				}
+				var mutatedCmds []string
+				runner := func(_ context.Context, path string, args ...string) ([]byte, []byte, int, error) {
+					cmd := strings.Join(args, " ")
+					switch cmd {
+					case "-j -4 route show table 1050":
+						return []byte(tc.v4.out), []byte(tc.v4.errS), tc.v4.code, tc.v4.err
+					case "-j -6 route show table 1050":
+						return []byte(tc.v6.out), []byte(tc.v6.errS), tc.v6.code, tc.v6.err
+					default:
+						mutatedCmds = append(mutatedCmds, path+" "+cmd)
+						return nil, nil, 0, nil
+					}
+				}
+				backend, err := newLinuxBackend("testvpn", 1050, false, runner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store := &countingJournal{}
+				ctrl, err := New(pol, backend, store)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rb, err := ctrl.Configure(t.Context(), gen)
+				if rb != nil || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("Configure = (rb=%v, %v), want %v", rb != nil, err, tc.wantErr)
+				}
+				if store.saveCalls != 0 || store.pending != nil {
+					t.Fatalf("journal modified after failed precheck: saveCalls=%d pending=%+v", store.saveCalls, store.pending)
+				}
+				if len(mutatedCmds) != 0 {
+					t.Fatalf("unexpected host commands after failed precheck: %v", mutatedCmds)
+				}
+				// Confirm foreign route snapshot was never touched or flushed.
+				if tc.wantErr == ErrScopeConflict && foreignRoute == "" {
+					t.Fatal("expected foreign route fixture")
+				}
+			})
+		}
+	})
+
+	t.Run("foreign_route_survives_recovery_and_blocks_reconfigure", func(t *testing.T) {
+		foreignRoutes := map[string]bool{"-4 10.9.1.0/24": true}
+		ownedRoutes := map[string]bool{"-4 10.49.0.1/32": true, "-4 10.9.0.0/16": true}
+		var mutatedAfterRecovery []string
+		recovered := false
+
+		runner := func(_ context.Context, path string, args ...string) ([]byte, []byte, int, error) {
+			cmd := strings.Join(args, " ")
+			switch {
+			case cmd == "-j -4 route show table 1050":
+				var items []string
+				for k := range foreignRoutes {
+					items = append(items, `{"dst":"`+strings.TrimPrefix(k, "-4 ")+`","dev":"eth0"}`)
+				}
+				for k := range ownedRoutes {
+					items = append(items, `{"dst":"`+strings.TrimPrefix(k, "-4 ")+`","dev":"testvpn","protocol":"222"}`)
+				}
+				return []byte("[" + strings.Join(items, ",") + "]"), nil, 0, nil
+			case cmd == "-j -6 route show table 1050":
+				return []byte("[]"), nil, 0, nil
+			case strings.Contains(cmd, " route del "):
+				if recovered {
+					mutatedAfterRecovery = append(mutatedAfterRecovery, path+" "+cmd)
+				}
+				delete(ownedRoutes, args[0]+" "+args[3])
+				return nil, nil, 0, nil
+			case strings.Contains(cmd, " rule del "), strings.Contains(cmd, " address flush "):
+				if recovered {
+					mutatedAfterRecovery = append(mutatedAfterRecovery, path+" "+cmd)
+				}
+				return nil, nil, 0, nil
+			default:
+				if recovered {
+					mutatedAfterRecovery = append(mutatedAfterRecovery, path+" "+cmd)
+				}
+				return nil, nil, 0, nil
+			}
+		}
+
+		backend, err := newLinuxBackend("testvpn", 1050, false, runner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stalePlan, err := pol.planWithEndpoint(cfg, gen.RemoteAddr, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		store := &countingJournal{memoryJournal: memoryJournal{pending: &stalePlan}}
+		ctrl, err := New(pol, backend, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ctrl.Recover(t.Context()); err != nil {
+			t.Fatalf("Recover failed: %v", err)
+		}
+		recovered = true
+		if len(ownedRoutes) != 0 || !foreignRoutes["-4 10.9.1.0/24"] {
+			t.Fatalf("recovery state unexpected: owned=%v foreign=%v", ownedRoutes, foreignRoutes)
+		}
+		if rb, err := ctrl.Configure(t.Context(), gen); rb != nil || !errors.Is(err, ErrScopeConflict) {
+			t.Fatalf("Configure after recovery with foreign route = (rb=%v, %v), want ErrScopeConflict", rb != nil, err)
+		}
+		if store.saveCalls != 0 || store.pending != nil {
+			t.Fatalf("journal saved despite foreign route after recovery: saveCalls=%d pending=%+v", store.saveCalls, store.pending)
+		}
+		if len(mutatedAfterRecovery) != 0 {
+			t.Fatalf("host mutated after failed post-recovery precheck: %v", mutatedAfterRecovery)
+		}
+		if !foreignRoutes["-4 10.9.1.0/24"] {
+			t.Fatal("foreign route was removed")
+		}
+	})
+}
+
+func TestLinuxForeignRouteInManagedTableNamespace(t *testing.T) {
+	if os.Getenv("OPENVPN_TEST_HOSTNET") != "1" {
+		t.Skip("requires an explicitly isolated network namespace with CAP_NET_ADMIN")
+	}
+	ctx := t.Context()
+	runIP := func(args ...string) string {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, ipCommand, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("ip %v failed: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+
+	// 1. Create an uplink interface and a VPN dummy link in this isolated netns.
+	runIP("link", "add", "uplinkf0", "type", "dummy")
+	t.Cleanup(func() { exec.Command(ipCommand, "link", "delete", "uplinkf0").Run() })
+	runIP("link", "set", "uplinkf0", "up")
+	runIP("-4", "addr", "add", "198.51.100.2/24", "dev", "uplinkf0")
+	runIP("-6", "addr", "add", "2001:db8::2/64", "dev", "uplinkf0", "nodad")
+
+	runIP("link", "add", "testvpnf0", "type", "dummy")
+	t.Cleanup(func() { exec.Command(ipCommand, "link", "delete", "testvpnf0").Run() })
+	runIP("link", "set", "testvpnf0", "up")
+
+	// Snapshot main routing tables and uplink addresses before Configure attempt.
+	mainV4Before := runIP("-4", "route", "show", "table", "main")
+	mainV6Before := runIP("-6", "route", "show", "table", "main")
+	uplinkBefore := runIP("addr", "show", "dev", "uplinkf0")
+
+	// 2. Add a foreign more-specific route (10.9.1.0/24) to table 1050.
+	runIP("-4", "route", "add", "10.9.1.0/24", "dev", "uplinkf0", "table", "1050")
+	t.Cleanup(func() {
+		exec.Command(ipCommand, "-4", "route", "del", "10.9.1.0/24", "dev", "uplinkf0", "table", "1050").Run()
+	})
+
+	pol := Policy{
+		Link:              "testvpnf0",
+		Table:             1050,
+		AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.49.0.0/24")},
+		RouteAllow:        []netip.Prefix{netip.MustParsePrefix("10.9.0.0/16")},
+		ExcludeEndpoints:  []netip.Addr{netip.MustParseAddr("198.51.100.10")},
+		ManagePolicyRules: true,
+	}
+	cfg := tunnel.Configuration{
+		Topology:    tunnel.TopologySubnet,
+		IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+		GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+	}.WithNetworkOptions([]tunnel.Route{
+		{Destination: netip.MustParsePrefix("10.9.0.0/16")},
+	}, tunnel.DNSConfig{})
+	gen := client.TunnelGeneration{
+		Number:     1,
+		RemoteAddr: netip.MustParseAddr("198.51.100.10"),
+		Control:    client.ControlInfo{Tunnel: cfg},
+	}
+
+	jDir := filepath.Join(t.TempDir(), "journal-foreign")
+	if err := EnsureJournalDir(jDir); err != nil {
+		t.Fatal(err)
+	}
+	journal, err := OpenJournal(jDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	backend, err := LinuxBackend("testvpnf0", 1050, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctrl, err := New(pol, backend, journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3 & 4. Attempt to configure an allowed enclosing VPN route (10.9.0.0/16) -> must fail closed.
+	if rb, err := ctrl.Configure(ctx, gen); rb != nil || !errors.Is(err, ErrScopeConflict) {
+		t.Fatalf("Configure with foreign route in table 1050 = (rb=%v, %v), want ErrScopeConflict", rb != nil, err)
+	}
+
+	// 5. Foreign route in table 1050 must remain completely untouched.
+	t1050V4 := runIP("-4", "route", "show", "table", "1050")
+	if !strings.Contains(t1050V4, "10.9.1.0/24 dev uplinkf0") {
+		t.Fatalf("foreign route in table 1050 was modified or removed: %s", t1050V4)
+	}
+	if strings.Contains(t1050V4, "10.9.0.0/16") || strings.Contains(t1050V4, "10.49.0.1") || strings.Contains(t1050V4, "testvpnf0") {
+		t.Fatalf("tunnel route was installed despite precheck failure: %s", t1050V4)
+	}
+
+	// 6. Main routing tables and uplink interface must remain completely unchanged.
+	if got := runIP("-4", "route", "show", "table", "main"); got != mainV4Before {
+		t.Fatalf("IPv4 main table changed:\nbefore:\n%s\nafter:\n%s", mainV4Before, got)
+	}
+	if got := runIP("-6", "route", "show", "table", "main"); got != mainV6Before {
+		t.Fatalf("IPv6 main table changed:\nbefore:\n%s\nafter:\n%s", mainV6Before, got)
+	}
+	if got := runIP("addr", "show", "dev", "uplinkf0"); got != uplinkBefore {
+		t.Fatalf("uplinkf0 addresses changed:\nbefore:\n%s\nafter:\n%s", uplinkBefore, got)
+	}
+
+	// 7. No tunnel address, no policy rule, and no journal lease were installed.
+	if out := runIP("-4", "addr", "show", "dev", "testvpnf0"); strings.Contains(out, "10.49.0.2") {
+		t.Fatalf("tunnel address installed despite precheck failure: %s", out)
+	}
+	if out := strings.TrimSpace(runIP("-j", "-4", "rule", "show", "pref", "1050")); out != "[]" {
+		t.Fatalf("IPv4 policy rule installed despite precheck failure: %s", out)
+	}
+	if out := strings.TrimSpace(runIP("-j", "-6", "rule", "show", "pref", "1050")); out != "[]" {
+		t.Fatalf("IPv6 policy rule installed despite precheck failure: %s", out)
+	}
+	if pending, err := journal.Load(); err != nil || pending != nil {
+		t.Fatalf("journal persisted despite failed precheck: pending=%+v err=%v", pending, err)
+	}
+
+	// Also verify a pre-existing foreign IPv6 route in table 1050 fails closed
+	// with zero mutations after the IPv4 foreign route is removed.
+	runIP("-4", "route", "del", "10.9.1.0/24", "dev", "uplinkf0", "table", "1050")
+	runIP("-6", "route", "add", "fd00:50:1::/64", "dev", "uplinkf0", "table", "1050")
+	t.Cleanup(func() {
+		exec.Command(ipCommand, "-6", "route", "del", "fd00:50:1::/64", "dev", "uplinkf0", "table", "1050").Run()
+	})
+	if rb, err := ctrl.Configure(ctx, gen); rb != nil || !errors.Is(err, ErrScopeConflict) {
+		t.Fatalf("Configure with foreign IPv6 route in table 1050 = (rb=%v, %v), want ErrScopeConflict", rb != nil, err)
+	}
+	if out := runIP("-6", "route", "show", "table", "1050"); !strings.Contains(out, "fd00:50:1::/64 dev uplinkf0") {
+		t.Fatalf("foreign IPv6 route in table 1050 was disturbed: %s", out)
+	}
+	if out := strings.TrimSpace(runIP("-j", "-4", "rule", "show", "pref", "1050")); out != "[]" {
+		t.Fatalf("IPv4 policy rule installed despite foreign IPv6 route: %s", out)
 	}
 }
