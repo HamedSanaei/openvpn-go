@@ -1,41 +1,37 @@
 ## Summary
 
-Describe the problem and the smallest behavior change that fixes it. Link the
-requirement, issue or evidence record.
+Describe the problem and the smallest change that solves it.
 
-## Tests
+- **Related issue:** `Refs #...` (use `Closes #...` only when all acceptance criteria are met)
+- **User-visible behavior:** What changes for CLI users, SDK consumers or operators?
 
-List the exact commands executed and their results. Mark checks that were not
-available locally and explain who/where they will run.
+## Impact
+
+- **Compatibility impact:** Does this affect OpenVPN peer interoperability, wire framing or profile parsing?
+- **Security implications:** Describe any threat model, validation, TLS/auth, privilege or failure-mode changes.
+- **Public API changes:** None / list exported symbol or behavior changes.
+- **Platform impact:** Linux / Windows / macOS / cross-platform.
+- **Documentation changes:** List updated docs (or state why none are needed).
+
+## Tests performed
+
+List exact commands executed and their results; mark unavailable local checks explicitly.
 
 - [ ] `gofmt -l .`
 - [ ] `CGO_ENABLED=0 go build ./...`
-- [ ] `CGO_ENABLED=0 go test ./...`
+- [ ] `go test -count=1 ./...`
 - [ ] `go test -race ./...`
 - [ ] `go vet ./...`
-- [ ] `make fuzz-smoke`
-- [ ] Native/external/peer evidence validator tests (when touched)
-- [ ] Examples compile and tests pass
+- [ ] `python3 -m unittest discover -s tools -p 'test_*.py'` (when tools or workflows changed)
 - [ ] `git diff --check`
 
-## Compatibility and security
+## Safety and governance checklist
 
-- [ ] TLS, certificate identity, authentication, replay and rekey behavior are unchanged or explicitly justified.
-- [ ] TCP/UDP, reconnect, managed/unmanaged and public API behavior are unchanged or explicitly justified.
-- [ ] No new dependency, production service, database or background worker was added.
-- [ ] The change preserves CGO-disabled and Linux/Windows/macOS builds.
-- [ ] No credentials, private keys, unredacted profiles or customer traffic are included.
-- [ ] Security-sensitive changes describe their threat and failure behavior.
-
-## Documentation and scope
-
-- [ ] User-facing behavior, examples and limitations are documented.
-- [ ] The change is focused and does not include unrelated refactoring.
-- [ ] Existing tests and qualification gates were not weakened.
-- [ ] Commits include the required DCO sign-off (`git commit --signoff`).
+- [ ] **No secrets:** Never include VPN credentials, private keys, unredacted VPN profiles, customer traffic or private infrastructure details.
+- [ ] No new dependency, background daemon or database was added without documented justification.
+- [ ] Existing tests, security checks and release verification gates were not weakened.
+- [ ] Commits include DCO sign-off (`git commit --signoff`).
 
 ## Remaining limitations
 
-State unverified acceptance criteria, unavailable CI/lab checks and follow-up
-issues explicitly. Do not claim production capacity, release qualification or
-security review from unit tests alone.
+State any unverified live-platform, capacity or external checks explicitly. Passing unit tests or CI does not constitute a formal security audit or production certification.

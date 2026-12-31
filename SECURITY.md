@@ -2,9 +2,14 @@
 
 ## Project status
 
-Automated hardening checks cover the TLS client, data channel, profile
-loader, reconnect and Linux Xray adapter. The beta awaits an independent
-security review of the release revision. [Hardening evidence](docs/HARDENING.md)
+Automated hardening and CI checks cover the TLS client, experimental server,
+data channel, profile loader, reconnect, standalone CLI/host adapters,
+fuzzing, race detection, and dependency vulnerability/license checks
+([Hardening evidence](docs/HARDENING.md)).
+
+No independent third-party security audit is claimed. Passing automated CI or
+hardening checks does not constitute a formal security audit or production
+certification. Private vulnerability reporting remains available below.
 
 ## Reporting a vulnerability
 
@@ -22,10 +27,9 @@ for a private contact channel without disclosing the vulnerability details.
 ## Supported versions
 
 Security fixes are developed against the current `main` branch and the latest
-reviewed beta candidate. Older commits, unreleased branches, optional adapters
-and historical lab evidence may not receive backports. A release is supported
-only when its own review record says so; a green unit-test or CI run does not
-create a security certification.
+published release. Older commits, unreleased branches, optional adapters and
+historical lab evidence may not receive backports. A green unit-test or CI
+run does not create a formal security audit or security certification.
 
 ## Scope
 

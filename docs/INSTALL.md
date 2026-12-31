@@ -4,10 +4,14 @@ Release builds provide standalone `openvpn-go` executables, `ovpn-inspect`,
 Linux `ovpn-xray`, service templates, sample configurations, license notices,
 an SPDX SBOM, `SHA256SUMS` and GitHub build provenance attestations.
 
-> **Historical releases note:** `v0.1.1` and `v0.2.0` were Go-module tags
-> without uploaded standalone binary assets, and `v0.1.0-beta` shipped only
-> `ovpn-inspect` and Linux `ovpn-xray`. The standalone `openvpn-go` CLI and
-> installers ship starting with releases built from this generalized pipeline.
+> **Release availability note:** The latest published Go module release is
+> **`v0.2.0`**, which (like `v0.1.1`) is a Go-module tag without uploaded
+> standalone CLI binary assets (`v0.1.0-beta` shipped only `ovpn-inspect` and
+> Linux `ovpn-xray`). Standalone `openvpn-go` CLI archives and
+> `install.sh`/`install.ps1` ship starting with the next SemVer release built
+> from the generalized pipeline on `main`. Until that release is published,
+> build the CLI directly from `main` with pinned Go `1.26.11`:
+> `CGO_ENABLED=0 go build ./cmd/openvpn-go`.
 
 ## Trust model and verification
 
