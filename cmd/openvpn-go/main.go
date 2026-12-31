@@ -33,12 +33,13 @@ const (
 )
 
 type runtimeHooks struct {
-	openTUN              func(tun.Config) (tunnel.PacketConn, string, error)
-	newHostBackend       func(link string, table uint32, enableDNS bool) (hostnet.Backend, error)
-	scopeDir             func() (string, error)
-	setLinkUp            func(ctx context.Context, link string, mtu int, ipv4, ipv6 bool) (func(), error)
-	applyServerInterface func(ctx context.Context, plan hostnet.Plan, mtu int) error
-	clearServerInterface func(ctx context.Context, plan hostnet.Plan) error
+	openTUN                 func(tun.Config) (tunnel.PacketConn, string, error)
+	newHostBackend          func(link string, table uint32, enableDNS bool) (hostnet.Backend, error)
+	scopeDir                func() (string, error)
+	setLinkUp               func(ctx context.Context, link string, mtu int, ipv4, ipv6 bool) (func(), error)
+	precheckServerInterface func(ctx context.Context, plan hostnet.Plan) error
+	applyServerInterface    func(ctx context.Context, plan hostnet.Plan, mtu int) error
+	clearServerInterface    func(ctx context.Context, plan hostnet.Plan) error
 }
 
 func defaultHooks() runtimeHooks {
@@ -50,11 +51,12 @@ func defaultHooks() runtimeHooks {
 			}
 			return dev, dev.Name(), nil
 		},
-		newHostBackend:       newPlatformHostBackend,
-		scopeDir:             defaultPlatformScopeDir,
-		setLinkUp:            setInterfaceLinkUp,
-		applyServerInterface: applyPlatformServerInterface,
-		clearServerInterface: clearPlatformServerInterface,
+		newHostBackend:          newPlatformHostBackend,
+		scopeDir:                defaultPlatformScopeDir,
+		setLinkUp:               setInterfaceLinkUp,
+		precheckServerInterface: precheckPlatformServerInterface,
+		applyServerInterface:    applyPlatformServerInterface,
+		clearServerInterface:    clearPlatformServerInterface,
 	}
 }
 
@@ -104,6 +106,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if hooks.applyServerInterface == nil {
 		hooks.applyServerInterface = applyPlatformServerInterface
+		if hooks.precheckServerInterface == nil {
+			hooks.precheckServerInterface = precheckPlatformServerInterface
+		}
 	}
 	if hooks.clearServerInterface == nil {
 		hooks.clearServerInterface = clearPlatformServerInterface
@@ -1060,6 +1065,7 @@ func configureServerInterfaceWithJournal(
 	journal hostnet.Journal,
 	plan hostnet.Plan,
 	mtu int,
+	precheckFn func(context.Context, hostnet.Plan) error,
 	applyFn func(context.Context, hostnet.Plan, int) error,
 	clearFn func(context.Context, hostnet.Plan) error,
 ) (func() error, error) {
@@ -1084,6 +1090,12 @@ func configureServerInterfaceWithJournal(
 		}
 		if err := journal.Delete(); err != nil {
 			return nil, fmt.Errorf("clear recovered server interface journal: %w", err)
+		}
+	}
+
+	if precheckFn != nil {
+		if err := precheckFn(ctx, plan); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1228,7 +1240,7 @@ func runServerRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			}
 			rb, cfgErr := configureServerInterfaceWithJournal(
 				runCtx, sj, plan, parsed.TunnelMTU,
-				hooks.applyServerInterface, hooks.clearServerInterface,
+				hooks.precheckServerInterface, hooks.applyServerInterface, hooks.clearServerInterface,
 			)
 			if cfgErr != nil {
 				_ = sj.Close()

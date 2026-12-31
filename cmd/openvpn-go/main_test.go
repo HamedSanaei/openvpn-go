@@ -1180,6 +1180,7 @@ func TestServerInterfaceCrashRecoveryPartialApplyAndCleanupFailure(t *testing.T)
 	clearCalls := 0
 	if _, err := configureServerInterfaceWithJournal(
 		t.Context(), jp, stalePlan, 1500,
+		nil,
 		func(context.Context, hostnet.Plan, int) error { return errors.New("partial apply error") },
 		func(context.Context, hostnet.Plan) error { clearCalls++; return nil },
 	); err == nil || clearCalls != 1 {
@@ -1191,6 +1192,7 @@ func TestServerInterfaceCrashRecoveryPartialApplyAndCleanupFailure(t *testing.T)
 
 	if _, err := configureServerInterfaceWithJournal(
 		t.Context(), jp, stalePlan, 1500,
+		nil,
 		func(context.Context, hostnet.Plan, int) error { return errors.New("apply failed") },
 		func(context.Context, hostnet.Plan) error { return errors.New("cleanup failed") },
 	); err == nil {
