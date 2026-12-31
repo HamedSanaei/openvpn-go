@@ -2,7 +2,7 @@
 
 **Status: PLANNED - no external audit is represented as completed.**
 
-This document defines the scope, method, evidence requirements and release gates for an independent review of OpenVPN Go. It is a plan, not an audit report, certification, penetration-test result or assurance that the implementation is free of defects.
+This document defines the scope, method, evidence requirements and audit closure criteria for an optional future independent security review of OpenVPN Go. It is a planning document for a separate engineering activity—not an active release-workflow gate, audit report, certification, penetration-test result or assurance that the implementation is free of defects. Release publication is governed by the automated verification workflow in [docs/RELEASE.md](RELEASE.md), which no longer requires the removed issue `#3` manual two-reviewer `beta-release` Environment approval mechanism (`#3` is closed as not planned; removed under `#304`).
 
 ## 1. Objectives
 
@@ -72,7 +72,7 @@ Review the complete client implementation and the security-relevant boundaries t
 - Data plane: key export, cipher negotiation, AEAD protection, nonce construction, packet identifiers, replay windows, fragmentation, MTU handling and rekey.
 - Integrations: Linux TUN/Xray adapter, optional userspace netstack module, host-network and proxy adapters, DNS/MSS handling and privilege boundaries.
 - CLI and diagnostics: profile inspection, error classification, output redaction and handling of malformed input.
-- Build and release chain: GitHub Actions, pinned actions, dependency graph, SPDX inventory, license notices, attestations, archive reproducibility and release approvals.
+- Build and release chain: GitHub Actions, pinned actions, dependency graph, SPDX inventory, license notices, attestations, archive reproducibility, exact tag-to-commit verification and explicit maintainer release publication.
 - Documentation and public compatibility claims: compare every claim to revision-specific test evidence.
 
 ### 4.2 Out of scope unless separately agreed
@@ -279,7 +279,7 @@ Every finding must include:
 
 Use Critical / High / Medium / Low / Informational for security findings. Track protocol-conformance, compatibility and performance findings separately where CVSS is inappropriate.
 
-Critical and High findings block beta release until fixed and independently retested. This plan does not create a waiver path; any change to that policy requires a separate release-governance decision and an explicit update to docs/RELEASE.md. Medium findings require a documented fix plan and release decision. Low and Informational findings must remain visible in the report or backlog.
+During an external audit engagement, Critical and High findings must be fixed and independently retested before the audit report records clean closure (this plan does not create a waiver path for audit closure). Medium findings require a documented fix plan and disposition. Low and Informational findings must remain visible in the report or backlog. Automated release publication itself is governed separately by docs/RELEASE.md and does not depend on the removed `#3` two-reviewer approval workflow.
 
 Coordinate disclosure privately for vulnerabilities that are not yet fixed. Do not publish weaponizable reproduction details, provider secrets or sensitive captures in public issues. Publish a redacted advisory or report after a fix and retest, consistent with the project's disclosure policy.
 
@@ -314,19 +314,19 @@ docs/security/audit/
 ~~~
 
 Do not commit private provider profiles, credentials, private keys, raw packet captures, unredacted logs or confidential exploit details. Keep confidential working papers with the auditor under the engagement's agreed retention and disclosure terms.
-## 10. Release gates
+## 10. Audit completion and release-readiness criteria
 
-An audit report does not automatically authorize a release. Before publishing a beta or stable version:
+An independent external audit is an optional future engineering activity, separate from the automated release pipeline in [docs/RELEASE.md](RELEASE.md) (which no longer requires the removed issue `#3` `beta-release` GitHub Environment or issue-comment approvals). An audit report does not automatically authorize a release, and no external audit is claimed as completed. When an independent audit is performed, before representing a release revision as independently audited:
 
-- [ ] The audited source SHA is identified and matches the release candidate.
+- [ ] The audited source SHA is identified and matches the release revision.
 - [ ] The independent auditor's scope, independence, methodology and limitations are recorded.
-- [ ] No unresolved Critical or High security finding remains, unless a documented exception is approved under the release policy.
+- [ ] No unresolved Critical or High security finding remains for the audited revision, unless an explicit disposition is recorded in the audit report.
 - [ ] All agreed findings have an owner, disposition and retest status.
-- [ ] Security-critical fixes have regression coverage and pass CI on the release candidate.
+- [ ] Security-critical fixes have regression coverage and pass CI on the target revision.
 - [ ] Required protocol and interoperability cases pass on the pinned peers.
 - [ ] Fuzz, race, static analysis, vulnerability, license, SBOM and release-reproducibility evidence is current.
-- [ ] The license and provenance reviewer independently signs off on the exact candidate.
-- [ ] Security and provenance approvals are provided by separate reviewers as required by docs/RELEASE.md.
+- [ ] Where the engagement includes license and provenance review, the provenance reviewer records an independent findings statement for the exact audited commit.
+- [ ] Separate security and provenance reviewers may be engaged as part of the audit methodology; this is an optional audit practice, not an active manual approval prerequisite in `docs/RELEASE.md`.
 - [ ] The public report describes the exact revision, scope, dates, findings and limitations; no broader claim is made.
 
 If code changes after the audit, assess their security impact. Changes to TLS, cryptography, protocol state, parser, transport, session lifecycle, integrations or dependencies require targeted review and may require a full or partial retest.
@@ -342,7 +342,7 @@ Time estimates are planning aids only and depend on auditor availability and fin
 | 2. External review | Source review, protocol / crypto review, testing and report drafting | Agreed with auditor |
 | 3. Remediation | Triage, fix, regression tests and maintainer review | Finding-dependent |
 | 4. Independent retest | Verify fixes against exact commits and update the report | Agreed with auditor |
-| 5. Release approval | Security and provenance sign-off, report publication and candidate verification | 1-3 working days |
+| 5. Audit closure & publication | Independent reviewer statements, audit report publication and revision cross-check | 1-3 working days |
 
 ## 12. Engagement acceptance checklist
 
@@ -367,7 +367,7 @@ Time estimates are planning aids only and depend on auditor availability and fin
 - [Architecture](ARCHITECTURE.md)
 - [Provenance ledger](PROVENANCE.md)
 - [Clean-room and source-separation limitations](CLEAN_ROOM.md)
-- [Beta release policy](RELEASE.md)
+- [Release policy](RELEASE.md)
 - [Open findings and project backlog](https://github.com/HamedSanaei/openvpn-go/issues)
 
 ---

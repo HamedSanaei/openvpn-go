@@ -1,12 +1,12 @@
 # Product plan: OpenVPN Go
 
-- **Project status** · M6 and M7 engineering work verified, independent review pending
+- **Project status** · M6 and M7 engineering work and automated release verification implemented; no independent third-party security audit is claimed
 - **Project name** · OpenVPN Go
 - **Module** · `github.com/hamedsanaei/openvpn-go`
 - **Target** · An independently implemented, modular OpenVPN client library in Go
 - **Primary integration** · A Linux 3x-ui/Xray egress adapter
 - **License** · [MIT](../LICENSE)
-- **Release target** · v0.1.0-beta after interoperability and security gates pass
+- **Release target** · Historical initial milestone `v0.1.0-beta` (subsequently published alongside `v0.1.1` and `v0.2.0`); future SemVer releases follow [docs/RELEASE.md](RELEASE.md)
 
 ## 1. Product vision
 

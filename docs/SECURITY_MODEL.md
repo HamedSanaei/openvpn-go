@@ -1,10 +1,16 @@
 # Security model and acceptance gates
 
 This model covers the M0 client scope and documents additional boundaries
-for the experimental native server. Tests in M1–M7 provide client
-implementation evidence. Independent review remains a release gate.
-Use the [audit plan](INDEPENDENT_AUDIT_PLAN.md) and explicitly record the
-roles and adapters reviewed at the candidate revision.
+for the experimental native server. Automated CI, hardening and
+release-integrity checks (including exact tag-to-commit verification,
+reproducible builds, `SHA256SUMS`, SPDX SBOM and SLSA provenance) remain
+mandatory in the release workflow ([Release policy](RELEASE.md)). The former
+issue `#3` manual two-reviewer GitHub Environment approval gate was removed
+under `#304` and is no longer required to publish a release. No independent
+third-party security audit has been completed; any future external security
+audit is a separate optional engineering activity guided by the
+[audit plan](INDEPENDENT_AUDIT_PLAN.md) that must explicitly record the
+roles, adapters and exact commit reviewed.
 [Scope decision](adr/0006-m0-governance-and-scope.md) · [Acceptance criteria](TEST_STRATEGY.md)
 
 ## Assets and assumptions
