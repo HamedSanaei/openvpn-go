@@ -36,8 +36,11 @@ type windowsBackend struct {
 }
 
 // WindowsBackend manages an exclusively owned Windows Wintun interface using
-// active-store netsh commands and optional link-tagged NRPT rules. It never
-// modifies Windows Firewall, global routes or unrelated interfaces.
+// active-store netsh commands, PowerShell Get-NetRoute prechecks, and optional
+// link-tagged NRPT rules. Windows uses the host's global ActiveStore routing
+// table; the backend modifies only explicitly planned routes and its
+// exclusively owned Wintun interface, and never modifies unrelated routes,
+// unrelated interfaces, or Windows Firewall.
 func WindowsBackend(link string, table uint32, dns bool) (Backend, error) {
 	sysDir, err := windows.GetSystemDirectory()
 	if err != nil {

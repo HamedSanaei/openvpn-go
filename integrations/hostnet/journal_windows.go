@@ -6,14 +6,59 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
+
+type windowsACLPolicy int
+
+const (
+	windowsACLPolicyPerUser windowsACLPolicy = iota
+	windowsACLPolicyMachine
+)
+
+type windowsPrincipalIdentity struct {
+	UserSID  *windows.SID
+	Elevated bool
+}
+
+var windowsMachineStateRootFn = defaultWindowsMachineStateRoot
+
+func defaultWindowsMachineStateRoot() (string, error) {
+	base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
+	if err != nil || strings.TrimSpace(base) == "" {
+		base = strings.TrimSpace(os.Getenv("ProgramData"))
+	}
+	if base == "" || !filepath.IsAbs(base) {
+		return "", ErrJournal
+	}
+	return filepath.Join(filepath.Clean(base), "openvpn-go", "state"), nil
+}
+
+func isPathEqualOrInside(parent, candidate string) bool {
+	p := strings.TrimRight(filepath.Clean(parent), `\/`)
+	c := strings.TrimRight(filepath.Clean(candidate), `\/`)
+	if strings.EqualFold(c, p) {
+		return true
+	}
+	prefix := p + `\`
+	return len(c) > len(prefix) && strings.EqualFold(c[:len(prefix)], prefix)
+}
+
+func windowsPolicyForPath(abs string) windowsACLPolicy {
+	root, err := windowsMachineStateRootFn()
+	if err == nil && root != "" && isPathEqualOrInside(root, abs) {
+		return windowsACLPolicyMachine
+	}
+	return windowsACLPolicyPerUser
+}
 
 const journalLimit = 32 << 10
 
@@ -30,9 +75,13 @@ type journalRecord struct {
 }
 
 // EnsureJournalDir creates missing directory components of path with a
-// protected, private Windows DACL (SYSTEM, Administrators, and current user)
-// without following reparse points and without modifying ACLs on any
-// pre-existing directory. Callers must still open via OpenJournal.
+// protected Windows DACL without following reparse points and without modifying
+// ACLs on any pre-existing directory. Directories inside the machine-wide
+// ProgramData state subtree receive a machine-wide descriptor (owner
+// BUILTIN\Administrators; protected DACL granting inherited Full Access only to
+// SYSTEM and BUILTIN\Administrators, with no individual creator user SID).
+// Per-user directories receive a private descriptor (SYSTEM, Administrators,
+// and current user). Callers must still open via OpenJournal or ReserveScope.
 func EnsureJournalDir(path string) error {
 	abs, err := cleanWindowsJournalPath(path)
 	if err != nil {
@@ -41,7 +90,7 @@ func EnsureJournalDir(path string) error {
 	if err := rejectWindowsReparsePoints(abs); err != nil {
 		return ErrJournal
 	}
-	sd, err := privateJournalSecurityDescriptor()
+	sd, err := securityDescriptorForPolicy(windowsPolicyForPath(abs))
 	if err != nil {
 		return ErrJournal
 	}
@@ -123,24 +172,52 @@ func rejectWindowsReparsePoints(abs string) error {
 	return nil
 }
 
-func allowedWindowsJournalSIDs() (userSID *windows.SID, allowed []*windows.SID, err error) {
-	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+func currentWindowsPrincipal() (windowsPrincipalIdentity, error) {
+	tok := windows.GetCurrentProcessToken()
+	tu, err := tok.GetTokenUser()
 	if err != nil || tu == nil || tu.User.Sid == nil {
-		return nil, nil, ErrJournal
+		return windowsPrincipalIdentity{}, ErrJournal
 	}
-	sysSID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+	return windowsPrincipalIdentity{
+		UserSID:  tu.User.Sid,
+		Elevated: tok.IsElevated(),
+	}, nil
+}
+
+func wellKnownMachineSIDs() (sysSID, adminSID *windows.SID, err error) {
+	sysSID, err = windows.CreateWellKnownSid(windows.WinLocalSystemSid)
 	if err != nil {
 		return nil, nil, ErrJournal
 	}
-	adminSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	adminSID, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return nil, nil, ErrJournal
+	}
+	return sysSID, adminSID, nil
+}
+
+func allowedWindowsJournalSIDs() (userSID *windows.SID, allowed []*windows.SID, err error) {
+	id, err := currentWindowsPrincipal()
+	if err != nil {
+		return nil, nil, ErrJournal
+	}
+	sysSID, adminSID, err := wellKnownMachineSIDs()
 	if err != nil {
 		return nil, nil, ErrJournal
 	}
 	allowed = []*windows.SID{sysSID, adminSID}
-	if !tu.User.Sid.Equals(sysSID) && !tu.User.Sid.Equals(adminSID) {
-		allowed = append(allowed, tu.User.Sid)
+	if !id.UserSID.Equals(sysSID) && !id.UserSID.Equals(adminSID) {
+		allowed = append(allowed, id.UserSID)
 	}
-	return tu.User.Sid, allowed, nil
+	return id.UserSID, allowed, nil
+}
+
+// machineStateSecurityDescriptor creates the common machine-wide descriptor for
+// elevated interactive processes and LocalSystem services sharing ProgramData
+// state: owner BUILTIN\Administrators and a protected DACL granting inherited
+// Full Access exclusively to SYSTEM and BUILTIN\Administrators.
+func machineStateSecurityDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
+	return windows.SecurityDescriptorFromString("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 }
 
 func privateJournalSecurityDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
@@ -157,6 +234,13 @@ func privateJournalSecurityDescriptor() (*windows.SECURITY_DESCRIPTOR, error) {
 	return windows.SecurityDescriptorFromString(sddl)
 }
 
+func securityDescriptorForPolicy(policy windowsACLPolicy) (*windows.SECURITY_DESCRIPTOR, error) {
+	if policy == windowsACLPolicyMachine {
+		return machineStateSecurityDescriptor()
+	}
+	return privateJournalSecurityDescriptor()
+}
+
 func sidInList(sid *windows.SID, allowed []*windows.SID) bool {
 	if sid == nil {
 		return false
@@ -169,19 +253,48 @@ func sidInList(sid *windows.SID, allowed []*windows.SID) bool {
 	return false
 }
 
-func verifyWindowsJournalSecurity(handle windows.Handle) error {
-	_, allowed, err := allowedWindowsJournalSIDs()
+const windowsFileAllAccess windows.ACCESS_MASK = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1FF
+
+func aceHasFullAccess(mask windows.ACCESS_MASK) bool {
+	return (mask&windowsFileAllAccess) == windowsFileAllAccess || (mask&windows.GENERIC_ALL) != 0
+}
+
+// isLegacyIndividualUserSID reports whether sid is a local/domain individual
+// user account SID (S-1-5-21-<domain>-<rid> with built-in Administrator RID 500
+// or user RID >= 1000), excluding broad/well-known groups such as Everyone,
+// Users, Authenticated Users, or Domain Users (RID 513).
+func isLegacyIndividualUserSID(sid *windows.SID) bool {
+	if sid == nil {
+		return false
+	}
+	rest, ok := strings.CutPrefix(sid.String(), "S-1-5-21-")
+	if !ok {
+		return false
+	}
+	parts := strings.Split(rest, "-")
+	if len(parts) != 4 {
+		return false
+	}
+	rid, err := strconv.ParseUint(parts[3], 10, 32)
+	if err != nil {
+		return false
+	}
+	return rid == 500 || rid >= 1000
+}
+
+func verifyWindowsSecurityDescriptor(sd *windows.SECURITY_DESCRIPTOR, policy windowsACLPolicy, id windowsPrincipalIdentity) error {
+	if sd == nil {
+		return ErrJournal
+	}
+	sysSID, adminSID, err := wellKnownMachineSIDs()
 	if err != nil {
 		return ErrJournal
 	}
-	sd, err := windows.GetSecurityInfo(
-		handle,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-	)
-	if err != nil || sd == nil {
-		return ErrJournal
+	allowed := []*windows.SID{sysSID, adminSID}
+	if policy == windowsACLPolicyPerUser && id.UserSID != nil && !id.UserSID.Equals(sysSID) && !id.UserSID.Equals(adminSID) {
+		allowed = append(allowed, id.UserSID)
 	}
+
 	owner, _, err := sd.Owner()
 	if err != nil || !sidInList(owner, allowed) {
 		return ErrJournal
@@ -194,6 +307,8 @@ func verifyWindowsJournalSecurity(handle windows.Handle) error {
 	if err != nil || dacl == nil || dacl.AceCount == 0 {
 		return ErrJournal
 	}
+
+	var hasSysFull, hasAdminFull bool
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil || ace == nil {
@@ -205,18 +320,248 @@ func verifyWindowsJournalSecurity(handle windows.Handle) error {
 			if !sidInList(trustee, allowed) {
 				return ErrJournal
 			}
+			if policy == windowsACLPolicyMachine && aceHasFullAccess(ace.Mask) {
+				if trustee.Equals(sysSID) {
+					hasSysFull = true
+				} else if trustee.Equals(adminSID) {
+					hasAdminFull = true
+				}
+			}
 		case windows.ACCESS_DENIED_ACE_TYPE:
-			// Explicit deny ACEs narrow access rather than expanding it.
+			if policy == windowsACLPolicyMachine {
+				trustee := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+				if sidInList(trustee, allowed) {
+					return ErrJournal
+				}
+			}
 		default:
 			return ErrJournal
 		}
 	}
+	if policy == windowsACLPolicyMachine && (!hasSysFull || !hasAdminFull) {
+		return ErrJournal
+	}
 	return nil
 }
 
-// OpenJournal opens and exclusively locks a private hostnet journal directory
-// on Windows after verifying reparse-point absence, owner and restrictive DACL.
-func OpenJournal(path string) (*FileJournal, error) {
+// isLegacyCreatorMachineSD reports whether sd matches the exact legacy ACL
+// created by earlier builds under ProgramData: trusted owner (SYSTEM or
+// BUILTIN\Administrators), protected DACL with SYSTEM and Administrators Full
+// Access, plus a single legacy individual user account allow ACE and no broad
+// or unexpected ACEs.
+func isLegacyCreatorMachineSD(sd *windows.SECURITY_DESCRIPTOR) bool {
+	if sd == nil {
+		return false
+	}
+	sysSID, adminSID, err := wellKnownMachineSIDs()
+	if err != nil {
+		return false
+	}
+	machineSIDs := []*windows.SID{sysSID, adminSID}
+	owner, _, err := sd.Owner()
+	if err != nil || !sidInList(owner, machineSIDs) {
+		return false
+	}
+	ctrl, _, err := sd.Control()
+	if err != nil || ctrl&windows.SE_DACL_PROTECTED == 0 {
+		return false
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil || dacl.AceCount == 0 {
+		return false
+	}
+
+	var hasSysFull, hasAdminFull bool
+	var extraUserSID *windows.SID
+	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
+		var ace *windows.ACCESS_ALLOWED_ACE
+		if err := windows.GetAce(dacl, i, &ace); err != nil || ace == nil {
+			return false
+		}
+		switch ace.Header.AceType {
+		case windows.ACCESS_ALLOWED_ACE_TYPE:
+			trustee := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			if trustee.Equals(sysSID) {
+				if aceHasFullAccess(ace.Mask) {
+					hasSysFull = true
+				}
+				continue
+			}
+			if trustee.Equals(adminSID) {
+				if aceHasFullAccess(ace.Mask) {
+					hasAdminFull = true
+				}
+				continue
+			}
+			if !isLegacyIndividualUserSID(trustee) {
+				return false
+			}
+			if extraUserSID == nil {
+				extraUserSID = trustee
+			} else if !extraUserSID.Equals(trustee) {
+				return false
+			}
+		case windows.ACCESS_DENIED_ACE_TYPE:
+			trustee := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			if sidInList(trustee, machineSIDs) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return hasSysFull && hasAdminFull && extraUserSID != nil
+}
+
+func applyProtectedMachineDACL(handle windows.Handle, dacl *windows.ACL) error {
+	return windows.SetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
+
+func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) error {
+	if windowsPolicyForPath(abs) != windowsACLPolicyMachine {
+		return ErrJournal
+	}
+	if err := rejectWindowsReparsePoints(abs); err != nil {
+		return ErrJournal
+	}
+	ptr, err := windows.UTF16PtrFromString(abs)
+	if err != nil {
+		return ErrJournal
+	}
+	writeHandle, err := windows.CreateFile(
+		ptr,
+		windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_LIST_DIRECTORY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(writeHandle)
+
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(writeHandle, &info); err != nil ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+		info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+		return ErrJournal
+	}
+	curSD, err := windows.GetSecurityInfo(
+		writeHandle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil || !isLegacyCreatorMachineSD(curSD) {
+		return ErrJournal
+	}
+
+	targetSD, err := machineStateSecurityDescriptor()
+	if err != nil {
+		return err
+	}
+	targetDACL, _, err := targetSD.DACL()
+	if err != nil || targetDACL == nil {
+		return ErrJournal
+	}
+	fileSD, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	if err != nil {
+		return err
+	}
+	fileDACL, _, err := fileSD.DACL()
+	if err != nil || fileDACL == nil {
+		return ErrJournal
+	}
+	if err := applyProtectedMachineDACL(writeHandle, targetDACL); err != nil {
+		return err
+	}
+	// Normalize any pre-existing regular state files inside this directory
+	// without modifying or deleting lease.json contents.
+	for _, child := range []string{"lease.json", "lease.lock", "windows-managed-host.lock"} {
+		childPath := filepath.Join(abs, child)
+		cPtr, cerr := windows.UTF16PtrFromString(childPath)
+		if cerr != nil {
+			return ErrJournal
+		}
+		ch, cerr := windows.CreateFile(
+			cPtr,
+			windows.READ_CONTROL|windows.WRITE_DAC,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_OPEN_REPARSE_POINT,
+			0,
+		)
+		if cerr != nil {
+			if errors.Is(cerr, windows.ERROR_FILE_NOT_FOUND) {
+				continue
+			}
+			return cerr
+		}
+		var cInfo windows.ByHandleFileInformation
+		statErr := windows.GetFileInformationByHandle(ch, &cInfo)
+		if statErr != nil ||
+			cInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
+			cInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
+			windows.CloseHandle(ch)
+			return ErrJournal
+		}
+		setErr := applyProtectedMachineDACL(ch, fileDACL)
+		windows.CloseHandle(ch)
+		if setErr != nil {
+			return setErr
+		}
+	}
+
+	verifiedSD, err := windows.GetSecurityInfo(
+		writeHandle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return ErrJournal
+	}
+	return verifyWindowsSecurityDescriptor(verifiedSD, windowsACLPolicyMachine, id)
+}
+
+func verifyWindowsJournalSecurity(abs string, handle windows.Handle, policy windowsACLPolicy) error {
+	id, err := currentWindowsPrincipal()
+	if err != nil {
+		return ErrJournal
+	}
+	sd, err := windows.GetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil || sd == nil {
+		return ErrJournal
+	}
+	if err := verifyWindowsSecurityDescriptor(sd, policy, id); err == nil {
+		return nil
+	}
+	if policy != windowsACLPolicyMachine {
+		return ErrJournal
+	}
+	if isLegacyCreatorMachineSD(sd) {
+		if normErr := normalizeLegacyMachineStateDir(abs, id); normErr == nil {
+			return nil
+		}
+		return fmt.Errorf("%w: existing machine-wide state directory %q has a legacy creator-specific ACL that requires administrative repair (set owner to BUILTIN\\Administrators or SYSTEM and grant protected Full Control only to SYSTEM and BUILTIN\\Administrators)", ErrJournal, abs)
+	}
+	return fmt.Errorf("%w: machine-wide state directory %q has an invalid owner or ACL and requires administrative repair (set owner to BUILTIN\\Administrators or SYSTEM and grant protected Full Control only to SYSTEM and BUILTIN\\Administrators)", ErrJournal, abs)
+}
+
+func openVerifiedWindowsStateRoot(path string) (*os.Root, error) {
 	abs, err := cleanWindowsJournalPath(path)
 	if err != nil {
 		return nil, ErrJournal
@@ -248,10 +593,9 @@ func OpenJournal(path string) (*FileJournal, error) {
 		dirInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return nil, ErrJournal
 	}
-	if err := verifyWindowsJournalSecurity(dirHandle); err != nil {
-		return nil, ErrJournal
+	if err := verifyWindowsJournalSecurity(abs, dirHandle, windowsPolicyForPath(abs)); err != nil {
+		return nil, err
 	}
-
 	root, err := os.OpenRoot(abs)
 	if err != nil {
 		return nil, ErrJournal
@@ -260,6 +604,16 @@ func OpenJournal(path string) (*FileJournal, error) {
 	if err != nil || !info.IsDir() {
 		root.Close()
 		return nil, ErrJournal
+	}
+	return root, nil
+}
+
+// OpenJournal opens and exclusively locks a private hostnet journal directory
+// on Windows after verifying reparse-point absence, owner and restrictive DACL.
+func OpenJournal(path string) (*FileJournal, error) {
+	root, err := openVerifiedWindowsStateRoot(path)
+	if err != nil {
+		return nil, err
 	}
 	lock, err := root.OpenFile("lease.lock", os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
@@ -311,43 +665,9 @@ func ReserveScope(dir string, table, priority uint32) (*ScopeLock, error) {
 	if err := EnsureJournalDir(dir); err != nil {
 		return nil, ErrJournal
 	}
-	abs, err := cleanWindowsJournalPath(dir)
+	root, err := openVerifiedWindowsStateRoot(dir)
 	if err != nil {
-		return nil, ErrJournal
-	}
-	if err := rejectWindowsReparsePoints(abs); err != nil {
-		return nil, ErrJournal
-	}
-	ptr, err := windows.UTF16PtrFromString(abs)
-	if err != nil {
-		return nil, ErrJournal
-	}
-	dirHandle, err := windows.CreateFile(
-		ptr,
-		windows.READ_CONTROL|windows.FILE_LIST_DIRECTORY,
-		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
-		windows.OPEN_EXISTING,
-		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT,
-		0,
-	)
-	if err != nil {
-		return nil, ErrJournal
-	}
-	defer windows.CloseHandle(dirHandle)
-
-	var dirInfo windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(dirHandle, &dirInfo); err != nil ||
-		dirInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
-		dirInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
-		return nil, ErrJournal
-	}
-	if err := verifyWindowsJournalSecurity(dirHandle); err != nil {
-		return nil, ErrJournal
-	}
-	root, err := os.OpenRoot(abs)
-	if err != nil {
-		return nil, ErrJournal
+		return nil, err
 	}
 
 	openLock := func(name string) (*os.File, error) {
