@@ -1,4 +1,4 @@
-"""Bind two GitHub reviewer decisions to the candidate commit, release tag and checksum manifest."""
+"""Bind two GitHub reviewer decisions to the candidate commit and checksum manifest, and validate the release tag against environment deployment policies."""
 
 import argparse
 import fnmatch
@@ -26,25 +26,40 @@ def _valid_positive_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _valid_nonneg_int(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
 def _normalize_branch_policies(raw):
-    """Normalize GitHub deployment-branch-policies payloads (single page, paginated list, or raw policy list)."""
+    """Normalize and validate GitHub deployment-branch-policies payloads (single page or paginated list)."""
     if raw is None:
         return None
     if isinstance(raw, dict):
         items = raw.get("branch_policies")
-        return items if isinstance(items, list) else None
+        total = raw.get("total_count")
+        if not isinstance(items, list) or not _valid_nonneg_int(total) or len(items) != total:
+            return None
+        return items
     if isinstance(raw, list):
         if not raw:
             return []
         if all(isinstance(page, dict) and "branch_policies" in page for page in raw):
             merged = []
+            expected_total = None
             for page in raw:
                 entries = page.get("branch_policies")
-                if not isinstance(entries, list):
+                total = page.get("total_count")
+                if not isinstance(entries, list) or not _valid_nonneg_int(total):
+                    return None
+                if expected_total is None:
+                    expected_total = total
+                elif total != expected_total:
                     return None
                 merged.extend(entries)
+            if len(merged) != expected_total:
+                return None
             return merged
-        return raw
+        return None
     return None
 
 
@@ -123,11 +138,17 @@ def check_approvals(
         raise ValueError("beta-release environment must explicitly set can_admins_bypass to false")
     _validate_deployment_branch_policy(environment, release_tag, deployment_branch_policies)
 
-    for rule in environment.get("protection_rules", []):
+    protection_rules = environment.get("protection_rules")
+    if not isinstance(protection_rules, list):
+        raise ValueError("require both named reviewers in beta-release and prevent self-approval")
+    for rule in protection_rules:
         if isinstance(rule, dict) and rule.get("type") == "required_reviewers" and rule.get("prevent_self_review") is True:
+            rule_reviewers = rule.get("reviewers")
+            if not isinstance(rule_reviewers, list):
+                continue
             eligible = {
                 item["reviewer"]["id"]
-                for item in rule.get("reviewers", [])
+                for item in rule_reviewers
                 if isinstance(item, dict)
                 and item.get("type") == "User"
                 and isinstance(item.get("reviewer"), dict)
@@ -142,7 +163,9 @@ def check_approvals(
     for comment in comments:
         if not isinstance(comment, dict):
             continue
-        user = comment.get("user") or {}
+        user = comment.get("user")
+        if not isinstance(user, dict):
+            continue
         uid = user.get("id")
         login = user.get("login")
         if not _valid_positive_int(uid) or uid not in expected or user.get("type") != "User":
@@ -153,18 +176,25 @@ def check_approvals(
         updated_at = comment.get("updated_at")
         if not isinstance(created_at, str) or not created_at or created_at != updated_at:
             continue
-        match = DECISION.fullmatch((comment.get("body") or "").strip())
+        body = comment.get("body")
+        if not isinstance(body, str):
+            continue
+        match = DECISION.fullmatch(body.strip())
         if match is None:
             continue
         decision, role, approved_commit, approved_manifest = match.groups()
         if uid != reviewers[role] or (approved_commit, approved_manifest) != (commit, manifest_hash):
             continue
+        comment_id = comment.get("id")
+        comment_url = comment.get("html_url")
+        if not _valid_positive_int(comment_id) or not isinstance(comment_url, str) or not comment_url.strip():
+            continue
         record = {
             "decision": decision,
             "reviewer_id": uid,
             "reviewer": login,
-            "comment_id": comment["id"],
-            "comment_url": comment["html_url"],
+            "comment_id": comment_id,
+            "comment_url": comment_url,
             "created_at": created_at,
         }
         previous = latest.get(role)
@@ -207,6 +237,8 @@ def main():
         ids = {role: int(os.environ.get(f"{role.upper()}_REVIEWER_ID") or 0) for role in ROLES}
         environment = json.loads(args.environment.read_text(encoding="utf-8"))
         pages = json.loads(args.comments.read_text(encoding="utf-8"))
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            raise ValueError("expected paginated issue comments JSON array")
         policies_path = args.policies
         if policies_path is None:
             env_path = os.environ.get("BETA_ENVIRONMENT_POLICIES_PATH", "").strip()

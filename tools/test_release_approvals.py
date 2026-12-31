@@ -8,8 +8,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
-from check_release_files import check_candidate
-from release_approvals import check_approvals
+from check_release_files import check_candidate, validate_semver
+from release_approvals import SEMVER_TAG, check_approvals
 
 
 COMMIT = "a" * 40
@@ -186,6 +186,10 @@ class ReleaseApprovalTest(unittest.TestCase):
             {**PROTECTED, "deployment_branch_policy": {"protected_branches": True, "custom_branch_policies": True}},
             {**PROTECTED, "deployment_branch_policy": {"protected_branches": 0, "custom_branch_policies": 1}},
             {**PROTECTED, "deployment_branch_policy": {"custom_branch_policies": True}},
+            # protection_rules or reviewers malformed/null
+            {**PROTECTED, "protection_rules": None},
+            {**PROTECTED, "protection_rules": "required_reviewers"},
+            {**PROTECTED, "protection_rules": [{"type": "required_reviewers", "prevent_self_review": True, "reviewers": None}]},
         ]
         for environment in bad_environments:
             with self.subTest(environment=environment), self.assertRaises(ValueError):
@@ -195,29 +199,46 @@ class ReleaseApprovalTest(unittest.TestCase):
         security, provenance = comment("security"), comment("provenance", 2)
 
         bad_policies = [
-            None,
-            {},
-            [],
-            {"total_count": 0, "branch_policies": []},
-            {"branch_policies": ["not-a-dict"]},
+            (None, "explicit custom tag deployment policies"),
+            ({}, "explicit custom tag deployment policies"),
+            ([], "explicit custom tag deployment policies"),
+            ({"total_count": 0, "branch_policies": []}, "explicit custom tag deployment policies"),
+            # Missing, truncated, boolean, negative, or inconsistent total_count.
+            ({"branch_policies": [{"id": 1, "name": "v*", "type": "tag"}]}, "explicit custom tag deployment policies"),
+            ({"total_count": 2, "branch_policies": [{"id": 1, "name": "v*", "type": "tag"}]}, "explicit custom tag deployment policies"),
+            ({"total_count": True, "branch_policies": [{"id": 1, "name": "v*", "type": "tag"}]}, "explicit custom tag deployment policies"),
+            ({"total_count": -1, "branch_policies": []}, "explicit custom tag deployment policies"),
+            ([{"total_count": 2, "branch_policies": [{"id": 1, "name": "v*", "type": "tag"}]}], "explicit custom tag deployment policies"),
+            ([
+                {"total_count": 2, "branch_policies": [{"id": 1, "name": "v0.2.*", "type": "tag"}]},
+                {"total_count": 3, "branch_policies": [{"id": 2, "name": "v0.3.0", "type": "tag"}]},
+            ], "explicit custom tag deployment policies"),
+            ([
+                {"total_count": 1, "branch_policies": [{"id": 1, "name": "v*", "type": "tag"}]},
+                {},
+            ], "explicit custom tag deployment policies"),
+            # Unwrapped raw list without GitHub API envelope.
+            ([{"id": 1, "name": "v*", "type": "tag"}], "explicit custom tag deployment policies"),
+            # Malformed policy entry.
+            ({"total_count": 1, "branch_policies": ["not-a-dict"]}, "policy entry is malformed"),
             # Branch policy allows arbitrary branch deployments.
-            {"branch_policies": [{"id": 1, "name": "main", "type": "branch"}]},
+            ({"total_count": 1, "branch_policies": [{"id": 1, "name": "main", "type": "branch"}]}, "allow only tags"),
             # Mixing a tag policy with a branch policy still allows branches.
-            {"branch_policies": [{"id": 1, "name": "v*", "type": "tag"}, {"id": 2, "name": "main", "type": "branch"}]},
+            ({"total_count": 2, "branch_policies": [{"id": 1, "name": "v*", "type": "tag"}, {"id": 2, "name": "main", "type": "branch"}]}, "allow only tags"),
             # Missing type or malformed pattern.
-            {"branch_policies": [{"id": 1, "name": "v*"}]},
-            {"branch_policies": [{"id": 1, "name": "", "type": "tag"}]},
-            {"branch_policies": [{"id": 1, "name": "v* bad", "type": "tag"}]},
+            ({"total_count": 1, "branch_policies": [{"id": 1, "name": "v*"}]}, "allow only tags"),
+            ({"total_count": 1, "branch_policies": [{"id": 1, "name": "", "type": "tag"}]}, "pattern is malformed"),
+            ({"total_count": 1, "branch_policies": [{"id": 1, "name": "v* bad", "type": "tag"}]}, "pattern is malformed"),
             # Overly broad wildcard allowing non-version tags.
-            {"branch_policies": [{"id": 1, "name": "*", "type": "tag"}]},
+            ({"total_count": 1, "branch_policies": [{"id": 1, "name": "*", "type": "tag"}]}, "too permissive"),
             # Tag pattern that does not authorize RELEASE_TAG (v0.3.0).
-            {"branch_policies": [{"id": 1, "name": "v0.2.*", "type": "tag"}]},
+            ({"total_count": 1, "branch_policies": [{"id": 1, "name": "v0.2.*", "type": "tag"}]}, "do not authorize release tag"),
         ]
-        for policies in bad_policies:
-            with self.subTest(policies=policies), self.assertRaises(ValueError):
+        for policies, pattern in bad_policies:
+            with self.subTest(policies=policies), self.assertRaisesRegex(ValueError, pattern):
                 self.verify([security, provenance], policies=policies)
 
-        for good_tag in ("v1.2.3", "v1.2.3-0", "v1.2.3-0a", "v1.2.3-alpha.0", "v0.1.0-beta.1"):
+        for good_tag in ("v1.2.3", "v0.3.0", "v1.2.3-rc.1", "v0.3.0-beta.1", "v1.2.3-0", "v1.2.3-0a", "v1.2.3-alpha.0"):
             with self.subTest(good_release_tag=good_tag):
                 out = self.verify([security, provenance], release_tag=good_tag)
                 self.assertEqual(out["release_tag"], good_tag)
@@ -225,8 +246,9 @@ class ReleaseApprovalTest(unittest.TestCase):
             None,
             "",
             "main",
-            "0.3.0",
-            "v0.3",
+            "1.2.3",
+            "v1.2",
+            "v01.2.3",
             "v0.3.0;id",
             "v1.2.3-01",
             "v1.2.3-alpha.01",
@@ -236,6 +258,25 @@ class ReleaseApprovalTest(unittest.TestCase):
         ):
             with self.subTest(release_tag=bad_tag), self.assertRaises(ValueError):
                 self.verify([security, provenance], release_tag=bad_tag)
+
+    def test_semver_validators_consistent(self):
+        build_script = (Path(__file__).resolve().parent / "build-release.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+            r"(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+            build_script,
+        )
+        valid = ("v1.2.3", "v0.3.0", "v1.2.3-rc.1", "v0.3.0-beta.1", "v1.2.3-0", "v1.2.3-0a", "v1.2.3-alpha.0")
+        invalid = ("1.2.3", "v1.2", "v01.2.3", "v1.2.3-01", "v1.2.3-alpha.01", "v1.2.3+build.1", "v1.2.3-", "v1.2.3-alpha..1")
+        for tag in valid:
+            with self.subTest(valid_tag=tag):
+                self.assertIsNotNone(SEMVER_TAG.fullmatch(tag))
+                self.assertEqual(validate_semver(tag), tag)
+        for tag in invalid:
+            with self.subTest(invalid_tag=tag):
+                self.assertIsNone(SEMVER_TAG.fullmatch(tag))
+                with self.assertRaises(ValueError):
+                    validate_semver(tag)
 
     def test_fail_closed_invalid_inputs_bots_and_historical_exceptions(self):
         security, provenance = comment("security"), comment("provenance", 2)
@@ -277,13 +318,17 @@ class ReleaseApprovalTest(unittest.TestCase):
                 release_tag=RELEASE_TAG, deployment_branch_policies=TAG_POLICIES,
             )
 
-        # Bot user, missing timestamp, extra prose or historical exception text rejected.
+        # Bot user, missing timestamp, extra prose, malformed metadata or historical exception text rejected.
         bot_sec = copy.deepcopy(security)
         bot_sec["user"]["type"] = "Bot"
         empty_ts = {**security, "created_at": "", "updated_at": ""}
         prose = {**security, "body": security["body"] + "\nMaintainer one-time exception"}
+        bad_user = {**security, "user": "not-a-dict"}
+        bad_body = {**security, "body": 123}
+        bool_id = {**security, "id": True}
+        missing_url = {**security, "html_url": ""}
         case_self = copy.deepcopy(security)
-        for bad_comment in (bot_sec, empty_ts, prose):
+        for bad_comment in (bot_sec, empty_ts, prose, bad_user, bad_body, bool_id, missing_url):
             with self.subTest(comment=bad_comment), self.assertRaisesRegex(ValueError, "missing current"):
                 self.verify([bad_comment, provenance])
         with self.assertRaisesRegex(ValueError, "missing current"):
@@ -358,6 +403,36 @@ class ReleaseApprovalTest(unittest.TestCase):
             self.assertEqual(out["release_tag"], RELEASE_TAG)
             self.assertEqual(out["commit"], COMMIT)
             self.assertEqual(out["sha256sums_sha256"], manifest_hash)
+            for role in ("security", "provenance"):
+                rec = out["approvals"][role]
+                self.assertEqual(rec["decision"], "approve")
+                self.assertEqual(rec["reviewer_id"], REVIEWERS[role])
+                self.assertEqual(rec["reviewer"], f"{role}-reviewer")
+                self.assertIsInstance(rec["comment_id"], int)
+                self.assertTrue(rec["comment_url"].startswith("https://"))
+                self.assertTrue(rec["created_at"])
+
+            # Empty {} fallback (matching release.yml when policy API fails) fails closed.
+            empty_pol = root / "empty-policies.json"
+            empty_pol.write_text("{}", encoding="utf-8")
+            res_empty_pol = subprocess.run(
+                [sys.executable, str(script), str(env_path), str(comments_path), str(manifest_path)],
+                env={**ok_env, "BETA_ENVIRONMENT_POLICIES_PATH": str(empty_pol)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_empty_pol.returncode, 0)
+
+            # Malformed comments JSON (non-paginated object) fails closed.
+            bad_comments = root / "bad-comments.json"
+            bad_comments.write_text('{"message": "Not Found"}', encoding="utf-8")
+            res_bad_comments = subprocess.run(
+                [sys.executable, str(script), str(env_path), str(bad_comments), str(manifest_path)],
+                env=ok_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_bad_comments.returncode, 0)
 
 
 if __name__ == "__main__":
