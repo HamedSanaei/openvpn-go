@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Public SDK addition: `client.TunnelGeneration.RemoteAddr` exposes the exact
+  active remote socket IP when available (used by managed networking to prevent
+  VPN route loops; invalid for opaque custom dialers that do not expose
+  `PeerIP`). Existing `TunnelGeneration.Control` and `RunConfigured` behavior
+  remain unchanged; consumers should prefer keyed struct literals for forward
+  compatibility.
 - Standalone cross-platform `openvpn-go` CLI (`cmd/openvpn-go`) supporting
   `version`, `doctor`, `inspect`, `client validate`/`run` and
   `server init`/`validate`/`run` with typed strict `server.json` validation,
