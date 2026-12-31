@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/sys/windows"
@@ -23,6 +24,11 @@ const windowsActiveRoutesScript = "$ErrorActionPreference='Stop'; $ProgressPrefe
 	"$routes = @(Get-NetRoute -PolicyStore ActiveStore | ForEach-Object { " +
 	"[pscustomobject]@{ DestinationPrefix=[string]$_.DestinationPrefix; InterfaceAlias=[string]$_.InterfaceAlias; InterfaceIndex=[int]$_.InterfaceIndex; AddressFamily=[string]$_.AddressFamily } " +
 	"}); ConvertTo-Json -Compress -Depth 3 -InputObject $routes"
+
+const windowsActiveAddressesScript = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
+	"$addrs = @(Get-NetIPAddress -PolicyStore ActiveStore | ForEach-Object { " +
+	"[pscustomobject]@{ IPAddress=[string]$_.IPAddress; PrefixLength=[int]$_.PrefixLength; InterfaceAlias=[string]$_.InterfaceAlias; InterfaceIndex=[int]$_.InterfaceIndex; AddressFamily=[string]$_.AddressFamily } " +
+	"}); ConvertTo-Json -Compress -Depth 3 -InputObject $addrs"
 
 type commandRunner func(ctx context.Context, path string, args ...string) ([]byte, error)
 
@@ -132,6 +138,21 @@ type windowsActiveRoute struct {
 	InterfaceIndex int
 }
 
+type windowsNetIPAddressJSON struct {
+	IPAddress      string `json:"IPAddress"`
+	PrefixLength   *int   `json:"PrefixLength"`
+	InterfaceAlias string `json:"InterfaceAlias"`
+	InterfaceIndex *int   `json:"InterfaceIndex"`
+	AddressFamily  string `json:"AddressFamily"`
+}
+
+type windowsActiveAddress struct {
+	Addr           netip.Addr
+	PrefixLength   int
+	InterfaceAlias string
+	InterfaceIndex int
+}
+
 // windowsProposedPrefixes returns every prefix that windowsBackend.Apply will
 // place into the host active routing table: both explicit plan.Routes and the
 // connected subnet routes automatically created by Windows netsh add address
@@ -217,6 +238,72 @@ func (b windowsBackend) queryActiveRoutes(ctx context.Context) ([]windowsActiveR
 		return nil, err
 	}
 	return parseWindowsRoutes(out)
+}
+
+func parseWindowsAddresses(raw []byte) ([]windowsActiveAddress, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty Windows address query output")
+	}
+	var entries []windowsNetIPAddressJSON
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&entries); err != nil || entries == nil {
+		return nil, errors.New("malformed Windows address query JSON")
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, errors.New("trailing data in Windows address query JSON")
+	}
+	addrs := make([]windowsActiveAddress, 0, len(entries))
+	for _, entry := range entries {
+		ipRaw := strings.TrimSpace(entry.IPAddress)
+		alias := strings.TrimSpace(entry.InterfaceAlias)
+		if ipRaw == "" || alias == "" || entry.PrefixLength == nil || entry.InterfaceIndex == nil || *entry.InterfaceIndex <= 0 {
+			return nil, errors.New("missing required Windows address fields")
+		}
+		addr, err := netip.ParseAddr(ipRaw)
+		if err != nil || !addr.IsValid() || addr.Is4In6() {
+			return nil, errors.New("invalid Windows IP address")
+		}
+		if zone := addr.Zone(); zone != "" {
+			// Get-NetIPAddress formats link-local IPv6 addresses with a numeric
+			// InterfaceIndex zone suffix (e.g. fe80::1%5).
+			if !addr.Is6() || !addr.IsLinkLocalUnicast() || zone != strconv.Itoa(*entry.InterfaceIndex) {
+				return nil, errors.New("invalid Windows IP address zone")
+			}
+			addr = addr.WithZone("")
+		}
+		fam := strings.TrimSpace(entry.AddressFamily)
+		maxBits := 128
+		switch {
+		case addr.Is4() && fam == "IPv4":
+			maxBits = 32
+		case addr.Is6() && fam == "IPv6":
+			maxBits = 128
+		default:
+			return nil, errors.New("missing or mismatched Windows address family")
+		}
+		if *entry.PrefixLength < 0 || *entry.PrefixLength > maxBits {
+			return nil, errors.New("invalid Windows address prefix length")
+		}
+		addrs = append(addrs, windowsActiveAddress{
+			Addr:           addr.Unmap(),
+			PrefixLength:   *entry.PrefixLength,
+			InterfaceAlias: alias,
+			InterfaceIndex: *entry.InterfaceIndex,
+		})
+	}
+	return addrs, nil
+}
+
+func (b windowsBackend) queryActiveAddresses(ctx context.Context) ([]windowsActiveAddress, error) {
+	if b.psPath == "" {
+		return nil, errors.New("PowerShell path unavailable for Windows address verification")
+	}
+	out, err := b.runCommand(ctx, b.psPath, "-NoProfile", "-NonInteractive", "-Command", windowsActiveAddressesScript)
+	if err != nil {
+		return nil, err
+	}
+	return parseWindowsAddresses(out)
 }
 
 func (b windowsBackend) precheck(ctx context.Context, plan Plan) error {
@@ -438,65 +525,35 @@ func (b windowsBackend) Clear(ctx context.Context, plan Plan) error {
 }
 
 func (b windowsBackend) routeAbsent(ctx context.Context, route netip.Prefix) bool {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !route.IsValid() {
 		return false
 	}
-	proto := "ipv6"
-	if route.Addr().Is4() {
-		proto = "ipv4"
-	}
-	out, err := b.runCommand(ctx, b.netshPath, "interface", proto, "show", "route", "store=active")
+	routes, err := b.queryActiveRoutes(ctx)
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !lineEndsWithLink(trimmed, b.link) {
-			continue
-		}
-		for _, field := range strings.Fields(trimmed) {
-			pfx, perr := netip.ParsePrefix(field)
-			if perr == nil && pfx.IsValid() && pfx.Masked() == route {
-				return false
-			}
+	want := route.Masked()
+	for _, existing := range routes {
+		if strings.EqualFold(existing.InterfaceAlias, b.link) && existing.Prefix == want {
+			return false
 		}
 	}
 	return true
 }
 
 func (b windowsBackend) addressAbsent(ctx context.Context, address netip.Prefix) bool {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || !address.IsValid() {
 		return false
 	}
-	var args []string
-	if address.Addr().Is4() {
-		args = []string{"interface", "ipv4", "show", "addresses", "name=" + b.link}
-	} else {
-		args = []string{"interface", "ipv6", "show", "addresses", "interface=" + b.link}
-	}
-	out, err := b.runCommand(ctx, b.netshPath, args...)
+	addrs, err := b.queryActiveAddresses(ctx)
 	if err != nil {
 		return false
 	}
 	want := address.Addr().Unmap()
-	for _, line := range strings.Split(string(out), "\n") {
-		for _, field := range strings.Fields(line) {
-			cleaned := strings.Trim(field, ",;:()")
-			if addr, perr := netip.ParseAddr(cleaned); perr == nil && addr.IsValid() && addr.Unmap() == want {
-				return false
-			}
+	for _, existing := range addrs {
+		if strings.EqualFold(existing.InterfaceAlias, b.link) && existing.Addr == want {
+			return false
 		}
 	}
 	return true
-}
-
-func lineEndsWithLink(trimmed, link string) bool {
-	if !strings.HasSuffix(trimmed, link) {
-		return false
-	}
-	if len(trimmed) == len(link) {
-		return true
-	}
-	prev := trimmed[len(trimmed)-len(link)-1]
-	return prev == ' ' || prev == '\t'
 }

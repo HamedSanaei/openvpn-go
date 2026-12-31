@@ -4,6 +4,7 @@ package hostnet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hamedsanaei/openvpn-go/client"
 	"github.com/hamedsanaei/openvpn-go/tunnel"
@@ -260,13 +262,50 @@ func TestWindowsBackendIdempotentClearOnPartialApplyFailureAtEveryStep(t *testin
 	// 4: v4 route, 5: v6 route, 6: v4 dns, 7: v6 dns, 8: NRPT.
 	for failStep := 0; failStep < 9; failStep++ {
 		t.Run(fmt.Sprintf("fail_apply_step_%d", failStep), func(t *testing.T) {
-			addrs := map[string]bool{}
+			addrs := map[string]int{} // "ipv4:10.49.0.2" -> prefixBits
 			routes := map[string]bool{}
 			applyIdx := 0
 			runner := func(_ context.Context, path string, args ...string) ([]byte, error) {
 				cmd := strings.Join(args, " ")
 				if strings.Contains(cmd, "Get-NetRoute") {
-					return []byte(`[{"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"Ethernet","InterfaceIndex":1,"AddressFamily":"IPv4"},{"DestinationPrefix":"::/0","InterfaceAlias":"Ethernet","InterfaceIndex":1,"AddressFamily":"IPv6"}]`), nil
+					entries := []map[string]any{
+						{"DestinationPrefix": "0.0.0.0/0", "InterfaceAlias": "Ethernet", "InterfaceIndex": 1, "AddressFamily": "IPv4"},
+						{"DestinationPrefix": "::/0", "InterfaceAlias": "Ethernet", "InterfaceIndex": 1, "AddressFamily": "IPv6"},
+					}
+					for key := range routes {
+						proto, pfx, _ := strings.Cut(key, ":")
+						fam := "IPv6"
+						if proto == "ipv4" {
+							fam = "IPv4"
+						}
+						entries = append(entries, map[string]any{
+							"DestinationPrefix": pfx,
+							"InterfaceAlias":    "testvpn",
+							"InterfaceIndex":    25,
+							"AddressFamily":     fam,
+						})
+					}
+					return json.Marshal(entries)
+				}
+				if strings.Contains(cmd, "Get-NetIPAddress") {
+					entries := []map[string]any{
+						{"IPAddress": "127.0.0.1", "PrefixLength": 8, "InterfaceAlias": "Loopback Pseudo-Interface 1", "InterfaceIndex": 1, "AddressFamily": "IPv4"},
+					}
+					for key, bits := range addrs {
+						proto, ip, _ := strings.Cut(key, ":")
+						fam := "IPv6"
+						if proto == "ipv4" {
+							fam = "IPv4"
+						}
+						entries = append(entries, map[string]any{
+							"IPAddress":      ip,
+							"PrefixLength":   bits,
+							"InterfaceAlias": "testvpn",
+							"InterfaceIndex": 25,
+							"AddressFamily":  fam,
+						})
+					}
+					return json.Marshal(entries)
 				}
 				isMutatingApply := strings.Contains(cmd, " add address ") ||
 					strings.Contains(cmd, " add route ") ||
@@ -282,13 +321,14 @@ func TestWindowsBackendIdempotentClearOnPartialApplyFailureAtEveryStep(t *testin
 					case strings.Contains(cmd, "ipv4 add address"):
 						for _, a := range args {
 							if v, ok := strings.CutPrefix(a, "address="); ok {
-								addrs["ipv4:"+v] = true
+								addrs["ipv4:"+v] = 24
 							}
 						}
 					case strings.Contains(cmd, "ipv6 add address"):
 						for _, a := range args {
 							if v, ok := strings.CutPrefix(a, "address="); ok {
-								addrs["ipv6:"+strings.Split(v, "/")[0]] = true
+								pfx := netip.MustParsePrefix(v)
+								addrs["ipv6:"+pfx.Addr().String()] = pfx.Bits()
 							}
 						}
 					case strings.Contains(cmd, " add route "):
@@ -319,16 +359,6 @@ func TestWindowsBackendIdempotentClearOnPartialApplyFailureAtEveryStep(t *testin
 					}
 					delete(routes, key)
 					return nil, nil
-				case strings.Contains(cmd, " show route "):
-					proto := args[1]
-					var sb strings.Builder
-					sb.WriteString("Publish  Type      Met  Prefix                    Idx  Gateway/Interface Name\r\n")
-					for key := range routes {
-						if pfx, ok := strings.CutPrefix(key, proto+":"); ok {
-							sb.WriteString(fmt.Sprintf("No       Manual    0    %-24s  25   testvpn\r\n", pfx))
-						}
-					}
-					return []byte(sb.String()), nil
 				case strings.Contains(cmd, " delete address "):
 					proto := args[1]
 					var ip string
@@ -340,24 +370,11 @@ func TestWindowsBackendIdempotentClearOnPartialApplyFailureAtEveryStep(t *testin
 						}
 					}
 					key := proto + ":" + ip
-					if !addrs[key] {
+					if _, exists := addrs[key]; !exists {
 						return []byte("Element not found.\r\n"), errors.New("exit status 1")
 					}
 					delete(addrs, key)
 					return nil, nil
-				case strings.Contains(cmd, " show addresses "):
-					proto := args[1]
-					var sb strings.Builder
-					for key := range addrs {
-						if ip, ok := strings.CutPrefix(key, proto+":"); ok {
-							if proto == "ipv4" {
-								sb.WriteString("    IP Address: " + ip + "\r\n")
-							} else {
-								sb.WriteString("Address " + ip + " Parameters\r\n")
-							}
-						}
-					}
-					return []byte(sb.String()), nil
 				default:
 					return nil, fmt.Errorf("unexpected command %s %s", path, cmd)
 				}
@@ -404,22 +421,13 @@ func TestWindowsBackendIdempotentClearOnPartialApplyFailureAtEveryStep(t *testin
 			switch {
 			case strings.Contains(cmd, " delete route "):
 				return []byte("Access is denied.\r\n"), errors.New("exit status 1")
-			case strings.Contains(cmd, " show route "):
-				return []byte("No Manual 0 10.9.0.0/24 25 testvpn\r\n"), nil
+			case strings.Contains(cmd, "Get-NetRoute"):
+				return []byte(`[{"DestinationPrefix":"10.9.0.0/24","InterfaceAlias":"testvpn","InterfaceIndex":25,"AddressFamily":"IPv4"}]`), nil
 			default:
 				return nil, nil
 			}
 		}
-		jPath := filepath.Join(t.TempDir(), "journal")
-		if err := EnsureJournalDir(jPath); err != nil {
-			t.Fatal(err)
-		}
-		journal, err := OpenJournal(jPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer journal.Close()
-		backend, err := newWindowsBackend("testvpn", 1050, false, `C:\Windows\System32\netsh.exe`, "", runner)
+		backend, err := newWindowsBackend("testvpn", 1050, false, `C:\Windows\System32\netsh.exe`, `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, runner)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -438,12 +446,12 @@ func TestWindowsBackendIdempotentClearOnPartialApplyFailureAtEveryStep(t *testin
 	t.Run("failed_show_query_does_not_mask_delete_error", func(t *testing.T) {
 		runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			cmd := strings.Join(args, " ")
-			if strings.Contains(cmd, " delete address ") || strings.Contains(cmd, " show addresses ") {
+			if strings.Contains(cmd, " delete address ") || strings.Contains(cmd, "Get-NetIPAddress") {
 				return []byte("Access is denied.\r\n"), errors.New("exit status 1")
 			}
 			return nil, nil
 		}
-		backend, err := newWindowsBackend("testvpn", 1050, false, `C:\Windows\System32\netsh.exe`, "", runner)
+		backend, err := newWindowsBackend("testvpn", 1050, false, `C:\Windows\System32\netsh.exe`, `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, runner)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -453,7 +461,7 @@ func TestWindowsBackendIdempotentClearOnPartialApplyFailureAtEveryStep(t *testin
 			Addresses: []netip.Prefix{netip.MustParsePrefix("10.49.0.2/24")},
 		}
 		if err := backend.Clear(t.Context(), plan); !errors.Is(err, ErrCleanup) {
-			t.Fatalf("failed show query masked delete error: got %v, want ErrCleanup", err)
+			t.Fatalf("failed address query masked delete error: got %v, want ErrCleanup", err)
 		}
 	})
 }
@@ -760,15 +768,23 @@ func TestWindowsRoutePrecheckUnit(t *testing.T) {
 	})
 
 	t.Run("failed_cleanup_retains_journal_on_windows", func(t *testing.T) {
+		applyFailed := false
 		runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			cmd := strings.Join(args, " ")
 			if strings.Contains(cmd, "Get-NetRoute") {
+				if applyFailed {
+					return []byte("access denied"), errors.New("exit status 1")
+				}
 				return []byte("[]"), nil
 			}
+			if strings.Contains(cmd, "Get-NetIPAddress") {
+				return []byte("access denied"), errors.New("exit status 1")
+			}
 			if strings.Contains(cmd, " add route ") {
+				applyFailed = true
 				return []byte("simulated apply failure"), errors.New("exit status 1")
 			}
-			if strings.Contains(cmd, " delete ") || strings.Contains(cmd, " show ") {
+			if strings.Contains(cmd, " delete ") {
 				return []byte("access denied"), errors.New("exit status 1")
 			}
 			return nil, nil
@@ -856,6 +872,543 @@ func TestWindowsRealActiveRouteQueryParsesCleanly(t *testing.T) {
 	if err := wb.precheck(t.Context(), plan); err != nil {
 		t.Fatalf("real Windows precheck rejected non-overlapping ULA plan: %v", err)
 	}
+}
+
+func TestWindowsRealActiveAddressQueryParsesCleanly(t *testing.T) {
+	b, err := WindowsBackend("testvpn", 1050, false)
+	if err != nil {
+		t.Fatalf("WindowsBackend: %v", err)
+	}
+	wb := b.(windowsBackend)
+	addrs, err := wb.queryActiveAddresses(t.Context())
+	if err != nil {
+		t.Fatalf("real Windows Get-NetIPAddress query failed: %v", err)
+	}
+	if len(addrs) == 0 {
+		t.Fatal("expected at least one active address from real Windows Get-NetIPAddress")
+	}
+	// Verify an unused ULA address on a non-existent test interface is positively absent.
+	if !wb.addressAbsent(t.Context(), netip.MustParsePrefix("fdff:5a7c:91e2:4499::2/128")) {
+		t.Fatal("unused ULA address falsely reported present on real host")
+	}
+}
+
+func TestWindowsCleanupStructuredVerification(t *testing.T) {
+	const (
+		netshPath = `C:\Windows\System32\netsh.exe`
+		psPath    = `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	)
+
+	t.Run("route_absence_verification", func(t *testing.T) {
+		v4Route := netip.MustParsePrefix("10.9.0.0/24")
+		v6Route := netip.MustParsePrefix("fd00:50::/48")
+		cases := []struct {
+			name       string
+			route      netip.Prefix
+			ps         string
+			queryOut   string
+			queryErr   error
+			timeoutCtx bool
+			wantAbsent bool
+		}{
+			{
+				name:       "owned_ipv4_route_exists",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `[{"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"Ethernet","InterfaceIndex":4,"AddressFamily":"IPv4"},{"DestinationPrefix":"10.9.0.0/24","InterfaceAlias":"testvpn","InterfaceIndex":25,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "owned_ipv6_route_exists",
+				route:      v6Route,
+				ps:         psPath,
+				queryOut:   `[{"DestinationPrefix":"fd00:50::/48","InterfaceAlias":"TESTVPN","InterfaceIndex":25,"AddressFamily":"IPv6"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "owned_route_absent_with_foreign_routes_present",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `[{"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"Ethernet","InterfaceIndex":4,"AddressFamily":"IPv4"},{"DestinationPrefix":"10.9.0.0/24","InterfaceAlias":"Ethernet","InterfaceIndex":4,"AddressFamily":"IPv4"}]`,
+				wantAbsent: true,
+			},
+			{
+				name:       "malformed_json",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `[{"DestinationPrefix":`,
+				wantAbsent: false,
+			},
+			{
+				name:       "trailing_data_json",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `[] trailing`,
+				wantAbsent: false,
+			},
+			{
+				name:       "null_json",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `null`,
+				wantAbsent: false,
+			},
+			{
+				name:       "empty_output",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   ``,
+				wantAbsent: false,
+			},
+			{
+				name:       "missing_interface_alias",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `[{"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"","InterfaceIndex":4,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "missing_interface_index",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `[{"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"Ethernet","AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "zero_interface_index",
+				route:      v4Route,
+				ps:         psPath,
+				queryOut:   `[{"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"Ethernet","InterfaceIndex":0,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "query_failure",
+				route:      v4Route,
+				ps:         psPath,
+				queryErr:   errors.New("Get-NetRoute failed"),
+				wantAbsent: false,
+			},
+			{
+				name:       "missing_powershell_path",
+				route:      v4Route,
+				ps:         "",
+				queryOut:   `[]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "query_timeout",
+				route:      v4Route,
+				ps:         psPath,
+				queryErr:   context.DeadlineExceeded,
+				timeoutCtx: true,
+				wantAbsent: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var deleteTargets []string
+				runner := func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+					cmd := strings.Join(args, " ")
+					if strings.Contains(cmd, " delete route ") {
+						deleteTargets = append(deleteTargets, cmd)
+						return []byte("Element not found.\r\n"), errors.New("exit status 1")
+					}
+					if strings.Contains(cmd, " delete address ") {
+						return nil, nil
+					}
+					if strings.Contains(cmd, "Get-NetRoute") {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return []byte(tc.queryOut), tc.queryErr
+					}
+					return nil, fmt.Errorf("unexpected command: %s", cmd)
+				}
+				b, err := newWindowsBackend("testvpn", 1050, false, netshPath, tc.ps, runner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wb := b.(windowsBackend)
+				ctx := t.Context()
+				if tc.timeoutCtx {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+					defer cancel()
+				}
+				if got := wb.routeAbsent(ctx, tc.route); got != tc.wantAbsent {
+					t.Fatalf("routeAbsent(%s) = %t, want %t", tc.route, got, tc.wantAbsent)
+				}
+				plan := Plan{
+					Link:      "testvpn",
+					Table:     1050,
+					Addresses: []netip.Prefix{netip.MustParsePrefix("10.49.0.2/24")},
+					Routes:    []netip.Prefix{tc.route},
+				}
+				clearErr := wb.Clear(ctx, plan)
+				if tc.wantAbsent && clearErr != nil {
+					t.Fatalf("Clear with verified absent route = %v, want nil", clearErr)
+				}
+				if !tc.wantAbsent && !errors.Is(clearErr, ErrCleanup) {
+					t.Fatalf("Clear without proven route absence = %v, want ErrCleanup", clearErr)
+				}
+				for _, del := range deleteTargets {
+					if !strings.Contains(del, "interface=testvpn") {
+						t.Fatalf("foreign interface targeted for route delete: %s", del)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("address_absence_verification", func(t *testing.T) {
+		v4Addr := netip.MustParsePrefix("10.49.0.2/24")
+		v6Addr := netip.MustParsePrefix("fd00:49::2/64")
+		cases := []struct {
+			name       string
+			addr       netip.Prefix
+			ps         string
+			queryOut   string
+			queryErr   error
+			timeoutCtx bool
+			wantAbsent bool
+		}{
+			{
+				name:       "owned_ipv4_address_exists",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"127.0.0.1","PrefixLength":8,"InterfaceAlias":"Loopback Pseudo-Interface 1","InterfaceIndex":1,"AddressFamily":"IPv4"},{"IPAddress":"10.49.0.2","PrefixLength":24,"InterfaceAlias":"testvpn","InterfaceIndex":25,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "owned_ipv6_address_exists",
+				addr:       v6Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"fe80::1%5","PrefixLength":64,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv6"},{"IPAddress":"fd00:49::2","PrefixLength":64,"InterfaceAlias":"TESTVPN","InterfaceIndex":25,"AddressFamily":"IPv6"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "owned_address_absent",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"fe80::1%5","PrefixLength":64,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv6"},{"IPAddress":"192.168.1.10","PrefixLength":24,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv4"}]`,
+				wantAbsent: true,
+			},
+			{
+				name:       "wrong_interface_same_ip_is_absent_on_owned_interface",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"10.49.0.2","PrefixLength":24,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv4"}]`,
+				wantAbsent: true,
+			},
+			{
+				name:       "malformed_json",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":`,
+				wantAbsent: false,
+			},
+			{
+				name:       "trailing_data_json",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[] garbage`,
+				wantAbsent: false,
+			},
+			{
+				name:       "null_json",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `null`,
+				wantAbsent: false,
+			},
+			{
+				name:       "empty_output",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   ``,
+				wantAbsent: false,
+			},
+			{
+				name:       "missing_ip_address",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"","PrefixLength":24,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "invalid_ip_address",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"not-an-ip","PrefixLength":24,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "missing_prefix_length",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"192.168.1.10","InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "out_of_range_prefix_length",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"192.168.1.10","PrefixLength":33,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "missing_interface_alias",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"192.168.1.10","PrefixLength":24,"InterfaceAlias":"","InterfaceIndex":5,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "zero_interface_index",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"192.168.1.10","PrefixLength":24,"InterfaceAlias":"Ethernet","InterfaceIndex":0,"AddressFamily":"IPv4"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "mismatched_address_family",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"192.168.1.10","PrefixLength":24,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv6"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "mismatched_ipv6_zone",
+				addr:       v6Addr,
+				ps:         psPath,
+				queryOut:   `[{"IPAddress":"fe80::1%99","PrefixLength":64,"InterfaceAlias":"Ethernet","InterfaceIndex":5,"AddressFamily":"IPv6"}]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "query_failure",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryErr:   errors.New("Get-NetIPAddress failed"),
+				wantAbsent: false,
+			},
+			{
+				name:       "missing_powershell_path",
+				addr:       v4Addr,
+				ps:         "",
+				queryOut:   `[]`,
+				wantAbsent: false,
+			},
+			{
+				name:       "query_timeout",
+				addr:       v4Addr,
+				ps:         psPath,
+				queryErr:   context.DeadlineExceeded,
+				timeoutCtx: true,
+				wantAbsent: false,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var deleteTargets []string
+				runner := func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+					cmd := strings.Join(args, " ")
+					if strings.Contains(cmd, " delete address ") {
+						deleteTargets = append(deleteTargets, cmd)
+						return []byte("Element not found.\r\n"), errors.New("exit status 1")
+					}
+					if strings.Contains(cmd, "Get-NetIPAddress") {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						return []byte(tc.queryOut), tc.queryErr
+					}
+					return nil, fmt.Errorf("unexpected command: %s", cmd)
+				}
+				b, err := newWindowsBackend("testvpn", 1050, false, netshPath, tc.ps, runner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wb := b.(windowsBackend)
+				ctx := t.Context()
+				if tc.timeoutCtx {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+					defer cancel()
+				}
+				if got := wb.addressAbsent(ctx, tc.addr); got != tc.wantAbsent {
+					t.Fatalf("addressAbsent(%s) = %t, want %t", tc.addr, got, tc.wantAbsent)
+				}
+				plan := Plan{Link: "testvpn", Table: 1050, Addresses: []netip.Prefix{tc.addr}}
+				clearErr := wb.Clear(ctx, plan)
+				if tc.wantAbsent && clearErr != nil {
+					t.Fatalf("Clear with verified absent address = %v, want nil", clearErr)
+				}
+				if !tc.wantAbsent && !errors.Is(clearErr, ErrCleanup) {
+					t.Fatalf("Clear without proven address absence = %v, want ErrCleanup", clearErr)
+				}
+				for _, del := range deleteTargets {
+					if !strings.Contains(del, "testvpn") {
+						t.Fatalf("foreign interface targeted for address delete: %s", del)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("transactional_cleanup_journal_retention_and_recovery", func(t *testing.T) {
+		pol := Policy{
+			Link:              "testvpn",
+			Table:             1050,
+			AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.49.0.0/24")},
+			RouteAllow:        []netip.Prefix{netip.MustParsePrefix("10.9.0.0/16")},
+			ManagePolicyRules: true,
+		}
+		cfg := tunnel.Configuration{
+			Topology:    tunnel.TopologySubnet,
+			IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+		}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.9.0.0/24")}}, tunnel.DNSConfig{})
+		gen := client.TunnelGeneration{Number: 1, Control: client.ControlInfo{Tunnel: cfg}}
+
+		foreignRouteJSON := `[{"DestinationPrefix":"0.0.0.0/0","InterfaceAlias":"Ethernet","InterfaceIndex":4,"AddressFamily":"IPv4"},{"DestinationPrefix":"192.168.50.0/24","InterfaceAlias":"Ethernet","InterfaceIndex":4,"AddressFamily":"IPv4"}]`
+		foreignAddrJSON := `[{"IPAddress":"192.168.50.10","PrefixLength":24,"InterfaceAlias":"Ethernet","InterfaceIndex":4,"AddressFamily":"IPv4"}]`
+
+		// 1. Failed delete + positively verified absence => idempotent cleanup removes journal, foreign untouched.
+		t.Run("failed_delete_with_verified_absence_clears_journal", func(t *testing.T) {
+			var deleteCmds []string
+			runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+				cmd := strings.Join(args, " ")
+				switch {
+				case strings.Contains(cmd, "Get-NetRoute"):
+					return []byte(foreignRouteJSON), nil
+				case strings.Contains(cmd, "Get-NetIPAddress"):
+					return []byte(foreignAddrJSON), nil
+				case strings.Contains(cmd, " delete "):
+					deleteCmds = append(deleteCmds, cmd)
+					return []byte("Element not found."), errors.New("exit status 1")
+				default:
+					return nil, nil
+				}
+			}
+			jDir := filepath.Join(t.TempDir(), "j-idempotent")
+			if err := EnsureJournalDir(jDir); err != nil {
+				t.Fatal(err)
+			}
+			j, err := OpenJournal(jDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer j.Close()
+			b, err := newWindowsBackend("testvpn", 1050, false, netshPath, psPath, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctrl, err := New(pol, b, j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rb, err := ctrl.Configure(t.Context(), gen)
+			if err != nil || rb == nil {
+				t.Fatalf("Configure = (%v, %v)", rb != nil, err)
+			}
+			rb()
+			if ctrl.CleanupError() != nil {
+				t.Fatalf("CleanupError = %v, want nil on positively verified absence", ctrl.CleanupError())
+			}
+			if pending, err := j.Load(); err != nil || pending != nil {
+				t.Fatalf("journal not deleted after verified absent cleanup: pending=%+v err=%v", pending, err)
+			}
+			for _, cmd := range deleteCmds {
+				if strings.Contains(cmd, "Ethernet") || strings.Contains(cmd, "192.168.50") {
+					t.Fatalf("foreign resource targeted by delete: %s", cmd)
+				}
+			}
+		})
+
+		// 2. Failed delete + malformed query OR query failure => ErrCleanup retains journal; subsequent recovery removes journal.
+		for _, mode := range []string{"malformed_query", "query_failure"} {
+			t.Run("failed_delete_"+mode+"_retains_journal_until_recovery", func(t *testing.T) {
+				phase := "apply"
+				var deleteCmds []string
+				runner := func(_ context.Context, _ string, args ...string) ([]byte, error) {
+					cmd := strings.Join(args, " ")
+					switch {
+					case strings.Contains(cmd, "Get-NetRoute"):
+						if phase == "apply" || phase == "recover" {
+							return []byte(foreignRouteJSON), nil
+						}
+						if mode == "malformed_query" {
+							return []byte(`[{"DestinationPrefix":`), nil
+						}
+						return nil, errors.New("PowerShell Get-NetRoute failure")
+					case strings.Contains(cmd, "Get-NetIPAddress"):
+						if phase == "recover" {
+							return []byte(foreignAddrJSON), nil
+						}
+						if mode == "malformed_query" {
+							return []byte(`not-json`), nil
+						}
+						return nil, errors.New("PowerShell Get-NetIPAddress failure")
+					case strings.Contains(cmd, " delete "):
+						deleteCmds = append(deleteCmds, cmd)
+						if phase == "recover" {
+							return nil, nil
+						}
+						return []byte("Access is denied."), errors.New("exit status 1")
+					default:
+						return nil, nil
+					}
+				}
+				jDir := filepath.Join(t.TempDir(), "j-"+mode)
+				if err := EnsureJournalDir(jDir); err != nil {
+					t.Fatal(err)
+				}
+				j, err := OpenJournal(jDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer j.Close()
+				b, err := newWindowsBackend("testvpn", 1050, false, netshPath, psPath, runner)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctrl, err := New(pol, b, j)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rb, err := ctrl.Configure(t.Context(), gen)
+				if err != nil || rb == nil {
+					t.Fatalf("Configure = (%v, %v)", rb != nil, err)
+				}
+
+				// Trigger cleanup failure with unverified absence -> ErrCleanup + retained journal.
+				phase = "fail_clear"
+				rb()
+				if !errors.Is(ctrl.CleanupError(), ErrCleanup) {
+					t.Fatalf("CleanupError(%s) = %v, want ErrCleanup", mode, ctrl.CleanupError())
+				}
+				if pending, err := j.Load(); err != nil || pending == nil {
+					t.Fatalf("journal was NOT retained after %s ErrCleanup: pending=%+v err=%v", mode, pending, err)
+				}
+
+				// Subsequent recovery succeeds and removes durable journal.
+				phase = "recover"
+				if err := ctrl.Recover(t.Context()); err != nil {
+					t.Fatalf("Recover after %s = %v, want nil", mode, err)
+				}
+				if pending, err := j.Load(); err != nil || pending != nil {
+					t.Fatalf("journal not removed after successful recovery: pending=%+v err=%v", pending, err)
+				}
+				for _, cmd := range deleteCmds {
+					if strings.Contains(cmd, "Ethernet") || strings.Contains(cmd, "192.168.50") {
+						t.Fatalf("foreign resource targeted by delete: %s", cmd)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestWindowsForeignRouteConflictElevated(t *testing.T) {
