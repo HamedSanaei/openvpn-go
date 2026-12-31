@@ -3,7 +3,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -27,17 +29,104 @@ func platformRoleSupport() map[string]string {
 	}
 }
 
-var (
-	windowsSystemDirFn                = windows.GetSystemDirectory
-	checkWindowsPowerShellRouteCmdlet = probeWindowsPowerShellRouteCmdlet
+const (
+	windowsPowerShellRouteProbeScript = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
+		"Import-Module NetTCPIP -ErrorAction Stop; " +
+		"$null = @(Get-NetRoute -PolicyStore ActiveStore -ErrorAction Stop | Select-Object -First 1)"
+	windowsPowerShellProbeOutputLimit = 4096
 )
 
+var (
+	windowsSystemDirFn                = windows.GetSystemDirectory
+	windowsPowerShellProbeTimeout     = 15 * time.Second
+	runWindowsPowerShellProbe         = defaultRunWindowsPowerShellProbe
+	checkWindowsPowerShellRouteCmdlet = probeWindowsPowerShellRouteCmdlet
+
+	errWindowsPowerShellProbeTimeout        = errors.New("PowerShell route probe timed out")
+	errWindowsPowerShellNetTCPIPUnavailable = errors.New("NetTCPIP Get-NetRoute cmdlet unavailable")
+)
+
+type boundedProbeBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedProbeBuffer) Write(p []byte) (int, error) {
+	if rem := b.limit - b.buf.Len(); rem > 0 {
+		if len(p) <= rem {
+			_, _ = b.buf.Write(p)
+		} else {
+			_, _ = b.buf.Write(p[:rem])
+			b.truncated = true
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedProbeBuffer) Bytes() []byte {
+	out := b.buf.Bytes()
+	if b.truncated {
+		out = append(append([]byte(nil), out...), []byte("...[truncated]")...)
+	}
+	return out
+}
+
+func defaultRunWindowsPowerShellProbe(ctx context.Context, psPath string, args ...string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, psPath, args...)
+	out := &boundedProbeBuffer{limit: windowsPowerShellProbeOutputLimit}
+	cmd.Stdout = out
+	cmd.Stderr = out
+	err := cmd.Run()
+	return out.Bytes(), err
+}
+
+func summarizeProbeOutput(raw []byte) string {
+	s := strings.Join(strings.Fields(strings.TrimSpace(string(raw))), " ")
+	const maxSummary = 240
+	if len(s) > maxSummary {
+		return s[:maxSummary] + "..."
+	}
+	return s
+}
+
+func isNetTCPIPModuleMissingOutput(summary string) bool {
+	lower := strings.ToLower(summary)
+	if strings.Contains(lower, "commandnotfoundexception") ||
+		strings.Contains(lower, "is not recognized as the name of a cmdlet") ||
+		strings.Contains(lower, "the specified module 'nettcpip' was not loaded") ||
+		strings.Contains(lower, "no valid module file was found") {
+		return true
+	}
+	if strings.Contains(lower, "nettcpip") &&
+		(strings.Contains(lower, "not found") || strings.Contains(lower, "not loaded") || strings.Contains(lower, "unavailable")) {
+		return true
+	}
+	return false
+}
+
 func probeWindowsPowerShellRouteCmdlet(psPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	timeout := windowsPowerShellProbeTimeout
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, psPath, "-NoProfile", "-NonInteractive", "-Command",
-		"$ErrorActionPreference='Stop'; $null = Get-Command -Name Get-NetRoute -Module NetTCPIP -ErrorAction Stop")
-	return cmd.Run()
+	out, err := runWindowsPowerShellProbe(ctx, psPath, "-NoProfile", "-NonInteractive", "-Command", windowsPowerShellRouteProbeScript)
+	if err == nil {
+		return nil
+	}
+	summary := summarizeProbeOutput(out)
+	suffix := ""
+	if summary != "" {
+		suffix = ": " + summary
+	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w after %s%s", errWindowsPowerShellProbeTimeout, timeout, suffix)
+	}
+	if isNetTCPIPModuleMissingOutput(summary) {
+		return fmt.Errorf("%w%s", errWindowsPowerShellNetTCPIPUnavailable, suffix)
+	}
+	return fmt.Errorf("PowerShell Get-NetRoute execution failed (%w)%s", err, suffix)
 }
 
 func checkWindowsPowerShellRouting(sysDir string) doctorCheck {
@@ -50,16 +139,25 @@ func checkWindowsPowerShellRouting(sysDir string) doctorCheck {
 		}
 	}
 	if err := checkWindowsPowerShellRouteCmdlet(psPath); err != nil {
+		var reason string
+		switch {
+		case errors.Is(err, errWindowsPowerShellProbeTimeout), errors.Is(err, context.DeadlineExceeded):
+			reason = fmt.Sprintf("PowerShell NetTCPIP Get-NetRoute probe via %s timed out (%v)", psPath, err)
+		case errors.Is(err, errWindowsPowerShellNetTCPIPUnavailable):
+			reason = fmt.Sprintf("NetTCPIP Get-NetRoute unavailable via %s (%v)", psPath, err)
+		default:
+			reason = fmt.Sprintf("PowerShell Get-NetRoute probe failed via %s (%v)", psPath, err)
+		}
 		return doctorCheck{
 			Name:   "powershell_routing",
 			Status: "warn",
-			Detail: "NetTCPIP Get-NetRoute cmdlet unavailable via " + psPath + "; required for managed Windows route prechecks (manual TUN mode remains available)",
+			Detail: reason + "; required for managed Windows route prechecks (manual TUN mode remains available)",
 		}
 	}
 	return doctorCheck{
 		Name:   "powershell_routing",
 		Status: "ok",
-		Detail: psPath + " (NetTCPIP Get-NetRoute available)",
+		Detail: psPath + " (NetTCPIP Get-NetRoute ActiveStore query available)",
 	}
 }
 

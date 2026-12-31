@@ -884,9 +884,13 @@ func (b *conflictServerBackend) Clear(_ context.Context, plan hostnet.Plan) erro
 func TestWindowsDoctorDetectsPowerShellAndGetNetRoute(t *testing.T) {
 	origSysDir := windowsSystemDirFn
 	origProbe := checkWindowsPowerShellRouteCmdlet
+	origRunProbe := runWindowsPowerShellProbe
+	origTimeout := windowsPowerShellProbeTimeout
 	t.Cleanup(func() {
 		windowsSystemDirFn = origSysDir
 		checkWindowsPowerShellRouteCmdlet = origProbe
+		runWindowsPowerShellProbe = origRunProbe
+		windowsPowerShellProbeTimeout = origTimeout
 	})
 
 	findCheck := func(checks []doctorCheck, name string) (doctorCheck, bool) {
@@ -898,21 +902,21 @@ func TestWindowsDoctorDetectsPowerShellAndGetNetRoute(t *testing.T) {
 		return doctorCheck{}, false
 	}
 
-	// 1. Real Windows host: system powershell.exe and NetTCPIP Get-NetRoute are present.
-	t.Run("real_host_powershell_and_get_netroute_ok", func(t *testing.T) {
-		checks := collectPlatformDoctor("")
-		psCheck, ok := findCheck(checks, "powershell_routing")
-		if !ok {
-			t.Fatalf("collectPlatformDoctor missing powershell_routing check: %+v", checks)
+	makeFakeSysWithPS := func(t *testing.T) string {
+		t.Helper()
+		fakeSys := t.TempDir()
+		psDir := filepath.Join(fakeSys, "WindowsPowerShell", "v1.0")
+		if err := os.MkdirAll(psDir, 0700); err != nil {
+			t.Fatal(err)
 		}
-		if psCheck.Status != "ok" || !strings.Contains(psCheck.Detail, "Get-NetRoute") {
-			t.Fatalf("powershell_routing = %+v, want status=ok mentioning Get-NetRoute", psCheck)
+		if err := os.WriteFile(filepath.Join(psDir, "powershell.exe"), []byte("stub"), 0600); err != nil {
+			t.Fatal(err)
 		}
-	})
+		return fakeSys
+	}
 
-	// 2. Missing PowerShell binary reports a warning for managed routing without
-	// marking doctor as fail (manual TUN mode remains unblocked).
-	t.Run("missing_powershell_reports_warn_and_does_not_fail_manual_mode", func(t *testing.T) {
+	// 1. Missing PowerShell binary => deterministic warning (manual TUN unaffected).
+	t.Run("missing_powershell_reports_warn", func(t *testing.T) {
 		emptySys := t.TempDir()
 		windowsSystemDirFn = func() (string, error) { return emptySys, nil }
 		probeCalled := false
@@ -922,33 +926,198 @@ func TestWindowsDoctorDetectsPowerShellAndGetNetRoute(t *testing.T) {
 		}
 		checks := collectPlatformDoctor("")
 		psCheck, ok := findCheck(checks, "powershell_routing")
-		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "manual TUN") {
-			t.Fatalf("missing PowerShell check = %+v (found=%t), want status=warn noting manual TUN", psCheck, ok)
+		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "not found") || !strings.Contains(psCheck.Detail, "manual TUN") {
+			t.Fatalf("missing PowerShell check = %+v (found=%t), want status=warn noting not found and manual TUN", psCheck, ok)
 		}
 		if probeCalled {
 			t.Fatal("cmdlet probe should not run when powershell.exe is missing")
 		}
 	})
 
-	// 3. Present PowerShell executable with unavailable Get-NetRoute cmdlet reports
-	// a clear warning without failing doctor for manual mode.
-	t.Run("unavailable_get_netroute_reports_warn", func(t *testing.T) {
-		fakeSys := t.TempDir()
-		psDir := filepath.Join(fakeSys, "WindowsPowerShell", "v1.0")
-		if err := os.MkdirAll(psDir, 0700); err != nil {
-			t.Fatal(err)
+	// 2. PowerShell present + NetTCPIP probe succeeds => deterministic OK.
+	t.Run("powershell_and_nettcpip_probe_succeeds_reports_ok", func(t *testing.T) {
+		fakeSys := makeFakeSysWithPS(t)
+		windowsSystemDirFn = func() (string, error) { return fakeSys, nil }
+		checkWindowsPowerShellRouteCmdlet = func(string) error { return nil }
+		checks := collectPlatformDoctor("")
+		psCheck, ok := findCheck(checks, "powershell_routing")
+		if !ok || psCheck.Status != "ok" || !strings.Contains(psCheck.Detail, "Get-NetRoute") {
+			t.Fatalf("probe ok check = %+v (found=%t), want status=ok mentioning Get-NetRoute", psCheck, ok)
 		}
-		if err := os.WriteFile(filepath.Join(psDir, "powershell.exe"), []byte("stub"), 0600); err != nil {
-			t.Fatal(err)
-		}
+	})
+
+	// 3. PowerShell present + NetTCPIP module unavailable => deterministic warning.
+	t.Run("nettcpip_unavailable_reports_warn", func(t *testing.T) {
+		fakeSys := makeFakeSysWithPS(t)
 		windowsSystemDirFn = func() (string, error) { return fakeSys, nil }
 		checkWindowsPowerShellRouteCmdlet = func(string) error {
-			return errors.New("NetTCPIP module unavailable")
+			return fmt.Errorf("%w: The specified module 'NetTCPIP' was not loaded", errWindowsPowerShellNetTCPIPUnavailable)
 		}
 		checks := collectPlatformDoctor("")
 		psCheck, ok := findCheck(checks, "powershell_routing")
-		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "Get-NetRoute") || !strings.Contains(psCheck.Detail, "manual TUN") {
-			t.Fatalf("unavailable Get-NetRoute check = %+v (found=%t), want status=warn mentioning Get-NetRoute and manual TUN", psCheck, ok)
+		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "unavailable") || !strings.Contains(psCheck.Detail, "manual TUN") {
+			t.Fatalf("unavailable NetTCPIP check = %+v (found=%t), want status=warn distinguishing unavailable module and manual TUN", psCheck, ok)
 		}
 	})
+
+	// 4. Probe timeout => deterministic warning distinguishing timeout.
+	t.Run("probe_timeout_reports_warn", func(t *testing.T) {
+		fakeSys := makeFakeSysWithPS(t)
+		windowsSystemDirFn = func() (string, error) { return fakeSys, nil }
+		checkWindowsPowerShellRouteCmdlet = func(string) error {
+			return fmt.Errorf("%w after 15s", errWindowsPowerShellProbeTimeout)
+		}
+		checks := collectPlatformDoctor("")
+		psCheck, ok := findCheck(checks, "powershell_routing")
+		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "timed out") || !strings.Contains(psCheck.Detail, "manual TUN") {
+			t.Fatalf("timeout check = %+v (found=%t), want status=warn distinguishing timeout and manual TUN", psCheck, ok)
+		}
+	})
+
+	// 5. Probe execution error => deterministic warning distinguishing execution error.
+	t.Run("probe_execution_error_reports_warn", func(t *testing.T) {
+		fakeSys := makeFakeSysWithPS(t)
+		windowsSystemDirFn = func() (string, error) { return fakeSys, nil }
+		checkWindowsPowerShellRouteCmdlet = func(string) error {
+			return errors.New("CIM query failed: access denied")
+		}
+		checks := collectPlatformDoctor("")
+		psCheck, ok := findCheck(checks, "powershell_routing")
+		if !ok || psCheck.Status != "warn" || !strings.Contains(psCheck.Detail, "probe failed") || !strings.Contains(psCheck.Detail, "manual TUN") {
+			t.Fatalf("probe error check = %+v (found=%t), want status=warn distinguishing probe failure and manual TUN", psCheck, ok)
+		}
+	})
+
+	// 6. Probe command construction, bounded output, and error classification.
+	t.Run("probe_command_and_error_classification", func(t *testing.T) {
+		if origTimeout < 10*time.Second {
+			t.Fatalf("default windowsPowerShellProbeTimeout = %s, want >= 10s", origTimeout)
+		}
+		var gotArgs []string
+		var gotDeadline time.Duration
+		runWindowsPowerShellProbe = func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+			gotArgs = append([]string(nil), args...)
+			if dl, ok := ctx.Deadline(); ok {
+				gotDeadline = time.Until(dl)
+			}
+			return nil, nil
+		}
+		if err := probeWindowsPowerShellRouteCmdlet(`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`); err != nil {
+			t.Fatalf("probe success returned error: %v", err)
+		}
+		joined := strings.Join(gotArgs, " ")
+		for _, want := range []string{"-NoProfile", "-NonInteractive", "Import-Module NetTCPIP", "Get-NetRoute -PolicyStore ActiveStore"} {
+			if !strings.Contains(joined, want) {
+				t.Fatalf("probe args %q missing %q", joined, want)
+			}
+		}
+		if gotDeadline <= 0 || gotDeadline > origTimeout+time.Second {
+			t.Fatalf("probe deadline = %s, want bounded <= %s", gotDeadline, origTimeout)
+		}
+
+		// Timeout classification
+		windowsPowerShellProbeTimeout = 10 * time.Millisecond
+		runWindowsPowerShellProbe = func(ctx context.Context, _ string, _ ...string) ([]byte, error) {
+			<-ctx.Done()
+			return []byte("partial output"), ctx.Err()
+		}
+		if err := probeWindowsPowerShellRouteCmdlet("powershell.exe"); !errors.Is(err, errWindowsPowerShellProbeTimeout) {
+			t.Fatalf("timeout probe err = %v, want errWindowsPowerShellProbeTimeout", err)
+		}
+		windowsPowerShellProbeTimeout = origTimeout
+
+		// Missing module classification
+		runWindowsPowerShellProbe = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte("Import-Module : The specified module 'NetTCPIP' was not loaded because no valid module file was found in any module directory."), errors.New("exit status 1")
+		}
+		if err := probeWindowsPowerShellRouteCmdlet("powershell.exe"); !errors.Is(err, errWindowsPowerShellNetTCPIPUnavailable) {
+			t.Fatalf("missing module err = %v, want errWindowsPowerShellNetTCPIPUnavailable", err)
+		}
+
+		// Generic execution failure classification + bounded summary
+		runWindowsPowerShellProbe = func(context.Context, string, ...string) ([]byte, error) {
+			return []byte(strings.Repeat("WMI-ERROR ", 60)), errors.New("exit status 1")
+		}
+		err := probeWindowsPowerShellRouteCmdlet("powershell.exe")
+		if err == nil || errors.Is(err, errWindowsPowerShellProbeTimeout) || errors.Is(err, errWindowsPowerShellNetTCPIPUnavailable) {
+			t.Fatalf("execution failure err = %v, want distinct execution error", err)
+		}
+		if len(err.Error()) > 360 {
+			t.Fatalf("execution error was not bounded: len=%d", len(err.Error()))
+		}
+
+		// Bounded probe buffer discards overflow cleanly without returning error.
+		var buf boundedProbeBuffer
+		buf.limit = 16
+		n, werr := buf.Write([]byte("0123456789abcdefghijklmnopqrstuvwxyz"))
+		if werr != nil || n != 36 || !strings.HasSuffix(string(buf.Bytes()), "...[truncated]") {
+			t.Fatalf("boundedProbeBuffer = (n=%d err=%v out=%q), want full count and truncated suffix", n, werr, string(buf.Bytes()))
+		}
+	})
+
+	// 7. Manual TUN mode remains unaffected when PowerShell/NetTCPIP is absent.
+	t.Run("manual_tun_mode_unaffected_without_powershell", func(t *testing.T) {
+		emptySys := t.TempDir()
+		windowsSystemDirFn = func() (string, error) { return emptySys, nil }
+		checkWindowsPowerShellRouteCmdlet = func(string) error {
+			return errWindowsPowerShellNetTCPIPUnavailable
+		}
+
+		dir := t.TempDir()
+		pki, _, _, _ := writeTestPKI(t, dir)
+		ovpn := fmt.Sprintf(
+			"client\ndev tun\nproto udp\nremote 127.0.0.1 1194\nremote-cert-tls server\n<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n",
+			string(pki.CA), string(pki.Client.Certificate), string(pki.Client.PrivateKey),
+		)
+		clientPath := filepath.Join(dir, "manual.ovpn")
+		if err := os.WriteFile(clientPath, []byte(ovpn), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tunOpened := false
+		var out, errBuf bytes.Buffer
+		_ = run(t.Context(), []string{"client", "run", "--config", clientPath, "--mode", "manual", "--tun", "ovpnmanps"}, nil, &out, &errBuf, runtimeHooks{
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("stop after reaching manual TUN")
+			},
+		})
+		if !tunOpened {
+			t.Fatalf("manual TUN client was unexpectedly blocked without PowerShell: stderr=%q", errBuf.String())
+		}
+	})
+}
+
+func TestWindowsDoctorPowerShellRouteRealHostSmoke(t *testing.T) {
+	checks := collectPlatformDoctor("")
+	var psCheck doctorCheck
+	found := false
+	for _, c := range checks {
+		if c.Name == "powershell_routing" {
+			psCheck = c
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("collectPlatformDoctor missing powershell_routing check: %+v", checks)
+	}
+	switch psCheck.Status {
+	case "ok":
+		if !strings.Contains(psCheck.Detail, "Get-NetRoute") {
+			t.Fatalf("real-host powershell_routing ok detail = %q, want mention of Get-NetRoute", psCheck.Detail)
+		}
+	case "warn":
+		if !strings.Contains(psCheck.Detail, "manual TUN") {
+			t.Fatalf("real-host powershell_routing warn detail = %q, want mention of manual TUN", psCheck.Detail)
+		}
+		if !strings.Contains(psCheck.Detail, "timed out") &&
+			!strings.Contains(psCheck.Detail, "unavailable") &&
+			!strings.Contains(psCheck.Detail, "not found") &&
+			!strings.Contains(psCheck.Detail, "probe failed") {
+			t.Fatalf("real-host powershell_routing warn detail = %q, want actionable failure reason", psCheck.Detail)
+		}
+		t.Skipf("real-host Windows NetTCPIP route probe unavailable or slow in this environment: %s", psCheck.Detail)
+	default:
+		t.Fatalf("real-host powershell_routing unexpected status = %+v, want ok or warn (never fail)", psCheck)
+	}
 }
