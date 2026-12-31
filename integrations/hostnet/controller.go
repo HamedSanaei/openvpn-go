@@ -175,6 +175,13 @@ func (c *Controller) Configure(ctx context.Context, gen client.TunnelGeneration)
 	if err != nil {
 		return nil, err
 	}
+	if connChecker, ok := c.backend.(interface {
+		createsConnectedAddressRoutes() bool
+	}); ok && connChecker.createsConnectedAddressRoutes() {
+		if !c.policy.authorizesConnectedAddressRoutes(plan, endpointAddr, endpointHost) {
+			return nil, ErrPolicy
+		}
+	}
 	if prechecker, ok := c.backend.(interface {
 		precheck(context.Context, Plan) error
 	}); ok {
@@ -502,6 +509,30 @@ func (p Policy) authorizes(plan Plan) bool {
 	}
 	for _, domain := range plan.DNSDomains {
 		if !slices.Contains(p.DNSDomains, domain) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p Policy) authorizesConnectedAddressRoutes(plan Plan, endpointAddr netip.Addr, endpointHost string) bool {
+	excluded := p.ExcludeEndpoints
+	if endpointAddr.IsValid() && !slices.Contains(excluded, endpointAddr) {
+		excluded = append(slices.Clone(excluded), endpointAddr)
+	}
+	// Backends without noprefixroute (e.g. Windows netsh add address) install an
+	// on-link connected subnet route for every assigned address prefix. Fail
+	// closed if an active hostname endpoint is unidentified or if any connected
+	// subnet route is a /0 prefix or would capture an excluded transport peer.
+	if p.ManagePolicyRules && len(plan.Addresses) > 0 && endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
+		return false
+	}
+	for _, addr := range plan.Addresses {
+		if !addr.IsValid() || addr.Bits() == 0 || addr.Addr().Is4In6() {
+			return false
+		}
+		subnet := addr.Masked()
+		if !allowedPrefix(p.AddressAllow, addr) || routeCapturesAny(subnet, excluded) {
 			return false
 		}
 	}

@@ -5,16 +5,24 @@ package hostnet
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"golang.org/x/sys/windows"
 )
+
+const windowsActiveRoutesScript = "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; " +
+	"$routes = @(Get-NetRoute -PolicyStore ActiveStore | ForEach-Object { " +
+	"[pscustomobject]@{ DestinationPrefix=[string]$_.DestinationPrefix; InterfaceAlias=[string]$_.InterfaceAlias; InterfaceIndex=[int]$_.InterfaceIndex; AddressFamily=[string]$_.AddressFamily } " +
+	"}); ConvertTo-Json -Compress -Depth 3 -InputObject $routes"
 
 type commandRunner func(ctx context.Context, path string, args ...string) ([]byte, error)
 
@@ -79,7 +87,16 @@ func (b windowsBackend) acceptsPolicy(policy Policy) bool {
 		(b.dns || len(policy.DNSServers) == 0 && len(policy.DNSDomains) == 0)
 }
 
+func (b windowsBackend) createsConnectedAddressRoutes() bool {
+	return true
+}
+
 func (b windowsBackend) authorized(plan Plan) bool {
+	for _, addr := range plan.Addresses {
+		if !addr.IsValid() || addr.Bits() == 0 {
+			return false
+		}
+	}
 	pol := Policy{
 		Link:              b.link,
 		Table:             b.table,
@@ -97,6 +114,128 @@ func (b windowsBackend) authorized(plan Plan) bool {
 	}
 	return (b.dns || len(plan.DNSServers) == 0) &&
 		pol.authorizes(plan) && validWindowsDNS(plan)
+}
+
+type windowsNetRouteJSON struct {
+	DestinationPrefix string `json:"DestinationPrefix"`
+	InterfaceAlias    string `json:"InterfaceAlias"`
+	InterfaceIndex    *int   `json:"InterfaceIndex"`
+	AddressFamily     string `json:"AddressFamily"`
+}
+
+type windowsActiveRoute struct {
+	Prefix         netip.Prefix
+	InterfaceAlias string
+	InterfaceIndex int
+}
+
+// windowsProposedPrefixes returns every prefix that windowsBackend.Apply will
+// place into the host active routing table: both explicit plan.Routes and the
+// connected subnet routes automatically created by Windows netsh add address
+// (Windows has no Linux noprefixroute equivalent).
+func windowsProposedPrefixes(plan Plan) []netip.Prefix {
+	proposed := make([]netip.Prefix, 0, len(plan.Addresses)+len(plan.Routes))
+	for _, addr := range plan.Addresses {
+		if addr.IsValid() {
+			masked := addr.Masked()
+			if !slices.Contains(proposed, masked) {
+				proposed = append(proposed, masked)
+			}
+		}
+	}
+	for _, route := range plan.Routes {
+		if route.IsValid() {
+			masked := route.Masked()
+			if !slices.Contains(proposed, masked) {
+				proposed = append(proposed, masked)
+			}
+		}
+	}
+	return proposed
+}
+
+// existingConflictsWithProposed reports whether existing has the same prefix or
+// a more-specific overlapping prefix that would win or compete under Windows
+// longest-prefix route selection. Strictly less-specific routes (including
+// 0.0.0.0/0 and ::/0 default routes) and disjoint prefixes are allowed.
+func existingConflictsWithProposed(existing, proposed netip.Prefix) bool {
+	if existing.Addr().Is4() != proposed.Addr().Is4() {
+		return false
+	}
+	return existing.Bits() >= proposed.Bits() && proposed.Contains(existing.Addr())
+}
+
+func parseWindowsRoutes(raw []byte) ([]windowsActiveRoute, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty Windows route query output")
+	}
+	var entries []windowsNetRouteJSON
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&entries); err != nil || entries == nil {
+		return nil, errors.New("malformed Windows route query JSON")
+	}
+	if err := dec.Decode(new(any)); err != io.EOF {
+		return nil, errors.New("trailing data in Windows route query JSON")
+	}
+	routes := make([]windowsActiveRoute, 0, len(entries))
+	for _, entry := range entries {
+		prefixRaw := strings.TrimSpace(entry.DestinationPrefix)
+		alias := strings.TrimSpace(entry.InterfaceAlias)
+		if prefixRaw == "" || alias == "" || entry.InterfaceIndex == nil || *entry.InterfaceIndex <= 0 {
+			return nil, errors.New("missing required Windows route fields")
+		}
+		pfx, err := netip.ParsePrefix(prefixRaw)
+		if err != nil || !pfx.IsValid() || pfx.Addr().Is4In6() || pfx.Addr().Zone() != "" || pfx != pfx.Masked() {
+			return nil, errors.New("invalid Windows route destination prefix")
+		}
+		fam := strings.TrimSpace(entry.AddressFamily)
+		switch {
+		case pfx.Addr().Is4() && fam == "IPv4":
+		case pfx.Addr().Is6() && fam == "IPv6":
+		default:
+			return nil, errors.New("missing or mismatched Windows route address family")
+		}
+		routes = append(routes, windowsActiveRoute{
+			Prefix:         pfx,
+			InterfaceAlias: alias,
+			InterfaceIndex: *entry.InterfaceIndex,
+		})
+	}
+	return routes, nil
+}
+
+func (b windowsBackend) queryActiveRoutes(ctx context.Context) ([]windowsActiveRoute, error) {
+	if b.psPath == "" {
+		return nil, errors.New("PowerShell path unavailable for Windows route precheck")
+	}
+	out, err := b.runCommand(ctx, b.psPath, "-NoProfile", "-NonInteractive", "-Command", windowsActiveRoutesScript)
+	if err != nil {
+		return nil, err
+	}
+	return parseWindowsRoutes(out)
+}
+
+func (b windowsBackend) precheck(ctx context.Context, plan Plan) error {
+	if !b.authorized(plan) {
+		return ErrPolicy
+	}
+	proposed := windowsProposedPrefixes(plan)
+	if len(proposed) == 0 {
+		return nil
+	}
+	activeRoutes, err := b.queryActiveRoutes(ctx)
+	if err != nil {
+		return ErrApply
+	}
+	for _, existing := range activeRoutes {
+		for _, target := range proposed {
+			if existingConflictsWithProposed(existing.Prefix, target) {
+				return ErrScopeConflict
+			}
+		}
+	}
+	return nil
 }
 
 func validWindowsDNS(plan Plan) bool {
@@ -119,8 +258,8 @@ func ipv4MaskString(bits int) string {
 }
 
 func (b windowsBackend) Apply(ctx context.Context, plan Plan) error {
-	if !b.authorized(plan) {
-		return ErrPolicy
+	if err := b.precheck(ctx, plan); err != nil {
+		return err
 	}
 	for _, address := range plan.Addresses {
 		var args []string

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -291,17 +290,20 @@ func (j *FileJournal) Close() error {
 	return errors.Join(j.lock.Close(), j.root.Close())
 }
 
-// ScopeLock holds process-exclusive atomic reservations on a dedicated hostnet
-// scope ID and optional priority for the full lease lifetime.
+// ScopeLock holds a process-exclusive host-level reservation for Windows
+// managed networking for the full tunnel lifetime. Because Windows applies
+// routes to the global active routing table without Linux-style per-table RPDB
+// isolation, all managed Windows client and server interface instances share
+// one exclusive host lock regardless of the requested table or priority ID.
 type ScopeLock struct {
-	root      *os.Root
-	tableLock *os.File
-	prioLock  *os.File
+	root     *os.Root
+	hostLock *os.File
 }
 
-// ReserveScope atomically reserves table (and priority when nonzero) inside a
-// verified private directory on Windows. Returns ErrScopeConflict if another
-// active instance already holds the same table or rule priority.
+// ReserveScope atomically acquires the shared host-level Windows managed
+// networking lock inside a verified private directory. Returns ErrScopeConflict
+// if another active managed client or server instance already holds the lock,
+// regardless of table or priority values.
 func ReserveScope(dir string, table, priority uint32) (*ScopeLock, error) {
 	if table < 1000 || table > 2147483647 || (priority != 0 && !validRulePriority(priority)) {
 		return nil, ErrPolicy
@@ -372,23 +374,12 @@ func ReserveScope(dir string, table, priority uint32) (*ScopeLock, error) {
 		return f, nil
 	}
 
-	tableLock, err := openLock(fmt.Sprintf("table-%d.lock", table))
+	hostLock, err := openLock("windows-managed-host.lock")
 	if err != nil {
 		root.Close()
 		return nil, err
 	}
-	var prioLock *os.File
-	if priority != 0 {
-		prioLock, err = openLock(fmt.Sprintf("priority-%d.lock", priority))
-		if err != nil {
-			var ol windows.Overlapped
-			_ = windows.UnlockFileEx(windows.Handle(tableLock.Fd()), 0, 1, 0, &ol)
-			tableLock.Close()
-			root.Close()
-			return nil, err
-		}
-	}
-	return &ScopeLock{root: root, tableLock: tableLock, prioLock: prioLock}, nil
+	return &ScopeLock{root: root, hostLock: hostLock}, nil
 }
 
 func (s *ScopeLock) Close() error {
@@ -397,13 +388,9 @@ func (s *ScopeLock) Close() error {
 	}
 	var errs []error
 	var ol windows.Overlapped
-	if s.prioLock != nil {
-		_ = windows.UnlockFileEx(windows.Handle(s.prioLock.Fd()), 0, 1, 0, &ol)
-		errs = append(errs, s.prioLock.Close())
-	}
-	if s.tableLock != nil {
-		_ = windows.UnlockFileEx(windows.Handle(s.tableLock.Fd()), 0, 1, 0, &ol)
-		errs = append(errs, s.tableLock.Close())
+	if s.hostLock != nil {
+		_ = windows.UnlockFileEx(windows.Handle(s.hostLock.Fd()), 0, 1, 0, &ol)
+		errs = append(errs, s.hostLock.Close())
 	}
 	if s.root != nil {
 		errs = append(errs, s.root.Close())
