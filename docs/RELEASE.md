@@ -54,8 +54,11 @@ deterministic `.tar.gz` (Linux/Darwin) and `.zip` (Windows) archives using
 In [`.github/workflows/release.yml`](../.github/workflows/release.yml):
 
 1. **`prepare`** validates SemVer syntax, verifies tag/input alignment,
-   rejects overwriting an existing GitHub release, and (when publishing)
-   verifies `CHANGELOG.md` contains an exact `## <VERSION>` section.
+   confirms `refs/tags/<VERSION>` resolves to exact `GITHUB_SHA` via
+   [`tools/verify_release_tag.py`](../tools/verify_release_tag.py) whenever
+   running on a tag ref or publishing, rejects overwriting an existing GitHub
+   release, and (when publishing) verifies `CHANGELOG.md` contains an exact
+   `## <VERSION>` section.
 2. **`verify`** runs the full [`hardening.yml`](../.github/workflows/hardening.yml)
    suite (real-peer interop, differential Core, Xray, fuzzing, vulnerability
    scan, SBOM audit and benchmark budgets).
@@ -99,10 +102,42 @@ environment with:
 The one-time `v0.1.0-beta` exception recorded in `#3` does not extend to
 future releases. When both approvals are present, dispatch `release.yml` on
 `refs/tags/<VERSION>` with `version=<VERSION>` and `publish=true`. The
-`publish` job re-verifies `check_release_files.py`, runs
-`tools/release_approvals.py` fail-closed, extracts version-specific notes from
-`CHANGELOG.md`, and creates the GitHub release using the exact canonical asset
-list.
+`publish` job re-verifies `check_release_files.py`, re-verifies that
+`refs/tags/<VERSION>` still resolves to exact `GITHUB_SHA` via
+`tools/verify_release_tag.py`, runs `tools/release_approvals.py` fail-closed,
+extracts version-specific notes from `CHANGELOG.md`, re-verifies tag-to-commit
+binding one final time immediately before `gh release create`, and creates the
+GitHub release using the exact canonical asset list.
+
+### Tag-to-commit binding and immutability
+
+Git tags are mutable references, and `gh release create --verify-tag` checks
+only tag existence rather than the target commit. To prevent a tag from being
+moved between candidate build, approval and publication:
+
+- **Runtime tag verification ([`tools/verify_release_tag.py`](../tools/verify_release_tag.py)):**
+  Resolves `repos/<owner>/<repo>/git/ref/tags/<VERSION>` via the GitHub REST
+  API in `prepare`, again in `publish` immediately before approval validation,
+  and again in `publish` immediately before `gh release create`. Lightweight
+  tags are verified directly; annotated tags (including nested annotated tags)
+  are dereferenced in a bounded, cycle-safe loop until reaching the final
+  `commit` object. Missing refs, malformed JSON, non-commit targets
+  (`tree`/`blob`), tag-object SHAs treated as commits, cycles, excessive
+  nesting and any commit mismatch against `GITHUB_SHA` fail closed.
+- **Owner-side tag ruleset prerequisite (defense in depth):** As a
+  complementary control to runtime verification, repository owners must
+  configure a GitHub **tag ruleset** covering release tags (`v*`) that blocks
+  unauthorized tag updates, deletion and replacement. This ruleset is an owner
+  prerequisite and is **not** automatically created or verified as active by
+  automation.
+- **Deployment policy API qualification status:** `tools/release_approvals.py`
+  enforces fail-closed `type == "tag"` validation on every entry returned by
+  `environments/beta-release/deployment-branch-policies` (never inferring `tag`
+  from missing `type` or pattern names such as `v*`). Because GitHub's REST
+  API documentation omits `type` in list/get examples and the repository's
+  protected `beta-release` environment is not yet configured, capturing and
+  qualifying a sanitized live deployment-policy payload remains an explicit
+  pre-release blocker tracked under `#3`.
 
 ## SDK candidate evidence (#265)
 
