@@ -166,11 +166,6 @@ func (c *Controller) Configure(ctx context.Context, gen client.TunnelGeneration)
 		endpointAddr = gen.RemoteAddr.Unmap()
 	}
 	endpointHost := strings.TrimSpace(gen.Endpoint.Host)
-	if !endpointAddr.IsValid() && endpointHost != "" {
-		if parsed, err := netip.ParseAddr(endpointHost); err == nil && parsed.IsValid() && parsed.Zone() == "" {
-			endpointAddr = parsed.Unmap()
-		}
-	}
 	plan, err := c.policy.planWithEndpoint(gen.Control.Tunnel, endpointAddr, endpointHost)
 	if err != nil {
 		return nil, err
@@ -405,13 +400,14 @@ func (p Policy) planWithEndpoint(cfg tunnel.Configuration, endpointAddr netip.Ad
 		addRoute(dest)
 	}
 
+	if len(plan.Routes) > 0 && endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
+		// Fail closed if an active remote endpoint is present and its actual
+		// transport socket IP could not be established (for example with an
+		// opaque custom/proxy dialer), unless the operator explicitly supplied
+		// ExcludeEndpoints. Never assume Endpoint.Host is the socket peer.
+		return Plan{}, ErrPolicy
+	}
 	if p.ManagePolicyRules && len(plan.Routes) > 0 {
-		// Fail closed if a hostname endpoint is active and its resolved socket
-		// IP could not be identified, so proposed tunnel routes can never
-		// silently capture an unknown outer transport peer.
-		if endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
-			return Plan{}, ErrPolicy
-		}
 		prio := p.effectiveRulePriority()
 		plan.Rules = make([]PolicyRule, 0, len(plan.Routes))
 		for _, route := range plan.Routes {
@@ -522,9 +518,10 @@ func (p Policy) authorizesConnectedAddressRoutes(plan Plan, endpointAddr netip.A
 	}
 	// Backends without noprefixroute (e.g. Windows netsh add address) install an
 	// on-link connected subnet route for every assigned address prefix. Fail
-	// closed if an active hostname endpoint is unidentified or if any connected
-	// subnet route is a /0 prefix or would capture an excluded transport peer.
-	if p.ManagePolicyRules && len(plan.Addresses) > 0 && endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
+	// closed if an active remote socket IP is unknown (without explicit
+	// ExcludeEndpoints) or if any connected subnet route is a /0 prefix or
+	// would capture an excluded transport peer.
+	if len(plan.Addresses) > 0 && endpointHost != "" && !endpointAddr.IsValid() && len(p.ExcludeEndpoints) == 0 {
 		return false
 	}
 	for _, addr := range plan.Addresses {

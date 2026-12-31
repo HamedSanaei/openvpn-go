@@ -364,7 +364,7 @@ func TestManagedPolicyRulesPeerGatewayAndEndpointExclusion(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects_route_capturing_generation_endpoint_host", func(t *testing.T) {
+	t.Run("rejects_route_capturing_generation_remote_addr", func(t *testing.T) {
 		store := new(memoryJournal)
 		backend := &simulatedHost{journal: store}
 		c, err := New(managedPolicy(), backend, store)
@@ -376,12 +376,13 @@ func TestManagedPolicyRulesPeerGatewayAndEndpointExclusion(t *testing.T) {
 			GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
 		}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.9.0.0/24")}}, tunnel.DNSConfig{})
 		gen := client.TunnelGeneration{
-			Number:   1,
-			Endpoint: client.Endpoint{Host: "10.9.0.99", Port: 1194},
-			Control:  client.ControlInfo{Tunnel: cfg},
+			Number:     1,
+			Endpoint:   client.Endpoint{Host: "10.9.0.99", Port: 1194},
+			RemoteAddr: netip.MustParseAddr("10.9.0.99"),
+			Control:    client.ControlInfo{Tunnel: cfg},
 		}
 		if rb, err := c.Configure(t.Context(), gen); !errors.Is(err, ErrPolicy) || rb != nil || store.pending != nil {
-			t.Fatalf("route capturing active Endpoint.Host was not rejected: rb=%v err=%v pending=%v", rb != nil, err, store.pending)
+			t.Fatalf("route capturing active RemoteAddr was not rejected: rb=%v err=%v pending=%v", rb != nil, err, store.pending)
 		}
 	})
 
@@ -486,6 +487,166 @@ func TestManagedPolicyRulesPeerGatewayAndEndpointExclusion(t *testing.T) {
 		rb, err := c.Configure(t.Context(), genSafe)
 		if err != nil || rb == nil {
 			t.Fatalf("safe hostname generation with RemoteAddr failed: %v", err)
+		}
+		rb()
+	})
+}
+
+type connectedRouteSimulatedHost struct {
+	*simulatedHost
+}
+
+func (connectedRouteSimulatedHost) createsConnectedAddressRoutes() bool { return true }
+
+func TestControllerRemoteAddrAndUnknownEndpointPolicy(t *testing.T) {
+	basePolicy := func() Policy {
+		return Policy{
+			Link:              "testvpn",
+			Table:             1050,
+			AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.49.0.0/24")},
+			RouteAllow:        []netip.Prefix{netip.MustParsePrefix("10.9.0.0/16")},
+			ManagePolicyRules: true,
+		}
+	}
+	cfgWithRoute := tunnel.Configuration{
+		Topology:    tunnel.TopologySubnet,
+		IPv4:        netip.MustParsePrefix("10.49.0.2/24"),
+		GatewayIPv4: netip.MustParseAddr("10.49.0.1"),
+	}.WithNetworkOptions([]tunnel.Route{{Destination: netip.MustParsePrefix("10.9.0.0/24")}}, tunnel.DNSConfig{})
+
+	// 11 & 15: Unknown socket peer (invalid RemoteAddr) + managed route + no explicit
+	// ExcludeEndpoints MUST fail closed with ErrPolicy, even when Endpoint.Host is a
+	// literal IP outside tunnel routes (never silently replace RemoteAddr with Endpoint.Host).
+	for _, tc := range []struct {
+		name              string
+		host              string
+		managePolicyRules bool
+	}{
+		{"hostname_managed_rules", "vpn.example.test", true},
+		{"literal_ipv4_outside_routes_managed_rules", "198.51.100.10", true},
+		{"literal_ipv6_outside_routes_managed_rules", "2001:db8::10", true},
+		{"literal_ipv4_without_policy_rules", "198.51.100.10", false},
+	} {
+		t.Run("unknown_endpoint_without_exclusions_fails_closed/"+tc.name, func(t *testing.T) {
+			pol := basePolicy()
+			pol.ManagePolicyRules = tc.managePolicyRules
+			store := new(memoryJournal)
+			backend := &simulatedHost{journal: store}
+			c, err := New(pol, backend, store)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gen := client.TunnelGeneration{
+				Number:   1,
+				Endpoint: client.Endpoint{Host: tc.host, Port: 443},
+				Control:  client.ControlInfo{Tunnel: cfgWithRoute},
+			}
+			if rb, err := c.Configure(t.Context(), gen); !errors.Is(err, ErrPolicy) || rb != nil || store.pending != nil || len(backend.steps) != 0 {
+				t.Fatalf("%s: Configure = (rb=%v, %v, pending=%v, steps=%v), want ErrPolicy with zero mutations",
+					tc.name, rb != nil, err, store.pending != nil, backend.steps)
+			}
+		})
+	}
+
+	// Connected-subnet backend (Windows) must also fail closed when RemoteAddr is invalid
+	// with a literal Endpoint.Host and no explicit ExcludeEndpoints, even without pushed routes.
+	t.Run("unknown_endpoint_literal_ip_fails_closed_for_connected_subnet_backend", func(t *testing.T) {
+		pol := basePolicy()
+		pol.RouteAllow = nil
+		store := new(memoryJournal)
+		backend := connectedRouteSimulatedHost{&simulatedHost{journal: store}}
+		c, err := New(pol, backend, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := client.TunnelGeneration{
+			Number:   1,
+			Endpoint: client.Endpoint{Host: "198.51.100.10", Port: 443},
+			Control: client.ControlInfo{Tunnel: tunnel.Configuration{
+				Topology: tunnel.TopologySubnet,
+				IPv4:     netip.MustParsePrefix("10.49.0.2/24"),
+			}},
+		}
+		if rb, err := c.Configure(t.Context(), gen); !errors.Is(err, ErrPolicy) || rb != nil || store.pending != nil {
+			t.Fatalf("connected-subnet unknown endpoint = (rb=%v, %v), want ErrPolicy", rb != nil, err)
+		}
+	})
+
+	// 12 & 15: Unknown endpoint + explicitly configured ExcludeEndpoints follows documented
+	// behavior (honors ExcludeEndpoints, and does NOT silently parse Endpoint.Host).
+	t.Run("unknown_endpoint_with_explicit_exclude_endpoints", func(t *testing.T) {
+		// Explicit proxy exclusion outside 10.9.0.0/24 allows configuration even if
+		// opaque Endpoint.Host happens to be inside 10.9.0.0/24.
+		pol := basePolicy()
+		pol.ExcludeEndpoints = []netip.Addr{netip.MustParseAddr("203.0.113.55")}
+		store := new(memoryJournal)
+		backend := &simulatedHost{journal: store}
+		c, err := New(pol, backend, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := client.TunnelGeneration{
+			Number:   1,
+			Endpoint: client.Endpoint{Host: "10.9.0.99", Port: 443},
+			Control:  client.ControlInfo{Tunnel: cfgWithRoute},
+		}
+		rb, err := c.Configure(t.Context(), gen)
+		if err != nil || rb == nil {
+			t.Fatalf("unknown endpoint with safe explicit ExcludeEndpoints failed: %v", err)
+		}
+		rb()
+
+		// Explicit exclusion inside 10.9.0.0/24 is still rejected with ErrPolicy.
+		polBlocked := basePolicy()
+		polBlocked.ExcludeEndpoints = []netip.Addr{netip.MustParseAddr("10.9.0.55")}
+		store2 := new(memoryJournal)
+		c2, err := New(polBlocked, &simulatedHost{journal: store2}, store2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rb2, err := c2.Configure(t.Context(), gen); !errors.Is(err, ErrPolicy) || rb2 != nil {
+			t.Fatalf("route capturing explicit ExcludeEndpoints = (rb=%v, %v), want ErrPolicy", rb2 != nil, err)
+		}
+	})
+
+	// 13: Route capturing the actual proxy socket peer (RemoteAddr) is rejected
+	// even when Endpoint.Host is a literal IP outside the tunnel route.
+	t.Run("route_capturing_actual_proxy_socket_peer_rejected", func(t *testing.T) {
+		store := new(memoryJournal)
+		backend := &simulatedHost{journal: store}
+		c, err := New(basePolicy(), backend, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := client.TunnelGeneration{
+			Number:     1,
+			Endpoint:   client.Endpoint{Host: "198.51.100.10", Port: 443},
+			RemoteAddr: netip.MustParseAddr("10.9.0.55"),
+			Control:    client.ControlInfo{Tunnel: cfgWithRoute},
+		}
+		if rb, err := c.Configure(t.Context(), gen); !errors.Is(err, ErrPolicy) || rb != nil || store.pending != nil {
+			t.Fatalf("route capturing actual proxy RemoteAddr = (rb=%v, %v), want ErrPolicy", rb != nil, err)
+		}
+	})
+
+	// 14: Route not capturing the actual socket peer (RemoteAddr) remains accepted
+	// even when Endpoint.Host is inside the tunnel route (proxy outside route).
+	t.Run("route_not_capturing_actual_proxy_socket_peer_accepted", func(t *testing.T) {
+		store := new(memoryJournal)
+		backend := &simulatedHost{journal: store}
+		c, err := New(basePolicy(), backend, store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen := client.TunnelGeneration{
+			Number:     1,
+			Endpoint:   client.Endpoint{Host: "10.9.0.99", Port: 443},
+			RemoteAddr: netip.MustParseAddr("203.0.113.55"),
+			Control:    client.ControlInfo{Tunnel: cfgWithRoute},
+		}
+		rb, err := c.Configure(t.Context(), gen)
+		if err != nil || rb == nil {
+			t.Fatalf("route not capturing actual proxy RemoteAddr failed: %v", err)
 		}
 		rb()
 	})

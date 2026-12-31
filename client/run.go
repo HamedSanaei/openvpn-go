@@ -45,10 +45,11 @@ type TunnelGeneration struct {
 	Connection uint64
 	Reason     TunnelReason
 	Endpoint   Endpoint
-	// RemoteAddr is the exact remote IP address selected for this connection's
-	// active transport socket, when known (e.g. direct UDP/TCP sockets or
-	// literal IP endpoints). It is invalid for opaque custom dialers that do
-	// not expose PeerIP.
+	// RemoteAddr is the exact remote IP address of this connection's active
+	// transport socket when reported by a trustworthy source (built-in direct
+	// UDP/TCP sockets or custom dialers whose PacketConn implements PeerIP).
+	// It is invalid for opaque custom dialers that do not expose PeerIP, even
+	// when Endpoint.Host is a literal IP address.
 	RemoteAddr netip.Addr
 	Control    ControlInfo
 }
@@ -230,8 +231,8 @@ func (c *Client) forwardConfigured(ctx context.Context, device tunnel.PacketConn
 		reason = TunnelReconnect
 	}
 	var remoteAddr netip.Addr
-	if active.candidate.peer.IsValid() {
-		remoteAddr = active.candidate.peer.Unmap()
+	if active.candidate.socketPeer.IsValid() {
+		remoteAddr = active.candidate.socketPeer.Unmap()
 	}
 	generation := TunnelGeneration{
 		Number: active.generation + c.tunnelUpdates, Connection: active.generation, Reason: reason,

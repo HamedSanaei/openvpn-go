@@ -146,9 +146,14 @@ func (e Endpoint) hasLocalBind() bool { return e.LocalAddress.IsValid() || e.Loc
 type candidateCursor struct {
 	host     string
 	position int
-	// peer is the numeric destination of the last successful dial.
-	peer   netip.Addr
-	repeat bool
+	// peer is the numeric destination of the last successful dial, used by
+	// retry, challenge pinning and candidate rotation.
+	peer netip.Addr
+	// socketPeer is the actual remote IP of the active transport socket when
+	// reported by PeerIP(). It is invalid for opaque custom dialers that do
+	// not expose their underlying socket peer, even for literal IP endpoints.
+	socketPeer netip.Addr
+	repeat     bool
 }
 
 // repeatNext retries the same numeric destination on the next dial. It is
@@ -235,19 +240,23 @@ func (c *Client) connectSocket(ctx context.Context, endpoint Endpoint, cursor *c
 		}
 		if err == nil && conn != nil {
 			tlsNetwork := endpoint.Network
+			var socketPeer netip.Addr
+			if peer, ok := conn.(interface{ PeerIP() netip.Addr }); ok {
+				if p := peer.PeerIP().Unmap(); p.IsValid() && !p.Is4In6() && !p.IsUnspecified() {
+					socketPeer = p
+				}
+			}
 			addr, _ := netip.ParseAddr(host)
 			if !addr.IsValid() {
-				if peer, ok := conn.(interface{ PeerIP() netip.Addr }); ok {
-					addr = peer.PeerIP()
-				}
+				addr = socketPeer
 			}
 			if addr.Unmap().Is6() && (tlsNetwork == "tcp" || tlsNetwork == "udp") {
 				tlsNetwork += "6"
 			}
 			if native {
-				cursor.peer, cursor.host, cursor.position = addr, "", 0
+				cursor.peer, cursor.socketPeer, cursor.host, cursor.position = addr, socketPeer, "", 0
 			} else {
-				*cursor = candidateCursor{host: host, position: position, peer: addr}
+				*cursor = candidateCursor{host: host, position: position, peer: addr, socketPeer: socketPeer}
 			}
 			return conn, tlsNetwork, nil
 		}

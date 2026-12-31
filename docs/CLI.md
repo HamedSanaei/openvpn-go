@@ -146,9 +146,10 @@ host's global active routing table (`ActiveStore`):
   instances running under that user account, while pre-apply kernel/OS route
   and rule checks still fail closed across users.
 - Outer OpenVPN transport endpoints are excluded using the exact active socket
-  remote IP selected by the dialer (`TunnelGeneration.RemoteAddr`, with no
-  second DNS lookup); if an active hostname remote cannot be identified or a
-  proposed route (including a connected subnet route on Windows) would capture
+  remote IP reported by the dialer (`TunnelGeneration.RemoteAddr`, with no
+  second DNS lookup); if an active remote socket IP cannot be identified (such
+  as with an opaque custom/proxy dialer without explicit `ExcludeEndpoints`) or
+  a proposed route (including a connected subnet route on Windows) would capture
   it, route installation fails closed with `ErrPolicy`.
 - Pushed routes carrying an explicit `gateway` or `metric` are unsupported and
   rejected fail-closed in managed mode (only on-link routes without gateway or
