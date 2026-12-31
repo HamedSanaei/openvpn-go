@@ -1144,6 +1144,20 @@ func runServerRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	}
 
 	runErr := runWithServiceLifecycle(ctx, *useService, *serviceName, stderr, func(runCtx context.Context) error {
+		if runtime.GOOS == "windows" && parsed.ConfigureInterface {
+			// Windows modifies the global host routing table without per-table
+			// isolation, so server instances configuring host interfaces must
+			// hold the same host-level managed reservation as managed clients.
+			scopeDir, scopeErr := hooks.scopeDir()
+			if scopeErr != nil {
+				return fmt.Errorf("resolve hostnet scope reservation directory: %w", scopeErr)
+			}
+			scopeLock, lockErr := reservePlatformScope(scopeDir, 1050, 0)
+			if lockErr != nil {
+				return fmt.Errorf("reserve Windows managed host networking: %w", lockErr)
+			}
+			defer func() { _ = scopeLock.Close() }()
+		}
 		netFamily := parsed.Network + "4"
 		if parsed.Listen.Addr().Is6() {
 			netFamily = parsed.Network + "6"

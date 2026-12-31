@@ -1105,6 +1105,7 @@ func TestServerInterfaceCrashRecoveryPartialApplyAndCleanupFailure(t *testing.T)
 	applied := make(chan struct{}, 1)
 
 	hooks := runtimeHooks{
+		scopeDir: func() (string, error) { return filepath.Join(dir, "srv-scopes"), nil },
 		openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) {
 			s, _ := testkit.PacketPipe(8, 2048)
 			return s, cfg.Name, nil
@@ -1391,28 +1392,34 @@ func TestClientScopeReservationIndependentOfJournalPaths(t *testing.T) {
 		// Different table (>30000) with SAME explicit priority under DIFFERENT parent.
 		assertConflict("different_parent_different_table_same_explicit_priority", []string{"--table", "40070", "--rule-priority", "1070"}, jParentDiffB)
 
-		// Different table AND different priority under DIFFERENT parent succeeds concurrently.
-		t.Run("different_parent_different_table_and_priority_succeeds", func(t *testing.T) {
-			secondEntered := make(chan struct{})
-			var stdout, stderr bytes.Buffer
-			code := run(t.Context(), []string{
-				"client", "run", "--config", profilePath,
-				"--mode", "managed", "--tun", "ovpn3",
-				"--table", "1071", "--rule-priority", "1071",
-				"--journal-dir", jParentDiffC,
-			}, nil, &stdout, &stderr, runtimeHooks{
-				scopeDir: scopeHook,
-				openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
-					close(secondEntered)
-					return nil, "", errors.New("stop second client after reservation")
-				},
+		// On Linux, different table AND different priority succeed concurrently
+		// (dedicated per-table RPDB isolation). On Windows, different --table
+		// values MUST NOT bypass the shared host-level managed reservation.
+		if runtime.GOOS == "windows" {
+			assertConflict("windows_different_table_and_priority_still_conflicts", []string{"--table", "1071", "--rule-priority", "1071"}, jParentDiffC)
+		} else {
+			t.Run("different_parent_different_table_and_priority_succeeds", func(t *testing.T) {
+				secondEntered := make(chan struct{})
+				var stdout, stderr bytes.Buffer
+				code := run(t.Context(), []string{
+					"client", "run", "--config", profilePath,
+					"--mode", "managed", "--tun", "ovpn3",
+					"--table", "1071", "--rule-priority", "1071",
+					"--journal-dir", jParentDiffC,
+				}, nil, &stdout, &stderr, runtimeHooks{
+					scopeDir: scopeHook,
+					openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+						close(secondEntered)
+						return nil, "", errors.New("stop second client after reservation")
+					},
+				})
+				select {
+				case <-secondEntered:
+				default:
+					t.Fatalf("distinct table/priority did not acquire scope lock (code=%d stderr=%q)", code, stderr.String())
+				}
 			})
-			select {
-			case <-secondEntered:
-			default:
-				t.Fatalf("distinct table/priority did not acquire scope lock (code=%d stderr=%q)", code, stderr.String())
-			}
-		})
+		}
 
 		// Releasing the first client's scope lock permits clean reacquisition of table 1070 / priority 1070.
 		stopFirst()

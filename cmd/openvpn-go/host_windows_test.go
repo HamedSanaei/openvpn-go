@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -411,6 +412,7 @@ func TestWindowsServerInterfaceIPv6MTURollbackAndIPv4OnlyTolerance(t *testing.T)
 		jDir := filepath.Join(dir, "srv-j-v6fail")
 		var stdout, stderr bytes.Buffer
 		code := run(t.Context(), []string{"server", "run", "--config", srvPath, "--journal-dir", jDir}, nil, &stdout, &stderr, runtimeHooks{
+			scopeDir: func() (string, error) { return filepath.Join(dir, "srv-scopes"), nil },
 			openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) {
 				s, _ := testkit.PacketPipe(8, 2048)
 				return s, cfg.Name, nil
@@ -461,6 +463,7 @@ func TestWindowsServerInterfaceIPv6MTURollbackAndIPv4OnlyTolerance(t *testing.T)
 		done := make(chan int, 1)
 		go func() {
 			done <- run(ctx, []string{"server", "run", "--config", srvPath, "--journal-dir", jDir}, nil, &stdout, &stderr, runtimeHooks{
+				scopeDir: func() (string, error) { return filepath.Join(dir, "srv-scopes"), nil },
 				openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) {
 					s, _ := testkit.PacketPipe(8, 2048)
 					return s, cfg.Name, nil
@@ -510,6 +513,7 @@ func TestWindowsServerInterfaceIPv6MTURollbackAndIPv4OnlyTolerance(t *testing.T)
 		done := make(chan int, 1)
 		go func() {
 			done <- run(ctx, []string{"server", "run", "--config", srvPath, "--journal-dir", jDir}, nil, &stdout, &stderr, runtimeHooks{
+				scopeDir: func() (string, error) { return filepath.Join(dir, "srv-scopes"), nil },
 				openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) {
 					s, _ := testkit.PacketPipe(8, 2048)
 					return s, cfg.Name, nil
@@ -543,4 +547,336 @@ func TestWindowsServerInterfaceIPv6MTURollbackAndIPv4OnlyTolerance(t *testing.T)
 			t.Fatalf("dual-stack server lifecycle mismatch: applied=%d cleared=%d", applied, cleared)
 		}
 	})
+}
+
+func TestWindowsManagedGlobalReservationClientAndServer(t *testing.T) {
+	dir := t.TempDir()
+	pki, _, _, _ := writeTestPKI(t, dir)
+	sharedScope := filepath.Join(dir, "win-global-scopes")
+	scopeHook := func() (string, error) { return sharedScope, nil }
+
+	ovpn := fmt.Sprintf(
+		"client\ndev tun\nproto udp\nremote 127.0.0.1 1194\nremote-cert-tls server\n<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n",
+		string(pki.CA), string(pki.Client.Certificate), string(pki.Client.PrivateKey),
+	)
+	clientPath := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(clientPath, []byte(ovpn), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	writeSrv := func(name string, configureIface bool) string {
+		t.Helper()
+		requirePurposeFalse := false
+		cfg := defaultServerTemplate()
+		cfg.Network = "udp"
+		cfg.Listen = fmt.Sprintf("127.0.0.1:%d", reserveLoopbackPort(t))
+		cfg.RequireClientPurpose = &requirePurposeFalse
+		cfg.Gateway = "10.76.0.1/24"
+		cfg.TunName = name
+		cfg.ConfigureInterface = &configureIface
+		p := filepath.Join(dir, name+".json")
+		raw, _ := json.Marshal(cfg)
+		if err := os.WriteFile(p, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	srvManagedPath := writeSrv("ovpnsrv1", true)
+	srvManaged2Path := writeSrv("ovpnsrv2", true)
+	srvManualPath := writeSrv("ovpnsrvman", false)
+
+	// 1. Hold shared Windows host reservation with managed client (--table 1050).
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	var rel1Once sync.Once
+	stop1 := func() { rel1Once.Do(func() { close(release1) }) }
+	done1 := make(chan int, 1)
+	var out1, err1 bytes.Buffer
+	go func() {
+		done1 <- run(t.Context(), []string{
+			"client", "run", "--config", clientPath,
+			"--mode", "managed", "--tun", "ovpnw1",
+			"--table", "1050", "--journal-dir", filepath.Join(dir, "j-c1"),
+		}, nil, &out1, &err1, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				close(entered1)
+				<-release1
+				return nil, "", errors.New("stop client 1")
+			},
+		})
+	}()
+	t.Cleanup(func() {
+		stop1()
+		select {
+		case <-done1:
+		default:
+		}
+	})
+	<-entered1
+
+	// 1a. Second Windows managed client with DIFFERENT --table 1051 must fail before TUN open.
+	t.Run("second_managed_client_table_1051_blocked", func(t *testing.T) {
+		tunOpened := false
+		backendCreated := false
+		var out, errBuf bytes.Buffer
+		code := run(t.Context(), []string{
+			"client", "run", "--config", clientPath,
+			"--mode", "managed", "--tun", "ovpnw2",
+			"--table", "1051", "--journal-dir", filepath.Join(dir, "j-c2"),
+		}, nil, &out, &errBuf, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("unexpected openTUN")
+			},
+			newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) {
+				backendCreated = true
+				return nil, errors.New("unexpected backend")
+			},
+		})
+		if code != exitRuntime || tunOpened || backendCreated {
+			t.Fatalf("second managed client = (code=%d tun=%t backend=%t stderr=%q), want exitRuntime before TUN open",
+				code, tunOpened, backendCreated, errBuf.String())
+		}
+	})
+
+	// 1b. Windows server with configure_interface=true must fail before TUN open.
+	t.Run("managed_server_blocked_while_client_active", func(t *testing.T) {
+		tunOpened := false
+		applyCalled := false
+		var out, errBuf bytes.Buffer
+		code := run(t.Context(), []string{
+			"server", "run", "--config", srvManagedPath,
+			"--journal-dir", filepath.Join(dir, "j-s1"),
+		}, nil, &out, &errBuf, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("unexpected openTUN")
+			},
+			applyServerInterface: func(context.Context, hostnet.Plan, int) error {
+				applyCalled = true
+				return errors.New("unexpected apply")
+			},
+		})
+		if code != exitRuntime || tunOpened || applyCalled {
+			t.Fatalf("managed server = (code=%d tun=%t apply=%t stderr=%q), want exitRuntime before TUN open",
+				code, tunOpened, applyCalled, errBuf.String())
+		}
+	})
+
+	// 1c. Manual TUN mode client must remain unaffected.
+	t.Run("manual_client_unaffected_by_managed_lock", func(t *testing.T) {
+		tunOpened := false
+		var out, errBuf bytes.Buffer
+		_ = run(t.Context(), []string{
+			"client", "run", "--config", clientPath,
+			"--mode", "manual", "--tun", "ovpnman",
+		}, nil, &out, &errBuf, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("stop after reaching manual TUN")
+			},
+		})
+		if !tunOpened {
+			t.Fatalf("manual mode client was unexpectedly blocked (stderr=%q)", errBuf.String())
+		}
+	})
+
+	// Release client 1; verify lock is released.
+	stop1()
+	<-done1
+
+	// 2. Hold shared Windows host reservation with server (configure_interface=true).
+	srvEntered := make(chan struct{})
+	srvRelease := make(chan struct{})
+	var srvRelOnce sync.Once
+	stopSrv := func() { srvRelOnce.Do(func() { close(srvRelease) }) }
+	srvDone := make(chan int, 1)
+	var srvOut, srvErr bytes.Buffer
+	go func() {
+		srvDone <- run(t.Context(), []string{
+			"server", "run", "--config", srvManagedPath,
+			"--journal-dir", filepath.Join(dir, "j-s1-active"),
+		}, nil, &srvOut, &srvErr, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				close(srvEntered)
+				<-srvRelease
+				return nil, "", errors.New("stop server 1")
+			},
+		})
+	}()
+	t.Cleanup(func() {
+		stopSrv()
+		select {
+		case <-srvDone:
+		default:
+		}
+	})
+	<-srvEntered
+
+	// 2a. Managed client with table 1051 blocked while server configures interface.
+	t.Run("managed_client_blocked_while_server_active", func(t *testing.T) {
+		tunOpened := false
+		var out, errBuf bytes.Buffer
+		code := run(t.Context(), []string{
+			"client", "run", "--config", clientPath,
+			"--mode", "managed", "--tun", "ovpnw3",
+			"--table", "1051", "--journal-dir", filepath.Join(dir, "j-c3"),
+		}, nil, &out, &errBuf, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("unexpected openTUN")
+			},
+		})
+		if code != exitRuntime || tunOpened {
+			t.Fatalf("client while server active = (code=%d tun=%t stderr=%q), want exitRuntime before TUN open",
+				code, tunOpened, errBuf.String())
+		}
+	})
+
+	// 2b. Second server configuring host interface is also blocked.
+	t.Run("second_managed_server_blocked", func(t *testing.T) {
+		tunOpened := false
+		var out, errBuf bytes.Buffer
+		code := run(t.Context(), []string{
+			"server", "run", "--config", srvManaged2Path,
+			"--journal-dir", filepath.Join(dir, "j-s2"),
+		}, nil, &out, &errBuf, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("unexpected openTUN")
+			},
+		})
+		if code != exitRuntime || tunOpened {
+			t.Fatalf("second server = (code=%d tun=%t stderr=%q), want exitRuntime before TUN open",
+				code, tunOpened, errBuf.String())
+		}
+	})
+
+	// 2c. Server with configure_interface=false is unaffected.
+	t.Run("unmanaged_server_unaffected", func(t *testing.T) {
+		tunOpened := false
+		var out, errBuf bytes.Buffer
+		_ = run(t.Context(), []string{
+			"server", "run", "--config", srvManualPath,
+		}, nil, &out, &errBuf, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("stop after reaching unmanaged server TUN")
+			},
+		})
+		if !tunOpened {
+			t.Fatalf("configure_interface=false server was unexpectedly blocked (stderr=%q)", errBuf.String())
+		}
+	})
+
+	// Stop server 1 (startup failure path in openTUN) -> verify lock released cleanly!
+	stopSrv()
+	<-srvDone
+
+	t.Run("lock_released_after_server_startup_failure", func(t *testing.T) {
+		reacquired := false
+		var out, errBuf bytes.Buffer
+		_ = run(t.Context(), []string{
+			"client", "run", "--config", clientPath,
+			"--mode", "managed", "--tun", "ovpnw4",
+			"--table", "1051", "--journal-dir", filepath.Join(dir, "j-c4"),
+		}, nil, &out, &errBuf, runtimeHooks{
+			scopeDir: scopeHook,
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				reacquired = true
+				return nil, "", errors.New("stop after reacquisition")
+			},
+		})
+		if !reacquired {
+			t.Fatalf("could not reacquire Windows managed lock after server failure (stderr=%q)", errBuf.String())
+		}
+	})
+}
+
+func TestWindowsServerApplyRoutePrecheckConflictLeavesNoState(t *testing.T) {
+	origRunner := runWindowsNetsh
+	origBackend := newWindowsServerBackend
+	t.Cleanup(func() {
+		runWindowsNetsh = origRunner
+		newWindowsServerBackend = origBackend
+	})
+
+	dir := t.TempDir()
+	_, _, _, _ = writeTestPKI(t, dir)
+	configureTrue := true
+	requirePurposeFalse := false
+	srvCfg := defaultServerTemplate()
+	srvCfg.Network = "udp"
+	srvCfg.Listen = fmt.Sprintf("127.0.0.1:%d", reserveLoopbackPort(t))
+	srvCfg.RequireClientPurpose = &requirePurposeFalse
+	srvCfg.Gateway = "10.75.0.1/24"
+	srvCfg.TunName = "ovpnsrvconf"
+	srvCfg.ConfigureInterface = &configureTrue
+	srvPath := filepath.Join(dir, "server-conflict.json")
+	raw, _ := json.Marshal(srvCfg)
+	if err := os.WriteFile(srvPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate WindowsBackend.Apply failing precheck with ErrScopeConflict
+	// before applying any addresses/routes/MTU.
+	rec := &recordingHostBackend{}
+	var applyAttempts, clearAttempts int
+	var netshCalled bool
+	runWindowsNetsh = func(context.Context, string, ...string) error {
+		netshCalled = true
+		return nil
+	}
+	newWindowsServerBackend = func(string, uint32) (hostnet.Backend, error) {
+		return &conflictServerBackend{
+			onApply: func() error { applyAttempts++; return hostnet.ErrScopeConflict },
+			onClear: func() error { clearAttempts++; return nil },
+			rec:     rec,
+		}, nil
+	}
+
+	jDir := filepath.Join(dir, "srv-j-conflict")
+	var stdout, stderr bytes.Buffer
+	code := run(t.Context(), []string{"server", "run", "--config", srvPath, "--journal-dir", jDir}, nil, &stdout, &stderr, runtimeHooks{
+		scopeDir: func() (string, error) { return filepath.Join(dir, "srv-conflict-scopes"), nil },
+		openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) {
+			s, _ := testkit.PacketPipe(8, 2048)
+			return s, cfg.Name, nil
+		},
+	})
+	if code != exitRuntime {
+		t.Fatalf("server exit = %d, want %d (stderr=%q)", code, exitRuntime, stderr.String())
+	}
+	if applyAttempts != 1 || clearAttempts != 1 || netshCalled {
+		t.Fatalf("unexpected server conflict lifecycle: apply=%d clear=%d netsh=%t", applyAttempts, clearAttempts, netshCalled)
+	}
+	if strings.Contains(stdout.String(), "starting OpenVPN server") {
+		t.Fatalf("server reported ready despite route conflict: %q", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(jDir, "lease.json")); !os.IsNotExist(err) {
+		t.Fatalf("server lease.json remained after precheck rollback: err=%v", err)
+	}
+}
+
+type conflictServerBackend struct {
+	onApply func() error
+	onClear func() error
+	rec     *recordingHostBackend
+}
+
+func (b *conflictServerBackend) Apply(_ context.Context, _ hostnet.Plan) error {
+	return b.onApply()
+}
+
+func (b *conflictServerBackend) Clear(_ context.Context, plan hostnet.Plan) error {
+	_ = b.rec.Clear(context.Background(), plan)
+	return b.onClear()
 }

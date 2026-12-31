@@ -70,7 +70,7 @@ Additional `client run` flags:
 | `--tun NAME` | `ovpn0` | Fresh nonpersistent Layer-3 TUN name (`[a-z][a-z0-9_-]{0,14}`) |
 | `--mtu N` | `1500` | Adapter packet ceiling (`68..16360`) |
 | `--mode managed\|manual` | `managed` | `managed` applies transactional IP/route/DNS configuration with rollback; `manual` opens only the TUN device |
-| `--table N` | `$OPENVPN_GO_ROUTE_TABLE` or `1050` | Dedicated routing table / host scope ID (`1000..30000` maps injectively to rule priority `N`; `>30000` requires explicit `--rule-priority`; required per instance in Linux `--service` mode) |
+| `--table N` | `$OPENVPN_GO_ROUTE_TABLE` or `1050` | Dedicated Linux routing table / scope ID (`1000..30000` maps injectively to Linux rule priority `N`; `>30000` requires explicit `--rule-priority`; required per instance in Linux `--service` mode). On Windows, `--table` does **not** create an isolated routing table; Windows uses the global active routing table under one shared host-level managed reservation. |
 | `--rule-priority N` | `$OPENVPN_GO_RULE_PRIORITY` or `0` | Explicit Linux policy rule priority (`1000..30000`; `0` uses `--table` injectively). Atomically reserved per lease; pre-existing foreign rules at priority `N` fail closed |
 | `--address-allow CIDRS` | RFC1918, CGNAT, ULA | Comma-separated canonical CIDRs authorized for pushed interface addresses |
 | `--route-allow CIDRS` | empty | Comma-separated canonical CIDRs authorized for pushed routes (empty ignores pushed routes) |
@@ -83,18 +83,58 @@ Additional `client run` flags:
 
 ### Managed `hostnet` routing and DNS limitations
 
-In `--mode managed`, `openvpn-go client run` owns only its dedicated TUN
-interface, its atomically reserved routing table (`--table`), narrowly scoped
-IPv4/IPv6 policy rules at its reserved injective priority (`--rule-priority` or
-`--table` in `1000..30000`, strictly between Linux `local` and `main`), minimal
-`/32` and `/128` host routes for authenticated peer/gateway reachability, and
-explicitly allowlisted routes/split-DNS:
+#### Linux managed routing model
 
-- Two concurrent managed clients cannot share the same `--table` or rule
-  priority; atomic scope locks and pre-apply foreign-route and foreign-rule
-  checks fail closed before saving a journal or touching any host interface or
-  route. Pre-existing foreign IPv4/IPv6 routes in the selected routing table
-  are never flushed, deleted or replaced.
+In `--mode managed` on Linux, `openvpn-go client run` owns its dedicated TUN
+interface, its atomically reserved routing table (`--table`), narrowly scoped
+IPv4/IPv6 RPDB policy rules at its reserved injective priority
+(`--rule-priority` or `--table` in `1000..30000`, strictly between Linux
+`local` and `main`), minimal `/32` and `/128` host routes for authenticated
+peer/gateway reachability (`noprefixroute` prevents implicit subnet routes),
+and explicitly allowlisted routes/split-DNS:
+
+- Two concurrent managed Linux clients cannot share the same `--table` or rule
+  priority; atomic per-table/per-priority `flock` reservations and pre-apply
+  foreign-route and foreign-rule checks fail closed before saving a journal or
+  touching any host interface or route. Pre-existing foreign IPv4/IPv6 routes
+  in the selected routing table are never flushed, deleted or replaced.
+- Distinct Linux managed clients with distinct `--table` and rule-priority IDs
+  coexist safely in isolated routing tables.
+
+#### Windows managed routing model
+
+Windows does **not** implement Linux-style per-client routing-table and RPDB
+policy-rule isolation; routes and connected interface subnets belong to the
+host's global active routing table (`ActiveStore`):
+
+- `--table` does **not** create an isolated routing table on Windows.
+- All Windows managed clients (`--mode managed`) and Windows servers with
+  `configure_interface: true` acquire the same shared host-level `LockFileEx`
+  reservation (`windows-managed-host.lock`), so only **one active managed
+  Windows tunnel** is permitted at a time until safe concurrent routing is
+  implemented. Passing different `--table` values does not bypass this
+  host-level reservation. `--mode manual` clients and `configure_interface:
+  false` servers are unaffected.
+- Before saving a journal or mutating any host setting (for both managed
+  clients and `configure_interface: true` servers), the Windows backend queries
+  active IPv4 and IPv6 routes via PowerShell `Get-NetRoute -PolicyStore
+  ActiveStore` and validates both explicit routes and the connected subnet
+  routes automatically created by `netsh interface ipv4/ipv6 add address`
+  (Windows has no `noprefixroute` equivalent). Any existing foreign route with
+  the same prefix or a more-specific overlapping prefix that would win
+  longest-prefix selection fails closed with `ErrScopeConflict` without
+  modifying or deleting foreign routes; harmless less-specific routes
+  (including `0.0.0.0/0` and `::/0` default routes) and non-overlapping routes
+  are allowed. Route-query failures, malformed JSON, invalid prefixes or
+  missing required route fields fail closed.
+- On Windows, IPv4 MTU configuration is applied when IPv4 is active and IPv6
+  MTU configuration is applied and strictly enforced whenever IPv6 is active
+  for the client or server tunnel; required IPv6 MTU errors fail closed and
+  roll back hostnet/interface changes without reporting a connected state,
+  while IPv4-only tunnels do not require IPv6 availability.
+
+#### Shared scope reservation paths and policy limits
+
 - Scope reservations are resolved from one stable shared platform state
   directory independent of `--journal-dir`: `/var/lib/openvpn-go/scopes` for
   root/systemd system services on Linux, `%ProgramData%\openvpn-go\state\scopes`
@@ -103,24 +143,20 @@ explicitly allowlisted routes/split-DNS:
   `~/.local/state/openvpn-go/scopes` on Linux; `%LOCALAPPDATA%\openvpn-go\state\scopes`
   on Windows) for non-privileged user invocations. All system-service instances
   share the host-level reservation directory; user-level reservations coordinate
-  instances running under that user account, while pre-apply kernel table/rule
-  checks still fail closed across users.
-- On Windows, IPv4 MTU configuration is applied when IPv4 is active and IPv6
-  MTU configuration is applied and strictly enforced whenever IPv6 is active
-  for the client or server tunnel; required IPv6 MTU errors fail closed and
-  roll back hostnet/interface changes without reporting a connected state,
-  while IPv4-only tunnels do not require IPv6 availability.
+  instances running under that user account, while pre-apply kernel/OS route
+  and rule checks still fail closed across users.
 - Outer OpenVPN transport endpoints are excluded using the exact active socket
   remote IP selected by the dialer (`TunnelGeneration.RemoteAddr`, with no
   second DNS lookup); if an active hostname remote cannot be identified or a
-  proposed route would capture it, route installation fails closed with
-  `ErrPolicy`.
+  proposed route (including a connected subnet route on Windows) would capture
+  it, route installation fails closed with `ErrPolicy`.
 - Pushed routes carrying an explicit `gateway` or `metric` are unsupported and
   rejected fail-closed in managed mode (only on-link routes without gateway or
   metric matching `--route-allow` are accepted).
 - `redirect-gateway`, `redirect-private`, `excluded-routes`, `block-outside-dns`
   and default `/0` routes are unsupported in managed mode and rejected
-  fail-closed (host `main` routing tables are never flushed or replaced).
+  fail-closed (host `main` / active routing tables are never flushed or
+  replaced).
 - Only explicit split DNS (`--dns-allow` together with `--dns-domain`, matching
   server `resolve_domains`) is supported; unrestricted global DNS metadata
   (`domain`, `search_domains`, or servers without `resolve_domains`) is
