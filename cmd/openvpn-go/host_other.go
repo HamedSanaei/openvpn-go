@@ -44,6 +44,10 @@ func defaultPlatformJournalDir(string) (string, error) {
 	return "", tun.ErrUnsupported
 }
 
+func defaultPlatformScopeDir() (string, error) {
+	return "", tun.ErrUnsupported
+}
+
 func openPlatformJournal(string) (noopJournal, error) {
 	return noopJournal{}, tun.ErrUnsupported
 }
@@ -56,7 +60,7 @@ func reservePlatformScope(string, uint32, uint32) (noopScopeLock, error) {
 	return noopScopeLock{}, tun.ErrUnsupported
 }
 
-func setInterfaceLinkUp(context.Context, string, int) (func(), error) {
+func setInterfaceLinkUp(context.Context, string, int, bool, bool) (func(), error) {
 	return nil, tun.ErrUnsupported
 }
 

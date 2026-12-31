@@ -64,25 +64,41 @@ func newPlatformHostBackend(link string, table uint32, enableDNS bool) (hostnet.
 	return hostnet.WindowsBackend(link, table, enableDNS)
 }
 
-func defaultPlatformJournalDir(devName string) (string, error) {
+func defaultPlatformStateDir() (string, error) {
 	if windows.GetCurrentProcessToken().IsElevated() {
 		base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
 		if err != nil || strings.TrimSpace(base) == "" {
 			base = strings.TrimSpace(os.Getenv("ProgramData"))
 		}
 		if base == "" || !filepath.IsAbs(base) {
-			return "", fmt.Errorf("cannot determine protected ProgramData state directory; pass --journal-dir explicitly")
+			return "", fmt.Errorf("cannot determine protected ProgramData state directory")
 		}
-		return filepath.Join(filepath.Clean(base), "openvpn-go", "state", "journal-"+devName), nil
+		return filepath.Join(filepath.Clean(base), "openvpn-go", "state"), nil
 	}
 	base, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
 	if err != nil || strings.TrimSpace(base) == "" {
 		base = strings.TrimSpace(os.Getenv("LOCALAPPDATA"))
 	}
 	if base == "" || !filepath.IsAbs(base) {
-		return "", fmt.Errorf("cannot determine private LocalAppData state directory; pass --journal-dir explicitly")
+		return "", fmt.Errorf("cannot determine private LocalAppData state directory")
 	}
-	return filepath.Join(filepath.Clean(base), "openvpn-go", "state", "journal-"+devName), nil
+	return filepath.Join(filepath.Clean(base), "openvpn-go", "state"), nil
+}
+
+func defaultPlatformJournalDir(devName string) (string, error) {
+	base, err := defaultPlatformStateDir()
+	if err != nil {
+		return "", fmt.Errorf("%w; pass --journal-dir explicitly", err)
+	}
+	return filepath.Join(base, "journal-"+devName), nil
+}
+
+func defaultPlatformScopeDir() (string, error) {
+	base, err := defaultPlatformStateDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine shared scope reservation directory: %w", err)
+	}
+	return filepath.Join(base, "scopes"), nil
 }
 
 func openPlatformJournal(dir string) (*hostnet.FileJournal, error) {
@@ -96,6 +112,16 @@ func reservePlatformScope(dir string, table, priority uint32) (*hostnet.ScopeLoc
 	return hostnet.ReserveScope(dir, table, priority)
 }
 
+type windowsCommandRunner func(ctx context.Context, path string, args ...string) error
+
+var runWindowsNetsh windowsCommandRunner = func(ctx context.Context, path string, args ...string) error {
+	return exec.CommandContext(ctx, path, args...).Run()
+}
+
+var newWindowsServerBackend = func(link string, table uint32) (hostnet.Backend, error) {
+	return hostnet.WindowsBackend(link, table, false)
+}
+
 func windowsNetshPath() (string, error) {
 	sysDir, err := windows.GetSystemDirectory()
 	if err != nil {
@@ -104,32 +130,48 @@ func windowsNetshPath() (string, error) {
 	return filepath.Join(sysDir, "netsh.exe"), nil
 }
 
-func setInterfaceLinkUp(ctx context.Context, link string, mtu int) (func(), error) {
+func setInterfaceLinkUp(ctx context.Context, link string, mtu int, ipv4, ipv6 bool) (func(), error) {
+	if mtu < 68 || mtu > 16360 || (ipv6 && mtu < 1280) {
+		return nil, fmt.Errorf("MTU %d out of supported range for %q", mtu, link)
+	}
+	if !ipv4 && !ipv6 {
+		return nil, fmt.Errorf("no address family configured for %q", link)
+	}
 	netsh, err := windowsNetshPath()
 	if err != nil {
 		return nil, err
 	}
 	mtuStr := strconv.Itoa(mtu)
-	if err := exec.CommandContext(ctx, netsh, "interface", "ipv4", "set", "subinterface", link, "mtu="+mtuStr, "store=active").Run(); err != nil {
-		return nil, fmt.Errorf("set IPv4 MTU %d on %q: %w", mtu, link, err)
+	if ipv4 {
+		if err := runWindowsNetsh(ctx, netsh, "interface", "ipv4", "set", "subinterface", link, "mtu="+mtuStr, "store=active"); err != nil {
+			return nil, fmt.Errorf("set IPv4 MTU %d on %q: %w", mtu, link, err)
+		}
 	}
-	_ = exec.CommandContext(ctx, netsh, "interface", "ipv6", "set", "subinterface", link, "mtu="+mtuStr, "store=active").Run()
+	if ipv6 {
+		if err := runWindowsNetsh(ctx, netsh, "interface", "ipv6", "set", "subinterface", link, "mtu="+mtuStr, "store=active"); err != nil {
+			return nil, fmt.Errorf("set IPv6 MTU %d on %q: %w", mtu, link, err)
+		}
+	}
 	return func() {}, nil
 }
 
 func applyPlatformServerInterface(ctx context.Context, plan hostnet.Plan, mtu int) error {
-	if _, err := setInterfaceLinkUp(ctx, plan.Link, mtu); err != nil {
-		return err
-	}
-	backend, err := hostnet.WindowsBackend(plan.Link, plan.Table, false)
+	hasIPv4, hasIPv6 := planAddressFamilies(plan)
+	backend, err := newWindowsServerBackend(plan.Link, plan.Table)
 	if err != nil {
 		return err
 	}
-	return backend.Apply(ctx, plan)
+	if err := backend.Apply(ctx, plan); err != nil {
+		return err
+	}
+	if _, err := setInterfaceLinkUp(ctx, plan.Link, mtu, hasIPv4, hasIPv6); err != nil {
+		return err
+	}
+	return nil
 }
 
 func clearPlatformServerInterface(ctx context.Context, plan hostnet.Plan) error {
-	backend, err := hostnet.WindowsBackend(plan.Link, plan.Table, false)
+	backend, err := newWindowsServerBackend(plan.Link, plan.Table)
 	if err != nil {
 		return err
 	}

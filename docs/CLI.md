@@ -76,7 +76,7 @@ Additional `client run` flags:
 | `--route-allow CIDRS` | empty | Comma-separated canonical CIDRs authorized for pushed routes (empty ignores pushed routes) |
 | `--dns-allow IPS` | empty | Comma-separated DNS server IPs authorized for split DNS (requires `--dns-domain`) |
 | `--dns-domain DOMAINS` | empty | Comma-separated DNS domains authorized for split DNS (requires `--dns-allow`) |
-| `--journal-dir DIR` | private per-user or system state dir | Private, non-symlink/non-reparse journal directory (`/var/lib/openvpn-go/journal-<tun>` or `$XDG_STATE_HOME/openvpn-go/journal-<tun>` / `~/.local/state/openvpn-go/journal-<tun>` on Linux; `%ProgramData%\openvpn-go\state\journal-<tun>` or `%LOCALAPPDATA%\openvpn-go\state\journal-<tun>` on Windows) |
+| `--journal-dir DIR` | private per-user or system state dir | Private, non-symlink/non-reparse journal directory (`/var/lib/openvpn-go/journal-<tun>` or `$XDG_STATE_HOME/openvpn-go/journal-<tun>` / `~/.local/state/openvpn-go/journal-<tun>` on Linux; `%ProgramData%\openvpn-go\state\journal-<tun>` or `%LOCALAPPDATA%\openvpn-go\state\journal-<tun>` on Windows). Scope lock reservations are stored independently in the shared platform state directory (`.../scopes`), never derived from `--journal-dir`. |
 | `--wintun-dll PATH` | auto fixed paths | Explicit absolute path to verified official `wintun.dll` on Windows |
 | `--service` | `false` | Run under native OS service lifecycle (Windows SCM / non-interactive); also accepted by `client validate` to enforce non-interactive checks (interactive `SCRV1`/`CRV1`/`OPEN_URL` challenge profiles are rejected) |
 | `--service-name NAME` | `openvpn-go-client` | Windows SCM service name when `--service` is set |
@@ -91,8 +91,25 @@ IPv4/IPv6 policy rules at its reserved injective priority (`--rule-priority` or
 explicitly allowlisted routes/split-DNS:
 
 - Two concurrent managed clients cannot share the same `--table` or rule
-  priority; atomic scope locks and pre-apply foreign-rule checks fail closed
-  before touching any host interface or route.
+  priority; atomic scope locks and pre-apply foreign-route and foreign-rule
+  checks fail closed before saving a journal or touching any host interface or
+  route. Pre-existing foreign IPv4/IPv6 routes in the selected routing table
+  are never flushed, deleted or replaced.
+- Scope reservations are resolved from one stable shared platform state
+  directory independent of `--journal-dir`: `/var/lib/openvpn-go/scopes` for
+  root/systemd system services on Linux, `%ProgramData%\openvpn-go\state\scopes`
+  for elevated/SCM system services on Windows, and the caller's private
+  per-user state directory (`$XDG_STATE_HOME/openvpn-go/scopes` or
+  `~/.local/state/openvpn-go/scopes` on Linux; `%LOCALAPPDATA%\openvpn-go\state\scopes`
+  on Windows) for non-privileged user invocations. All system-service instances
+  share the host-level reservation directory; user-level reservations coordinate
+  instances running under that user account, while pre-apply kernel table/rule
+  checks still fail closed across users.
+- On Windows, IPv4 MTU configuration is applied when IPv4 is active and IPv6
+  MTU configuration is applied and strictly enforced whenever IPv6 is active
+  for the client or server tunnel; required IPv6 MTU errors fail closed and
+  roll back hostnet/interface changes without reporting a connected state,
+  while IPv4-only tunnels do not require IPv6 availability.
 - Outer OpenVPN transport endpoints are excluded using the exact active socket
   remote IP selected by the dialer (`TunnelGeneration.RemoteAddr`, with no
   second DNS lookup); if an active hostname remote cannot be identified or a

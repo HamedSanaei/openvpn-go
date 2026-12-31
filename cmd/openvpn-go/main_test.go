@@ -742,7 +742,8 @@ func TestServerToManagedClientSplitDNSEndToEnd(t *testing.T) {
 		}, nil, &cliOut1, &cliErr1, runtimeHooks{
 			openTUN:        func(cfg tun.Config) (tunnel.PacketConn, string, error) { return cliSide1, cfg.Name, nil },
 			newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) { return rec1, nil },
-			setLinkUp:      func(context.Context, string, int) (func(), error) { return func() {}, nil },
+			scopeDir:       func() (string, error) { return filepath.Join(dir, "shared-scopes"), nil },
+			setLinkUp:      func(context.Context, string, int, bool, bool) (func(), error) { return func() {}, nil },
 		})
 	}()
 
@@ -796,10 +797,14 @@ func TestServerToManagedClientSplitDNSEndToEnd(t *testing.T) {
 	}, nil, &cliOut2, &cliErr2, runtimeHooks{
 		openTUN:        func(cfg tun.Config) (tunnel.PacketConn, string, error) { return cliSide2, cfg.Name, nil },
 		newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) { return rec2, nil },
-		setLinkUp:      func(context.Context, string, int) (func(), error) { return func() {}, nil },
+		scopeDir:       func() (string, error) { return filepath.Join(dir, "shared-scopes"), nil },
+		setLinkUp:      func(context.Context, string, int, bool, bool) (func(), error) { return func() {}, nil },
 	})
 	if code2 == exitOK {
 		t.Fatalf("unauthorized split-DNS domain unexpectedly succeeded")
+	}
+	if strings.Contains(cliOut2.String(), "connected:") {
+		t.Fatalf("unauthorized split-DNS reported connected status: %s", cliOut2.String())
 	}
 	rec2.mu.Lock()
 	applied2 := len(rec2.applied)
@@ -832,6 +837,31 @@ func TestDefaultJournalDirIsStableAndPrivate(t *testing.T) {
 	tmpClean := filepath.Clean(os.TempDir())
 	if strings.HasPrefix(strings.ToLower(filepath.Clean(first)), strings.ToLower(tmpClean+string(os.PathSeparator))) {
 		t.Fatalf("default journal dir %q must not live inside shared temp dir %q", first, tmpClean)
+	}
+
+	scopeFirst, err := defaultPlatformScopeDir()
+	if err != nil {
+		t.Fatalf("defaultPlatformScopeDir = %v", err)
+	}
+	scopeSecond, err := defaultPlatformScopeDir()
+	if err != nil {
+		t.Fatalf("second defaultPlatformScopeDir = %v", err)
+	}
+	if scopeFirst != scopeSecond {
+		t.Fatalf("default scope dir is not stable across restarts: %q vs %q", scopeFirst, scopeSecond)
+	}
+	if !filepath.IsAbs(scopeFirst) || filepath.Base(scopeFirst) != "scopes" {
+		t.Fatalf("unexpected default scope dir: %q", scopeFirst)
+	}
+	if strings.HasPrefix(strings.ToLower(filepath.Clean(scopeFirst)), strings.ToLower(tmpClean+string(os.PathSeparator))) {
+		t.Fatalf("default scope dir %q must not live inside shared temp dir %q", scopeFirst, tmpClean)
+	}
+	otherJournal, err := defaultPlatformJournalDir("ovpn9")
+	if err != nil {
+		t.Fatalf("defaultPlatformJournalDir(ovpn9) = %v", err)
+	}
+	if filepath.Dir(first) != filepath.Dir(otherJournal) || filepath.Join(filepath.Dir(first), "scopes") != scopeFirst {
+		t.Fatalf("scope dir %q does not share stable platform state dir with journals %q / %q", scopeFirst, first, otherJournal)
 	}
 }
 
@@ -1182,29 +1212,37 @@ func TestClientManagedScopeConflictAndLinuxServiceTableRequirement(t *testing.T)
 		t.Fatal(err)
 	}
 
-	// Pre-acquire table 1055 in the shared scope dir; managed client run must
-	// fail closed BEFORE opening any TUN device.
-	jDir := filepath.Join(dir, "state", "journal-ovpn1")
-	scopeDir := filepath.Join(filepath.Dir(jDir), "scopes")
-	lock, err := hostnet.ReserveScope(scopeDir, 1055, 1055)
+	// Pre-acquire table 1055 in the shared scope dir (completely independent of
+	// --journal-dir's parent); managed client run must fail closed BEFORE
+	// opening any TUN device or touching host configuration.
+	sharedScopeDir := filepath.Join(dir, "platform-state", "scopes")
+	jDir := filepath.Join(dir, "custom-parent-a", "journal-ovpn1")
+	lock, err := hostnet.ReserveScope(sharedScopeDir, 1055, 1055)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer lock.Close()
 
 	tunOpened := false
+	backendCreated := false
 	var stdout, stderr bytes.Buffer
 	code := run(t.Context(), []string{
 		"client", "run", "--config", profilePath,
 		"--mode", "managed", "--table", "1055", "--journal-dir", jDir,
 	}, nil, &stdout, &stderr, runtimeHooks{
+		scopeDir: func() (string, error) { return sharedScopeDir, nil },
 		openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
 			tunOpened = true
 			return nil, "", errors.New("should not open TUN on scope conflict")
 		},
+		newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) {
+			backendCreated = true
+			return nil, errors.New("should not create backend on scope conflict")
+		},
 	})
-	if code != exitRuntime || tunOpened || !strings.Contains(stderr.String(), "already in use") {
-		t.Fatalf("scope conflict = (code=%d tunOpened=%t stderr=%q), want exitRuntime before TUN open", code, tunOpened, stderr.String())
+	if code != exitRuntime || tunOpened || backendCreated || !strings.Contains(stderr.String(), "already in use") {
+		t.Fatalf("scope conflict = (code=%d tunOpened=%t backendCreated=%t stderr=%q), want exitRuntime before TUN open",
+			code, tunOpened, backendCreated, stderr.String())
 	}
 
 	// Table > 30000 without explicit --rule-priority fails config validation before TUN open.
@@ -1214,6 +1252,7 @@ func TestClientManagedScopeConflictAndLinuxServiceTableRequirement(t *testing.T)
 		"client", "run", "--config", profilePath,
 		"--mode", "managed", "--table", "40000", "--journal-dir", jDir,
 	}, nil, &stdout, &stderr, runtimeHooks{
+		scopeDir: func() (string, error) { return sharedScopeDir, nil },
 		openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
 			tunOpened = true
 			return nil, "", errors.New("should not open TUN")
@@ -1233,6 +1272,7 @@ func TestClientManagedScopeConflictAndLinuxServiceTableRequirement(t *testing.T)
 			"client", "run", "--config", profilePath,
 			"--mode", "managed", "--service", "--journal-dir", jDir,
 		}, nil, &stdout, &stderr, runtimeHooks{
+			scopeDir: func() (string, error) { return sharedScopeDir, nil },
 			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
 				tunOpened = true
 				return nil, "", errors.New("should not open TUN")
@@ -1241,5 +1281,297 @@ func TestClientManagedScopeConflictAndLinuxServiceTableRequirement(t *testing.T)
 		if code != exitConfig || tunOpened {
 			t.Fatalf("Linux --service without explicit table = (code=%d tunOpened=%t stderr=%q), want exitConfig", code, tunOpened, stderr.String())
 		}
+	}
+}
+
+func TestClientScopeReservationIndependentOfJournalPaths(t *testing.T) {
+	dir := t.TempDir()
+	pki, _, _, _ := writeTestPKI(t, dir)
+	ovpn := fmt.Sprintf(
+		"client\ndev tun\nproto udp\nremote 127.0.0.1 1194\nremote-cert-tls server\n<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n",
+		string(pki.CA), string(pki.Client.Certificate), string(pki.Client.PrivateKey),
+	)
+	profilePath := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(profilePath, []byte(ovpn), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	runMatrix := func(t *testing.T, scopeHook func() (string, error)) {
+		t.Helper()
+		jParentSame1 := filepath.Join(dir, "same-parent", "journal-1")
+		jParentSame2 := filepath.Join(dir, "same-parent", "journal-2")
+		jParentDiffA := filepath.Join(dir, "parent-alpha", "nested", "journal-a")
+		jParentDiffB := filepath.Join(dir, "parent-beta", "other", "journal-b")
+		jParentDiffC := filepath.Join(dir, "parent-gamma", "journal-c")
+
+		// Start client 1 holding table 1070 / priority 1070; pause inside openTUN
+		// so its live process-exclusive OS scope lock stays held while concurrent
+		// CLI invocations run with various --journal-dir parents and table/priority pairs.
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var releaseOnce sync.Once
+		stopFirst := func() {
+			releaseOnce.Do(func() {
+				close(releaseFirst)
+			})
+		}
+		firstDone := make(chan int, 1)
+		var firstOut, firstErr bytes.Buffer
+		go func() {
+			firstDone <- run(t.Context(), []string{
+				"client", "run", "--config", profilePath,
+				"--mode", "managed", "--tun", "ovpn1",
+				"--table", "1070", "--journal-dir", jParentSame1,
+			}, nil, &firstOut, &firstErr, runtimeHooks{
+				scopeDir: scopeHook,
+				openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+					close(firstEntered)
+					<-releaseFirst
+					return nil, "", errors.New("stop first client")
+				},
+			})
+		}()
+		t.Cleanup(func() {
+			stopFirst()
+			select {
+			case <-firstDone:
+			default:
+			}
+		})
+		<-firstEntered
+
+		assertConflict := func(name string, extraArgs []string, jDir string) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				tunOpened := false
+				backendCreated := false
+				linkUpCalled := false
+				var stdout, stderr bytes.Buffer
+				args := append([]string{
+					"client", "run", "--config", profilePath,
+					"--mode", "managed", "--tun", "ovpn2",
+					"--journal-dir", jDir,
+				}, extraArgs...)
+				code := run(t.Context(), args, nil, &stdout, &stderr, runtimeHooks{
+					scopeDir: scopeHook,
+					openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+						tunOpened = true
+						return nil, "", errors.New("unexpected openTUN")
+					},
+					newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) {
+						backendCreated = true
+						return nil, errors.New("unexpected backend")
+					},
+					setLinkUp: func(context.Context, string, int, bool, bool) (func(), error) {
+						linkUpCalled = true
+						return nil, errors.New("unexpected setLinkUp")
+					},
+				})
+				if code != exitRuntime {
+					t.Fatalf("code = %d, want %d (stderr=%q)", code, exitRuntime, stderr.String())
+				}
+				if tunOpened || backendCreated || linkUpCalled {
+					t.Fatalf("failed reservation created partial host setup: tun=%t backend=%t linkUp=%t", tunOpened, backendCreated, linkUpCalled)
+				}
+				if strings.Contains(stdout.String(), "connected:") {
+					t.Fatalf("failed reservation reported connected: %q", stdout.String())
+				}
+				if _, err := os.Stat(jDir); !os.IsNotExist(err) {
+					t.Fatalf("failed reservation unexpectedly created journal dir %q", jDir)
+				}
+			})
+		}
+
+		// Same table & priority with different journal dirs under the SAME parent.
+		assertConflict("same_parent_same_table_same_priority", []string{"--table", "1070"}, jParentSame2)
+
+		// Same table & priority with different journal dirs under DIFFERENT parents.
+		assertConflict("different_parent_same_table_same_priority", []string{"--table", "1070"}, jParentDiffA)
+
+		// Different table (>30000) with SAME explicit priority under DIFFERENT parent.
+		assertConflict("different_parent_different_table_same_explicit_priority", []string{"--table", "40070", "--rule-priority", "1070"}, jParentDiffB)
+
+		// Different table AND different priority under DIFFERENT parent succeeds concurrently.
+		t.Run("different_parent_different_table_and_priority_succeeds", func(t *testing.T) {
+			secondEntered := make(chan struct{})
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), []string{
+				"client", "run", "--config", profilePath,
+				"--mode", "managed", "--tun", "ovpn3",
+				"--table", "1071", "--rule-priority", "1071",
+				"--journal-dir", jParentDiffC,
+			}, nil, &stdout, &stderr, runtimeHooks{
+				scopeDir: scopeHook,
+				openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+					close(secondEntered)
+					return nil, "", errors.New("stop second client after reservation")
+				},
+			})
+			select {
+			case <-secondEntered:
+			default:
+				t.Fatalf("distinct table/priority did not acquire scope lock (code=%d stderr=%q)", code, stderr.String())
+			}
+		})
+
+		// Releasing the first client's scope lock permits clean reacquisition of table 1070 / priority 1070.
+		stopFirst()
+		<-firstDone
+
+		t.Run("reacquire_after_first_release_succeeds", func(t *testing.T) {
+			reacquired := false
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), []string{
+				"client", "run", "--config", profilePath,
+				"--mode", "managed", "--tun", "ovpn4",
+				"--table", "1070", "--journal-dir", jParentDiffA,
+			}, nil, &stdout, &stderr, runtimeHooks{
+				scopeDir: scopeHook,
+				openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+					reacquired = true
+					return nil, "", errors.New("stop after reacquisition")
+				},
+			})
+			if !reacquired {
+				t.Fatalf("failed to reacquire scope lock after release (code=%d stderr=%q)", code, stderr.String())
+			}
+		})
+	}
+
+	t.Run("shared_platform_scope_dir", func(t *testing.T) {
+		shared := filepath.Join(t.TempDir(), "global-state", "scopes")
+		runMatrix(t, func() (string, error) { return shared, nil })
+	})
+
+	// On non-root Linux, also exercise the literal default (hooks.scopeDir == nil)
+	// path via XDG_STATE_HOME to verify CLI default path selection end-to-end.
+	if runtime.GOOS == "linux" && os.Geteuid() != 0 {
+		t.Run("linux_default_cli_scope_path_selection", func(t *testing.T) {
+			xdg := filepath.Join(t.TempDir(), "xdg-state")
+			t.Setenv("XDG_STATE_HOME", xdg)
+			runMatrix(t, nil)
+			if _, err := os.Stat(filepath.Join(xdg, "openvpn-go", "scopes", "table-1070.lock")); err != nil {
+				t.Fatalf("expected default scope lock file under XDG_STATE_HOME: %v", err)
+			}
+		})
+	}
+
+	// Unopenable / insecure shared scope directory must fail closed before TUN open.
+	t.Run("unopenable_shared_scope_dir_fails_closed", func(t *testing.T) {
+		blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+		if err := os.WriteFile(blockerFile, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tunOpened := false
+		var stdout, stderr bytes.Buffer
+		code := run(t.Context(), []string{
+			"client", "run", "--config", profilePath,
+			"--mode", "managed", "--table", "1075",
+			"--journal-dir", filepath.Join(dir, "clean-j"),
+		}, nil, &stdout, &stderr, runtimeHooks{
+			scopeDir: func() (string, error) { return filepath.Join(blockerFile, "scopes"), nil },
+			openTUN: func(tun.Config) (tunnel.PacketConn, string, error) {
+				tunOpened = true
+				return nil, "", errors.New("unexpected openTUN")
+			},
+		})
+		if code != exitRuntime || tunOpened {
+			t.Fatalf("unopenable scope dir = (code=%d tunOpened=%t stderr=%q), want exitRuntime before TUN open", code, tunOpened, stderr.String())
+		}
+	})
+}
+
+func TestManagedClientDoesNotReportConnectedWhenLinkSetupFails(t *testing.T) {
+	dir := t.TempDir()
+	pki, _, _, _ := writeTestPKI(t, dir)
+	port := reserveLoopbackPort(t)
+
+	configureFalse := false
+	requirePurposeFalse := false
+	srvCfg := defaultServerTemplate()
+	srvCfg.Network = "udp"
+	srvCfg.Listen = fmt.Sprintf("127.0.0.1:%d", port)
+	srvCfg.RequireClientPurpose = &requirePurposeFalse
+	srvCfg.Gateway = "10.49.0.1/24"
+	srvCfg.GatewayIPv6 = "fd00:49::1/64"
+	srvCfg.ConfigureInterface = &configureFalse
+	srvPath := filepath.Join(dir, "server.json")
+	raw, _ := json.Marshal(srvCfg)
+	if err := os.WriteFile(srvPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	clientProfile := fmt.Sprintf(
+		"client\ndev tun\nproto udp\nremote 127.0.0.1 %d\nremote-cert-tls server\n<ca>\n%s\n</ca>\n<cert>\n%s\n</cert>\n<key>\n%s\n</key>\n",
+		port, string(pki.CA), string(pki.Client.Certificate), string(pki.Client.PrivateKey),
+	)
+	clientPath := filepath.Join(dir, "client.ovpn")
+	if err := os.WriteFile(clientPath, []byte(clientProfile), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	serverSide, serverHost := testkit.PacketPipe(16, 2048)
+	defer serverHost.Close()
+	srvCtx, srvCancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer srvCancel()
+	var srvOut, srvErr bytes.Buffer
+	srvDone := make(chan int, 1)
+	go func() {
+		srvDone <- run(srvCtx, []string{"server", "run", "--config", srvPath}, nil, &srvOut, &srvErr, runtimeHooks{
+			openTUN: func(cfg tun.Config) (tunnel.PacketConn, string, error) { return serverSide, cfg.Name, nil },
+		})
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	cliSide, cliHost := testkit.PacketPipe(16, 2048)
+	defer cliHost.Close()
+	rec := &recordingHostBackend{}
+	jDir := filepath.Join(dir, "journal-mtu-fail")
+	var gotV4, gotV6 bool
+	var cliOut, cliErr bytes.Buffer
+	code := run(t.Context(), []string{
+		"client", "run",
+		"--config", clientPath,
+		"--mode", "managed",
+		"--tun", "ovpnmtu0",
+		"--journal-dir", jDir,
+		"--server-trust", "common-name",
+		"--server-name", testkit.TestServerName,
+	}, nil, &cliOut, &cliErr, runtimeHooks{
+		openTUN:        func(cfg tun.Config) (tunnel.PacketConn, string, error) { return cliSide, cfg.Name, nil },
+		newHostBackend: func(string, uint32, bool) (hostnet.Backend, error) { return rec, nil },
+		scopeDir:       func() (string, error) { return filepath.Join(dir, "scopes"), nil },
+		setLinkUp: func(_ context.Context, _ string, _ int, ipv4, ipv6 bool) (func(), error) {
+			gotV4, gotV6 = ipv4, ipv6
+			return nil, errors.New("simulated IPv6 MTU failure")
+		},
+	})
+	srvCancel()
+	<-srvDone
+
+	if code != exitRuntime {
+		t.Fatalf("client exit = %d, want %d (stderr=%q)", code, exitRuntime, cliErr.String())
+	}
+	if !gotV4 || !gotV6 {
+		t.Fatalf("setLinkUp received families ipv4=%t ipv6=%t, want true/true", gotV4, gotV6)
+	}
+	if strings.Contains(cliOut.String(), "connected:") {
+		t.Fatalf("client reported connected status despite MTU setup failure: %q", cliOut.String())
+	}
+	if !strings.Contains(cliErr.String(), "simulated IPv6 MTU failure") {
+		t.Fatalf("stderr missing MTU failure diagnostic: %q", cliErr.String())
+	}
+	if _, err := os.Stat(filepath.Join(jDir, "lease.json")); !os.IsNotExist(err) {
+		t.Fatalf("journal lease.json remained after MTU failure: err=%v", err)
+	}
+	rec.mu.Lock()
+	applied, cleared := len(rec.applied), len(rec.cleared)
+	rec.mu.Unlock()
+	if runtime.GOOS == "windows" {
+		if applied != 1 || cleared != 1 {
+			t.Fatalf("Windows rollback mismatch after MTU failure: applied=%d cleared=%d, want 1/1", applied, cleared)
+		}
+	} else if applied != 0 || cleared != 0 {
+		t.Fatalf("non-Windows hostnet mutated despite link-up failure: applied=%d cleared=%d", applied, cleared)
 	}
 }

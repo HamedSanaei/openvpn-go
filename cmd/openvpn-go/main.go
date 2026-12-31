@@ -11,7 +11,6 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -36,7 +35,8 @@ const (
 type runtimeHooks struct {
 	openTUN              func(tun.Config) (tunnel.PacketConn, string, error)
 	newHostBackend       func(link string, table uint32, enableDNS bool) (hostnet.Backend, error)
-	setLinkUp            func(ctx context.Context, link string, mtu int) (func(), error)
+	scopeDir             func() (string, error)
+	setLinkUp            func(ctx context.Context, link string, mtu int, ipv4, ipv6 bool) (func(), error)
 	applyServerInterface func(ctx context.Context, plan hostnet.Plan, mtu int) error
 	clearServerInterface func(ctx context.Context, plan hostnet.Plan) error
 }
@@ -51,6 +51,7 @@ func defaultHooks() runtimeHooks {
 			return dev, dev.Name(), nil
 		},
 		newHostBackend:       newPlatformHostBackend,
+		scopeDir:             defaultPlatformScopeDir,
 		setLinkUp:            setInterfaceLinkUp,
 		applyServerInterface: applyPlatformServerInterface,
 		clearServerInterface: clearPlatformServerInterface,
@@ -94,6 +95,9 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	}
 	if hooks.newHostBackend == nil {
 		hooks.newHostBackend = newPlatformHostBackend
+	}
+	if hooks.scopeDir == nil {
+		hooks.scopeDir = defaultPlatformScopeDir
 	}
 	if hooks.setLinkUp == nil {
 		hooks.setLinkUp = setInterfaceLinkUp
@@ -766,11 +770,15 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 					return fmt.Errorf("resolve hostnet journal path: %w", dirErr)
 				}
 			}
+			scopeDir, scopeErr := hooks.scopeDir()
+			if scopeErr != nil {
+				return fmt.Errorf("resolve hostnet scope reservation directory: %w", scopeErr)
+			}
 			effPrio := uint32(*rulePriority)
 			if effPrio == 0 {
 				effPrio = uint32(*table)
 			}
-			scopeLock, lockErr := reservePlatformScope(filepath.Join(filepath.Dir(jDir), "scopes"), uint32(*table), effPrio)
+			scopeLock, lockErr := reservePlatformScope(scopeDir, uint32(*table), effPrio)
 			if lockErr != nil {
 				return fmt.Errorf("reserve hostnet routing table %d / priority %d: %w", *table, effPrio, lockErr)
 			}
@@ -798,10 +806,9 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 			return err
 		}
 		info, _ := c.ControlInfo()
-		fmt.Fprintf(stdout, "connected: cipher=%s tun=%s ipv4=%s ipv6=%s mtu=%d\n",
-			info.DataCipher, devName, info.Tunnel.IPv4, info.Tunnel.IPv6, info.MaxTunnelPacketSize)
-
 		if netMode == "manual" {
+			fmt.Fprintf(stdout, "connected: cipher=%s tun=%s ipv4=%s ipv6=%s mtu=%d\n",
+				info.DataCipher, devName, info.Tunnel.IPv4, info.Tunnel.IPv6, info.MaxTunnelPacketSize)
 			return c.Run(runCtx, dev)
 		}
 
@@ -833,17 +840,65 @@ func runClientRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 		if err := ctrl.Recover(runCtx); err != nil {
 			return fmt.Errorf("recover pending hostnet lease: %w", err)
 		}
-		effectiveMTU := *mtu
-		if info.MaxTunnelPacketSize > 0 && info.MaxTunnelPacketSize < effectiveMTU {
-			effectiveMTU = info.MaxTunnelPacketSize
-		}
-		linkDown, err := hooks.setLinkUp(runCtx, devName, effectiveMTU)
-		if err != nil {
-			return err
-		}
-		defer linkDown()
 
-		return c.RunConfigured(runCtx, dev, ctrl.Configure)
+		var configureErr error
+		configure := func(cfgCtx context.Context, gen client.TunnelGeneration) (func(), error) {
+			effectiveMTU := *mtu
+			if gen.Control.MaxTunnelPacketSize > 0 && gen.Control.MaxTunnelPacketSize < effectiveMTU {
+				effectiveMTU = gen.Control.MaxTunnelPacketSize
+			}
+			hasIPv4, hasIPv6 := tunnelAddressFamilies(gen.Control.Tunnel)
+			var rollback, linkDown func()
+			var err error
+			if runtime.GOOS == "windows" {
+				// Wintun is already active; apply and journal hostnet state first so
+				// required IPv4/IPv6 MTU setup failures trigger transactional rollback.
+				rollback, err = ctrl.Configure(cfgCtx, gen)
+				if err != nil {
+					configureErr = err
+					return nil, err
+				}
+				linkDown, err = hooks.setLinkUp(cfgCtx, devName, effectiveMTU, hasIPv4, hasIPv6)
+				if err != nil {
+					rollback()
+					if cleanupErr := ctrl.CleanupError(); cleanupErr != nil {
+						configureErr = errors.Join(err, cleanupErr)
+						return nil, tunnelCleanupFailedError{err: configureErr}
+					}
+					configureErr = err
+					return nil, err
+				}
+			} else {
+				// On Linux, bring the TUN link up before iproute2 installs routes on it.
+				linkDown, err = hooks.setLinkUp(cfgCtx, devName, effectiveMTU, hasIPv4, hasIPv6)
+				if err != nil {
+					configureErr = err
+					return nil, err
+				}
+				rollback, err = ctrl.Configure(cfgCtx, gen)
+				if err != nil {
+					linkDown()
+					configureErr = err
+					return nil, err
+				}
+			}
+			fmt.Fprintf(stdout, "connected: cipher=%s tun=%s ipv4=%s ipv6=%s mtu=%d\n",
+				gen.Control.DataCipher, devName, gen.Control.Tunnel.IPv4, gen.Control.Tunnel.IPv6, gen.Control.MaxTunnelPacketSize)
+			return func() {
+				if runtime.GOOS == "windows" {
+					linkDown()
+					rollback()
+				} else {
+					rollback()
+					linkDown()
+				}
+			}, nil
+		}
+		err = c.RunConfigured(runCtx, dev, configure)
+		if err != nil && configureErr != nil {
+			return fmt.Errorf("%w: %w", err, configureErr)
+		}
+		return err
 	})
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		fmt.Fprintln(stderr, "openvpn-go client run:", runErr)
@@ -1205,4 +1260,52 @@ func runServerRun(ctx context.Context, args []string, stdout, stderr io.Writer, 
 	}
 	fmt.Fprintln(stdout, "openvpn-go server stopped")
 	return exitOK
+}
+
+type tunnelCleanupFailedError struct {
+	err error
+}
+
+func (e tunnelCleanupFailedError) Error() string             { return e.err.Error() }
+func (e tunnelCleanupFailedError) Unwrap() error             { return e.err }
+func (e tunnelCleanupFailedError) TunnelCleanupFailed() bool { return true }
+
+func tunnelAddressFamilies(cfg tunnel.Configuration) (ipv4, ipv6 bool) {
+	ipv4 = cfg.IPv4.IsValid() || cfg.GatewayIPv4.IsValid()
+	ipv6 = cfg.IPv6.IsValid() || cfg.IPv6Peer.IsValid() || cfg.GatewayIPv6.IsValid()
+	for _, r := range cfg.Routes() {
+		if !r.Destination.IsValid() {
+			continue
+		}
+		if r.Destination.Addr().Is4() {
+			ipv4 = true
+		} else if r.Destination.Addr().Is6() {
+			ipv6 = true
+		}
+	}
+	return ipv4, ipv6
+}
+
+func planAddressFamilies(plan hostnet.Plan) (ipv4, ipv6 bool) {
+	for _, pfx := range plan.Addresses {
+		if !pfx.IsValid() {
+			continue
+		}
+		if pfx.Addr().Is4() {
+			ipv4 = true
+		} else if pfx.Addr().Is6() {
+			ipv6 = true
+		}
+	}
+	for _, pfx := range plan.Routes {
+		if !pfx.IsValid() {
+			continue
+		}
+		if pfx.Addr().Is4() {
+			ipv4 = true
+		} else if pfx.Addr().Is6() {
+			ipv6 = true
+		}
+	}
+	return ipv4, ipv6
 }

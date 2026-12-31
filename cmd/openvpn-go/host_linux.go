@@ -99,18 +99,34 @@ func newPlatformHostBackend(link string, table uint32, enableDNS bool) (hostnet.
 	return hostnet.LinuxBackend(link, table, enableDNS)
 }
 
-func defaultPlatformJournalDir(devName string) (string, error) {
+func defaultPlatformStateDir() (string, error) {
 	if os.Geteuid() == 0 {
-		return filepath.Join("/var/lib/openvpn-go", "journal-"+devName), nil
+		return "/var/lib/openvpn-go", nil
 	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
-		return filepath.Join(filepath.Clean(xdg), "openvpn-go", "journal-"+devName), nil
+		return filepath.Join(filepath.Clean(xdg), "openvpn-go"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" || !filepath.IsAbs(home) {
-		return "", fmt.Errorf("cannot determine private state directory; pass --journal-dir explicitly")
+		return "", fmt.Errorf("cannot determine private state directory")
 	}
-	return filepath.Join(filepath.Clean(home), ".local", "state", "openvpn-go", "journal-"+devName), nil
+	return filepath.Join(filepath.Clean(home), ".local", "state", "openvpn-go"), nil
+}
+
+func defaultPlatformJournalDir(devName string) (string, error) {
+	base, err := defaultPlatformStateDir()
+	if err != nil {
+		return "", fmt.Errorf("%w; pass --journal-dir explicitly", err)
+	}
+	return filepath.Join(base, "journal-"+devName), nil
+}
+
+func defaultPlatformScopeDir() (string, error) {
+	base, err := defaultPlatformStateDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine shared scope reservation directory: %w", err)
+	}
+	return filepath.Join(base, "scopes"), nil
 }
 
 func openPlatformJournal(dir string) (*hostnet.FileJournal, error) {
@@ -124,7 +140,13 @@ func reservePlatformScope(dir string, table, priority uint32) (*hostnet.ScopeLoc
 	return hostnet.ReserveScope(dir, table, priority)
 }
 
-func setInterfaceLinkUp(ctx context.Context, link string, mtu int) (func(), error) {
+func setInterfaceLinkUp(ctx context.Context, link string, mtu int, ipv4, ipv6 bool) (func(), error) {
+	if mtu < 68 || mtu > 16360 || (ipv6 && mtu < 1280) {
+		return nil, fmt.Errorf("MTU %d out of supported range for %q", mtu, link)
+	}
+	if !ipv4 && !ipv6 {
+		return nil, fmt.Errorf("no address family configured for %q", link)
+	}
 	if err := exec.CommandContext(ctx, linuxIPCommand, "link", "set", "dev", link, "mtu", strconv.Itoa(mtu), "up").Run(); err != nil {
 		return nil, fmt.Errorf("bring up TUN %q with MTU %d: %w", link, mtu, err)
 	}
