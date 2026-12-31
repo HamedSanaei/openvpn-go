@@ -27,9 +27,13 @@ const (
 type windowsPrincipalIdentity struct {
 	UserSID  *windows.SID
 	Elevated bool
+	IsAdmin  bool
 }
 
-var windowsMachineStateRootFn = defaultWindowsMachineStateRoot
+var (
+	windowsMachineStateRootFn = defaultWindowsMachineStateRoot
+	currentWindowsPrincipalFn = defaultCurrentWindowsPrincipal
+)
 
 func defaultWindowsMachineStateRoot() (string, error) {
 	base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
@@ -172,16 +176,46 @@ func rejectWindowsReparsePoints(abs string) error {
 	return nil
 }
 
-func currentWindowsPrincipal() (windowsPrincipalIdentity, error) {
+func defaultCurrentWindowsPrincipal() (windowsPrincipalIdentity, error) {
 	tok := windows.GetCurrentProcessToken()
 	tu, err := tok.GetTokenUser()
 	if err != nil || tu == nil || tu.User.Sid == nil {
 		return windowsPrincipalIdentity{}, ErrJournal
 	}
+	sysSID, adminSID, err := wellKnownMachineSIDs()
+	if err != nil {
+		return windowsPrincipalIdentity{}, ErrJournal
+	}
+	isAdmin := tu.User.Sid.Equals(sysSID) || tu.User.Sid.Equals(adminSID)
+	if !isAdmin {
+		// CheckTokenMembership requires NULL (Token(0)) or an impersonation token.
+		if member, merr := windows.Token(0).IsMember(adminSID); merr == nil && member {
+			isAdmin = true
+		}
+	}
 	return windowsPrincipalIdentity{
 		UserSID:  tu.User.Sid,
 		Elevated: tok.IsElevated(),
+		IsAdmin:  isAdmin,
 	}, nil
+}
+
+func currentWindowsPrincipal() (windowsPrincipalIdentity, error) {
+	return currentWindowsPrincipalFn()
+}
+
+// canNormalizeMachineState reports whether id is authorized to migrate a legacy
+// machine-wide state directory under ProgramData: only LocalSystem or an
+// elevated Administrator process is permitted.
+func canNormalizeMachineState(id windowsPrincipalIdentity) bool {
+	sysSID, _, err := wellKnownMachineSIDs()
+	if err != nil {
+		return false
+	}
+	if id.UserSID != nil && id.UserSID.Equals(sysSID) {
+		return true
+	}
+	return id.Elevated && id.IsAdmin
 }
 
 func wellKnownMachineSIDs() (sysSID, adminSID *windows.SID, err error) {
@@ -329,10 +363,7 @@ func verifyWindowsSecurityDescriptor(sd *windows.SECURITY_DESCRIPTOR, policy win
 			}
 		case windows.ACCESS_DENIED_ACE_TYPE:
 			if policy == windowsACLPolicyMachine {
-				trustee := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-				if sidInList(trustee, allowed) {
-					return ErrJournal
-				}
+				return ErrJournal
 			}
 		default:
 			return ErrJournal
@@ -344,31 +375,34 @@ func verifyWindowsSecurityDescriptor(sd *windows.SECURITY_DESCRIPTOR, policy win
 	return nil
 }
 
-// isLegacyCreatorMachineSD reports whether sd matches the exact legacy ACL
-// created by earlier builds under ProgramData: trusted owner (SYSTEM or
-// BUILTIN\Administrators), protected DACL with SYSTEM and Administrators Full
-// Access, plus a single legacy individual user account allow ACE and no broad
-// or unexpected ACEs.
-func isLegacyCreatorMachineSD(sd *windows.SECURITY_DESCRIPTOR) bool {
+// inspectWindowsLegacySD validates a legacy machine-state security descriptor
+// (either a protected directory or a regular child file inside it). It enforces
+// SYSTEM and BUILTIN\Administrators Full Control, rejects all deny/unknown ACEs
+// and broad/group trustees, permits at most one individual legacy user SID, and
+// ensures any individual user Owner exactly matches that single creator SID.
+func inspectWindowsLegacySD(sd *windows.SECURITY_DESCRIPTOR, requireProtected bool, expectedCreator *windows.SID) (creatorSID *windows.SID, alreadyStrict bool, ok bool) {
 	if sd == nil {
-		return false
+		return nil, false, false
 	}
 	sysSID, adminSID, err := wellKnownMachineSIDs()
 	if err != nil {
-		return false
+		return nil, false, false
 	}
 	machineSIDs := []*windows.SID{sysSID, adminSID}
 	owner, _, err := sd.Owner()
-	if err != nil || !sidInList(owner, machineSIDs) {
-		return false
+	if err != nil || owner == nil {
+		return nil, false, false
 	}
 	ctrl, _, err := sd.Control()
-	if err != nil || ctrl&windows.SE_DACL_PROTECTED == 0 {
-		return false
+	if err != nil {
+		return nil, false, false
+	}
+	if requireProtected && ctrl&windows.SE_DACL_PROTECTED == 0 {
+		return nil, false, false
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil || dacl == nil || dacl.AceCount == 0 {
-		return false
+		return nil, false, false
 	}
 
 	var hasSysFull, hasAdminFull bool
@@ -376,41 +410,96 @@ func isLegacyCreatorMachineSD(sd *windows.SECURITY_DESCRIPTOR) bool {
 	for i := uint32(0); i < uint32(dacl.AceCount); i++ {
 		var ace *windows.ACCESS_ALLOWED_ACE
 		if err := windows.GetAce(dacl, i, &ace); err != nil || ace == nil {
-			return false
+			return nil, false, false
 		}
-		switch ace.Header.AceType {
-		case windows.ACCESS_ALLOWED_ACE_TYPE:
-			trustee := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-			if trustee.Equals(sysSID) {
-				if aceHasFullAccess(ace.Mask) {
-					hasSysFull = true
-				}
-				continue
+		if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE {
+			return nil, false, false
+		}
+		trustee := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+		if trustee.Equals(sysSID) {
+			if aceHasFullAccess(ace.Mask) {
+				hasSysFull = true
 			}
-			if trustee.Equals(adminSID) {
-				if aceHasFullAccess(ace.Mask) {
-					hasAdminFull = true
-				}
-				continue
+			continue
+		}
+		if trustee.Equals(adminSID) {
+			if aceHasFullAccess(ace.Mask) {
+				hasAdminFull = true
 			}
-			if !isLegacyIndividualUserSID(trustee) {
-				return false
-			}
-			if extraUserSID == nil {
-				extraUserSID = trustee
-			} else if !extraUserSID.Equals(trustee) {
-				return false
-			}
-		case windows.ACCESS_DENIED_ACE_TYPE:
-			trustee := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
-			if sidInList(trustee, machineSIDs) {
-				return false
-			}
-		default:
-			return false
+			continue
+		}
+		if !isLegacyIndividualUserSID(trustee) {
+			return nil, false, false
+		}
+		if expectedCreator != nil && !trustee.Equals(expectedCreator) {
+			return nil, false, false
+		}
+		if extraUserSID == nil {
+			extraUserSID = trustee
+		} else if !extraUserSID.Equals(trustee) {
+			return nil, false, false
 		}
 	}
-	return hasSysFull && hasAdminFull && extraUserSID != nil
+	if !hasSysFull || !hasAdminFull {
+		return nil, false, false
+	}
+
+	if sidInList(owner, machineSIDs) {
+		if extraUserSID == nil {
+			return nil, true, true
+		}
+		return extraUserSID, false, true
+	}
+	if !isLegacyIndividualUserSID(owner) {
+		return nil, false, false
+	}
+	if expectedCreator != nil {
+		if !owner.Equals(expectedCreator) {
+			return nil, false, false
+		}
+		return owner, false, true
+	}
+	// Directory with an individual user Owner must exactly match the single
+	// legacy creator user SID present in its protected DACL.
+	if extraUserSID == nil || !owner.Equals(extraUserSID) {
+		return nil, false, false
+	}
+	return extraUserSID, false, true
+}
+
+// legacyCreatorMachineSID validates whether sd matches the exact legacy ACL
+// created by earlier builds under ProgramData (protected DACL granting Full
+// Control to SYSTEM, BUILTIN\Administrators, and a single legacy individual
+// creator user SID, with Owner equal to SYSTEM, BUILTIN\Administrators, or
+// that exact same creator user SID) and returns the validated creator SID.
+func legacyCreatorMachineSID(sd *windows.SECURITY_DESCRIPTOR) (*windows.SID, bool) {
+	creator, alreadyStrict, ok := inspectWindowsLegacySD(sd, true, nil)
+	if !ok || alreadyStrict || creator == nil {
+		return nil, false
+	}
+	return creator, true
+}
+
+// isAcceptableLegacyChildSD validates an existing regular state file inside a
+// legacy machine-state directory prior to migrating its Owner and DACL.
+func isAcceptableLegacyChildSD(sd *windows.SECURITY_DESCRIPTOR, expectedCreator *windows.SID) bool {
+	_, _, ok := inspectWindowsLegacySD(sd, false, expectedCreator)
+	return ok
+}
+
+func applyProtectedMachineSecurity(handle windows.Handle, owner *windows.SID, dacl *windows.ACL) error {
+	if owner == nil || dacl == nil {
+		return ErrJournal
+	}
+	return windows.SetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		owner,
+		nil,
+		dacl,
+		nil,
+	)
 }
 
 func applyProtectedMachineDACL(handle windows.Handle, dacl *windows.ACL) error {
@@ -426,6 +515,9 @@ func applyProtectedMachineDACL(handle windows.Handle, dacl *windows.ACL) error {
 }
 
 func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) error {
+	if !canNormalizeMachineState(id) {
+		return ErrJournal
+	}
 	if windowsPolicyForPath(abs) != windowsACLPolicyMachine {
 		return ErrJournal
 	}
@@ -438,7 +530,7 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 	}
 	writeHandle, err := windows.CreateFile(
 		ptr,
-		windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_LIST_DIRECTORY,
+		windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.FILE_LIST_DIRECTORY,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
@@ -461,13 +553,21 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 		windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
 	)
-	if err != nil || !isLegacyCreatorMachineSD(curSD) {
+	if err != nil {
+		return ErrJournal
+	}
+	creatorSID, ok := legacyCreatorMachineSID(curSD)
+	if !ok {
 		return ErrJournal
 	}
 
 	targetSD, err := machineStateSecurityDescriptor()
 	if err != nil {
 		return err
+	}
+	targetOwner, _, err := targetSD.Owner()
+	if err != nil || targetOwner == nil {
+		return ErrJournal
 	}
 	targetDACL, _, err := targetSD.DACL()
 	if err != nil || targetDACL == nil {
@@ -481,11 +581,16 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 	if err != nil || fileDACL == nil {
 		return ErrJournal
 	}
-	if err := applyProtectedMachineDACL(writeHandle, targetDACL); err != nil {
-		return err
-	}
-	// Normalize any pre-existing regular state files inside this directory
-	// without modifying or deleting lease.json contents.
+
+	// Open and validate all pre-existing expected regular state files BEFORE
+	// modifying any Owner or DACL, so unexpected files or reparse points fail
+	// cleanly without partial ACL changes or data loss.
+	var childHandles []windows.Handle
+	defer func() {
+		for _, ch := range childHandles {
+			windows.CloseHandle(ch)
+		}
+	}()
 	for _, child := range []string{"lease.json", "lease.lock", "windows-managed-host.lock"} {
 		childPath := filepath.Join(abs, child)
 		cPtr, cerr := windows.UTF16PtrFromString(childPath)
@@ -494,7 +599,7 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 		}
 		ch, cerr := windows.CreateFile(
 			cPtr,
-			windows.READ_CONTROL|windows.WRITE_DAC,
+			windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 			nil,
 			windows.OPEN_EXISTING,
@@ -508,17 +613,41 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 			return cerr
 		}
 		var cInfo windows.ByHandleFileInformation
-		statErr := windows.GetFileInformationByHandle(ch, &cInfo)
-		if statErr != nil ||
+		if statErr := windows.GetFileInformationByHandle(ch, &cInfo); statErr != nil ||
 			cInfo.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 ||
 			cInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 			windows.CloseHandle(ch)
 			return ErrJournal
 		}
-		setErr := applyProtectedMachineDACL(ch, fileDACL)
-		windows.CloseHandle(ch)
-		if setErr != nil {
-			return setErr
+		childSD, sdErr := windows.GetSecurityInfo(
+			ch,
+			windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+		)
+		if sdErr != nil || !isAcceptableLegacyChildSD(childSD, creatorSID) {
+			windows.CloseHandle(ch)
+			return ErrJournal
+		}
+		childHandles = append(childHandles, ch)
+	}
+
+	if err := applyProtectedMachineSecurity(writeHandle, targetOwner, targetDACL); err != nil {
+		return err
+	}
+	for _, ch := range childHandles {
+		if err := applyProtectedMachineSecurity(ch, targetOwner, fileDACL); err != nil {
+			return err
+		}
+		childVerifiedSD, err := windows.GetSecurityInfo(
+			ch,
+			windows.SE_FILE_OBJECT,
+			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+		)
+		if err != nil {
+			return ErrJournal
+		}
+		if err := verifyWindowsSecurityDescriptor(childVerifiedSD, windowsACLPolicyMachine, id); err != nil {
+			return err
 		}
 	}
 
@@ -552,11 +681,15 @@ func verifyWindowsJournalSecurity(abs string, handle windows.Handle, policy wind
 	if policy != windowsACLPolicyMachine {
 		return ErrJournal
 	}
-	if isLegacyCreatorMachineSD(sd) {
-		if normErr := normalizeLegacyMachineStateDir(abs, id); normErr == nil {
-			return nil
+	if _, ok := legacyCreatorMachineSID(sd); ok {
+		if canNormalizeMachineState(id) {
+			normErr := normalizeLegacyMachineStateDir(abs, id)
+			if normErr == nil {
+				return nil
+			}
+			return fmt.Errorf("%w: existing machine-wide state directory %q has a legacy creator-specific owner or ACL and automatic migration failed (%v); administrative repair is required (set owner to BUILTIN\\Administrators or SYSTEM and grant protected Full Control only to SYSTEM and BUILTIN\\Administrators)", ErrJournal, abs, normErr)
 		}
-		return fmt.Errorf("%w: existing machine-wide state directory %q has a legacy creator-specific ACL that requires administrative repair (set owner to BUILTIN\\Administrators or SYSTEM and grant protected Full Control only to SYSTEM and BUILTIN\\Administrators)", ErrJournal, abs)
+		return fmt.Errorf("%w: existing machine-wide state directory %q has a legacy creator-specific owner or ACL that requires administrative repair (run elevated as Administrator or LocalSystem, or set owner to BUILTIN\\Administrators or SYSTEM and grant protected Full Control only to SYSTEM and BUILTIN\\Administrators)", ErrJournal, abs)
 	}
 	return fmt.Errorf("%w: machine-wide state directory %q has an invalid owner or ACL and requires administrative repair (set owner to BUILTIN\\Administrators or SYSTEM and grant protected Full Control only to SYSTEM and BUILTIN\\Administrators)", ErrJournal, abs)
 }

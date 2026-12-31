@@ -3,6 +3,7 @@
 package hostnet
 
 import (
+	"bytes"
 	"errors"
 	"net/netip"
 	"os"
@@ -33,6 +34,40 @@ func mustParseSD(t *testing.T, sddl string) *windows.SECURITY_DESCRIPTOR {
 	return sd
 }
 
+func readPathSD(t *testing.T, path string, isDir bool) *windows.SECURITY_DESCRIPTOR {
+	t.Helper()
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	if isDir {
+		flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.READ_CONTROL,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		flags,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("CreateFile(%q): %v", path, err)
+	}
+	defer windows.CloseHandle(h)
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		t.Fatalf("GetSecurityInfo(%q): %v", path, err)
+	}
+	return sd
+}
+
 func TestWindowsMachineStateCrossIdentityCompatibility(t *testing.T) {
 	sysSID, adminSID, err := wellKnownMachineSIDs()
 	if err != nil {
@@ -42,10 +77,32 @@ func TestWindowsMachineStateCrossIdentityCompatibility(t *testing.T) {
 	otherAdminUserSID := mustParseSID(t, "S-1-5-21-111111111-222222222-333333333-1002")
 	unprivilegedUserSID := mustParseSID(t, "S-1-5-21-111111111-222222222-333333333-1009")
 
-	elevatedAdmin := windowsPrincipalIdentity{UserSID: adminUserSID, Elevated: true}
-	otherAdmin := windowsPrincipalIdentity{UserSID: otherAdminUserSID, Elevated: true}
-	localSystem := windowsPrincipalIdentity{UserSID: sysSID, Elevated: true}
-	regularUser := windowsPrincipalIdentity{UserSID: unprivilegedUserSID, Elevated: false}
+	elevatedAdmin := windowsPrincipalIdentity{UserSID: adminUserSID, Elevated: true, IsAdmin: true}
+	otherAdmin := windowsPrincipalIdentity{UserSID: otherAdminUserSID, Elevated: true, IsAdmin: true}
+	localSystem := windowsPrincipalIdentity{UserSID: sysSID, Elevated: true, IsAdmin: true}
+	regularUser := windowsPrincipalIdentity{UserSID: unprivilegedUserSID, Elevated: false, IsAdmin: false}
+	unelevatedAdmin := windowsPrincipalIdentity{UserSID: adminUserSID, Elevated: false, IsAdmin: true}
+	elevatedNonAdmin := windowsPrincipalIdentity{UserSID: unprivilegedUserSID, Elevated: true, IsAdmin: false}
+
+	// Verify migration authorization policy strictly permits only LocalSystem
+	// and elevated Administrators.
+	t.Run("migration_authorization_requires_elevated_admin_or_localsystem", func(t *testing.T) {
+		if !canNormalizeMachineState(localSystem) {
+			t.Fatal("LocalSystem denied migration authorization")
+		}
+		if !canNormalizeMachineState(elevatedAdmin) {
+			t.Fatal("elevated Administrator denied migration authorization")
+		}
+		if canNormalizeMachineState(regularUser) {
+			t.Fatal("non-elevated ordinary user granted migration authorization")
+		}
+		if canNormalizeMachineState(unelevatedAdmin) {
+			t.Fatal("non-elevated split-token admin granted migration authorization")
+		}
+		if canNormalizeMachineState(elevatedNonAdmin) {
+			t.Fatal("elevated non-admin granted migration authorization")
+		}
+	})
 
 	// Scenario 1: Elevated interactive administrator creates machine state ->
 	// verify owner & DACL contain only SYSTEM + BUILTIN\Administrators with OICI
@@ -98,11 +155,9 @@ func TestWindowsMachineStateCrossIdentityCompatibility(t *testing.T) {
 			t.Fatalf("machine state DACL missing required principals: SY=%t BA=%t", seenSY, seenBA)
 		}
 
-		// LocalSystem validates directory created by elevated Administrator.
 		if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, localSystem); err != nil {
 			t.Fatalf("LocalSystem failed to validate admin-created machine state: %v", err)
 		}
-		// Original and second elevated Administrators both validate it cleanly.
 		if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, elevatedAdmin); err != nil {
 			t.Fatalf("elevated Admin failed to reopen machine state: %v", err)
 		}
@@ -123,8 +178,6 @@ func TestWindowsMachineStateCrossIdentityCompatibility(t *testing.T) {
 			t.Fatalf("LocalSystem failed to revalidate its own machine state: %v", err)
 		}
 
-		// Shared LockFileEx reservation rejects concurrent acquisitions regardless
-		// of table ID and permits reacquisition after release.
 		scopeDir := filepath.Join(t.TempDir(), "scopes")
 		lockA, err := ReserveScope(scopeDir, 1050, 1050)
 		if err != nil {
@@ -147,77 +200,175 @@ func TestWindowsMachineStateCrossIdentityCompatibility(t *testing.T) {
 		_ = lockC.Close()
 	})
 
-	// Negative security validation on machine-wide state descriptors.
-	t.Run("rejects_untrusted_user_owner_permissive_and_malformed_machine_acls", func(t *testing.T) {
+	// Legacy owner & DACL detection matrix: accepts exact legacy creator patterns
+	// (Owner = BA, Owner = SY, or Owner = exact single creator user SID in DACL)
+	// and rejects every untrusted, mismatched, broad, deny, or unprotected SD.
+	t.Run("legacy_creator_detection_and_negative_machine_acls", func(t *testing.T) {
 		cases := []struct {
-			name             string
-			sddl             string
-			expectLegacyNorm bool
+			name        string
+			sddl        string
+			wantCreator *windows.SID
 		}{
 			{
-				name:             "legacy_single_creator_user_ace_rejected_by_strict_verify_and_flagged_for_normalization",
-				sddl:             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
-				expectLegacyNorm: true,
+				name:        "legacy_creator_owner_matches_single_dacl_creator_sid",
+				sddl:        "O:S-1-5-21-111111111-222222222-333333333-1001D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: adminUserSID,
 			},
 			{
-				name:             "two_extra_user_aces_not_auto_normalized",
-				sddl:             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1002)",
-				expectLegacyNorm: false,
+				name:        "legacy_administrators_owner_with_single_creator_sid",
+				sddl:        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: adminUserSID,
 			},
 			{
-				name:             "untrusted_individual_owner_rejected_and_not_normalized",
-				sddl:             "O:S-1-5-21-111111111-222222222-333333333-1009D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-				expectLegacyNorm: false,
+				name:        "legacy_localsystem_owner_with_single_creator_sid",
+				sddl:        "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: adminUserSID,
 			},
 			{
-				name:             "permissive_everyone_ace_rejected_and_not_normalized",
-				sddl:             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;WD)",
-				expectLegacyNorm: false,
+				name:        "owner_different_from_dacl_creator_sid_rejected",
+				sddl:        "O:S-1-5-21-111111111-222222222-333333333-1009D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: nil,
 			},
 			{
-				name:             "permissive_builtin_users_ace_rejected_and_not_normalized",
-				sddl:             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
-				expectLegacyNorm: false,
+				name:        "untrusted_individual_owner_without_matching_creator_ace_rejected",
+				sddl:        "O:S-1-5-21-111111111-222222222-333333333-1009D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+				wantCreator: nil,
 			},
 			{
-				name:             "domain_users_rid_513_rejected_and_not_normalized",
-				sddl:             "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;S-1-5-21-111111111-222222222-333333333-513)",
-				expectLegacyNorm: false,
+				name:        "untrusted_group_owner_everyone_rejected",
+				sddl:        "O:WDD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: nil,
 			},
 			{
-				name:             "unprotected_inherited_dacl_rejected_and_not_normalized",
-				sddl:             "O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-				expectLegacyNorm: false,
+				name:        "multiple_creator_user_sids_rejected",
+				sddl:        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1002)",
+				wantCreator: nil,
 			},
 			{
-				name:             "missing_localsystem_ace_rejected",
-				sddl:             "O:BAD:P(A;OICI;FA;;;BA)",
-				expectLegacyNorm: false,
+				name:        "permissive_everyone_ace_rejected",
+				sddl:        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;WD)",
+				wantCreator: nil,
 			},
 			{
-				name:             "missing_administrators_ace_rejected",
-				sddl:             "O:SYD:P(A;OICI;FA;;;SY)",
-				expectLegacyNorm: false,
+				name:        "permissive_builtin_users_ace_rejected",
+				sddl:        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)",
+				wantCreator: nil,
 			},
 			{
-				name:             "explicit_deny_against_localsystem_rejected",
-				sddl:             "O:BAD:P(D;OICI;FA;;;SY)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
-				expectLegacyNorm: false,
+				name:        "permissive_authenticated_users_ace_rejected",
+				sddl:        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;AU)",
+				wantCreator: nil,
+			},
+			{
+				name:        "domain_users_rid_513_rejected",
+				sddl:        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;S-1-5-21-111111111-222222222-333333333-513)",
+				wantCreator: nil,
+			},
+			{
+				name:        "unprotected_inherited_dacl_rejected",
+				sddl:        "O:BAD:(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: nil,
+			},
+			{
+				name:        "missing_localsystem_ace_rejected",
+				sddl:        "O:BAD:P(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: nil,
+			},
+			{
+				name:        "missing_administrators_ace_rejected",
+				sddl:        "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: nil,
+			},
+			{
+				name:        "explicit_deny_against_localsystem_rejected",
+				sddl:        "O:BAD:P(D;OICI;FA;;;SY)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)",
+				wantCreator: nil,
+			},
+			{
+				name:        "explicit_deny_against_other_user_rejected_on_machine_state",
+				sddl:        "O:BAD:P(D;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1009)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)",
+				wantCreator: nil,
+			},
+			{
+				name:        "unexpected_callback_ace_type_rejected",
+				sddl:        "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(XA;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001;(Member_of {SID(BA)}))",
+				wantCreator: nil,
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				sd := mustParseSD(t, tc.sddl)
 				if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, localSystem); !errors.Is(err, ErrJournal) {
-					t.Fatalf("LocalSystem verify = %v, want ErrJournal", err)
+					t.Fatalf("LocalSystem strict verify = %v, want ErrJournal", err)
 				}
 				if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, elevatedAdmin); !errors.Is(err, ErrJournal) {
-					t.Fatalf("Admin verify = %v, want ErrJournal", err)
+					t.Fatalf("Admin strict verify = %v, want ErrJournal", err)
 				}
-				if got := isLegacyCreatorMachineSD(sd); got != tc.expectLegacyNorm {
-					t.Fatalf("isLegacyCreatorMachineSD = %t, want %t", got, tc.expectLegacyNorm)
+				gotSID, gotOK := legacyCreatorMachineSID(sd)
+				if tc.wantCreator == nil {
+					if gotOK || gotSID != nil {
+						t.Fatalf("legacyCreatorMachineSID = (%v, %t), want (nil, false)", gotSID, gotOK)
+					}
+				} else if !gotOK || gotSID == nil || !gotSID.Equals(tc.wantCreator) {
+					t.Fatalf("legacyCreatorMachineSID = (%v, %t), want (%s, true)", gotSID, gotOK, tc.wantCreator)
 				}
 			})
+		}
+	})
+
+	// Child file legacy SD validation accepts inherited/protected files matching
+	// the validated creator SID and rejects unrelated owners or permissive ACEs.
+	t.Run("legacy_child_file_sd_validation", func(t *testing.T) {
+		goodInherited := mustParseSD(t, "O:S-1-5-21-111111111-222222222-333333333-1001D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-111111111-222222222-333333333-1001)")
+		if !isAcceptableLegacyChildSD(goodInherited, adminUserSID) {
+			t.Fatal("valid inherited legacy child file rejected")
+		}
+		goodSysOwned := mustParseSD(t, "O:SYD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-111111111-222222222-333333333-1001)")
+		if !isAcceptableLegacyChildSD(goodSysOwned, adminUserSID) {
+			t.Fatal("valid SYSTEM-owned legacy child file rejected")
+		}
+		badOtherOwner := mustParseSD(t, "O:S-1-5-21-111111111-222222222-333333333-1009D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-111111111-222222222-333333333-1001)")
+		if isAcceptableLegacyChildSD(badOtherOwner, adminUserSID) {
+			t.Fatal("child file with unrelated owner accepted")
+		}
+		badOtherACE := mustParseSD(t, "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;S-1-5-21-111111111-222222222-333333333-1009)")
+		if isAcceptableLegacyChildSD(badOtherACE, adminUserSID) {
+			t.Fatal("child file with different user ACE accepted")
+		}
+		badEveryone := mustParseSD(t, "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;WD)")
+		if isAcceptableLegacyChildSD(badEveryone, adminUserSID) {
+			t.Fatal("child file with Everyone ACE accepted")
+		}
+		badDeny := mustParseSD(t, "O:BAD:(D;;FA;;;S-1-5-21-111111111-222222222-333333333-1009)(A;;FA;;;SY)(A;;FA;;;BA)")
+		if isAcceptableLegacyChildSD(badDeny, adminUserSID) {
+			t.Fatal("child file with explicit deny ACE accepted")
+		}
+	})
+
+	// Scenario B: Legacy directory with SYSTEM owner and legacy creator DACL ->
+	// detected as valid legacy migration candidate -> after migration to machine
+	// descriptor, elevated Administrator and LocalSystem both validate it cleanly.
+	t.Run("scenario_b_legacy_localsystem_owner_migrates_for_admin_access", func(t *testing.T) {
+		legacySysSD := mustParseSD(t, "O:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1001)")
+		creator, ok := legacyCreatorMachineSID(legacySysSD)
+		if !ok || creator == nil || !creator.Equals(adminUserSID) {
+			t.Fatalf("legacyCreatorMachineSID(SYSTEM-owned legacy) = (%v, %t), want (%s, true)", creator, ok, adminUserSID)
+		}
+		if !canNormalizeMachineState(elevatedAdmin) || !canNormalizeMachineState(localSystem) {
+			t.Fatal("authorized principals denied migration of SYSTEM-owned legacy state")
+		}
+		migratedSD, err := machineStateSecurityDescriptor()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := verifyWindowsSecurityDescriptor(migratedSD, windowsACLPolicyMachine, elevatedAdmin); err != nil {
+			t.Fatalf("elevated Admin failed to validate migrated machine state: %v", err)
+		}
+		if err := verifyWindowsSecurityDescriptor(migratedSD, windowsACLPolicyMachine, otherAdmin); err != nil {
+			t.Fatalf("second elevated Admin failed to validate migrated machine state: %v", err)
+		}
+		if err := verifyWindowsSecurityDescriptor(migratedSD, windowsACLPolicyMachine, localSystem); err != nil {
+			t.Fatalf("LocalSystem failed to validate migrated machine state: %v", err)
 		}
 	})
 
@@ -228,11 +379,9 @@ func TestWindowsMachineStateCrossIdentityCompatibility(t *testing.T) {
 		if err := verifyWindowsSecurityDescriptor(ownSD, windowsACLPolicyPerUser, regularUser); err != nil {
 			t.Fatalf("owner failed per-user verification: %v", err)
 		}
-		// Different unprivileged user MUST be rejected.
 		if err := verifyWindowsSecurityDescriptor(ownSD, windowsACLPolicyPerUser, elevatedAdmin); !errors.Is(err, ErrJournal) {
 			t.Fatalf("unrelated user accepted for per-user state: %v", err)
 		}
-		// Extra unrelated user ACE MUST be rejected.
 		sharedSD := mustParseSD(t, "O:S-1-5-21-111111111-222222222-333333333-1009D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1009)(A;OICI;FA;;;S-1-5-21-111111111-222222222-333333333-1002)")
 		if err := verifyWindowsSecurityDescriptor(sharedSD, windowsACLPolicyPerUser, regularUser); !errors.Is(err, ErrJournal) {
 			t.Fatalf("extra unrelated user ACE accepted in per-user state: %v", err)
@@ -242,8 +391,16 @@ func TestWindowsMachineStateCrossIdentityCompatibility(t *testing.T) {
 
 func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t *testing.T) {
 	origRootFn := windowsMachineStateRootFn
-	t.Cleanup(func() { windowsMachineStateRootFn = origRootFn })
+	origPrincipalFn := currentWindowsPrincipalFn
+	t.Cleanup(func() {
+		windowsMachineStateRootFn = origRootFn
+		currentWindowsPrincipalFn = origPrincipalFn
+	})
 
+	sysSID, adminSID, err := wellKnownMachineSIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
 	base := t.TempDir()
 	machineRoot := filepath.Join(base, "ProgramData", "openvpn-go", "state")
 	windowsMachineStateRootFn = func() (string, error) { return machineRoot, nil }
@@ -287,10 +444,10 @@ func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t
 		t.Fatalf("OpenJournal(machine junction) = %v, want ErrJournal", err)
 	}
 
-	// 3. Create a real journal with a persisted lease.json and test both:
-	//    (a) untrusted/non-machine owner under machine root returns actionable
-	//        administrative-repair error WITHOUT deleting lease.json, and
-	//    (b) applying protected machine DACL preserves lease.json contents intact.
+	// 3. Create a real legacy directory using the actual previous security
+	// descriptor (privateJournalSecurityDescriptor: no explicit O:, protected
+	// DACL granting SYSTEM + Administrators + current creator SID) and persist
+	// a real lease.json inside it.
 	journalDir := filepath.Join(base, "per-user-stage", "journal-migrate")
 	if err := EnsureJournalDir(journalDir); err != nil {
 		t.Fatal(err)
@@ -312,49 +469,144 @@ func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t
 	if err := j.Close(); err != nil {
 		t.Fatal(err)
 	}
+	leasePath := filepath.Join(journalDir, "lease.json")
+	beforeLeaseBytes, err := os.ReadFile(leasePath)
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// Point machine root at journalDir's parent to test machine-policy opening on
-	// this directory containing a real lease.json.
+	// Point machine root at journalDir's parent so OpenJournal applies the
+	// machine-wide policy and migration path to this real legacy directory.
 	windowsMachineStateRootFn = func() (string, error) { return filepath.Dir(journalDir), nil }
 
-	if windows.GetCurrentProcessToken().IsElevated() {
-		// Elevated host (e.g. GitHub Actions windows-latest): directory was created
-		// with the legacy per-user DACL (SY + BA + creator user SID) and owner
-		// BUILTIN\Administrators; OpenJournal MUST normalize its ACL to SY+BA only
-		// and preserve lease.json intact!
+	// 3a. Non-elevated caller MUST NOT be authorized to migrate machine state,
+	// regardless of whether the host runner itself is elevated; lease.json must
+	// remain untouched.
+	realPrincipal, err := defaultCurrentWindowsPrincipal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentWindowsPrincipalFn = func() (windowsPrincipalIdentity, error) {
+		return windowsPrincipalIdentity{UserSID: realPrincipal.UserSID, Elevated: false, IsAdmin: false}, nil
+	}
+	if got, err := OpenJournal(journalDir); err == nil || !errors.Is(err, ErrJournal) || !strings.Contains(err.Error(), "administrative repair") {
+		if got != nil {
+			_ = got.Close()
+		}
+		t.Fatalf("non-elevated OpenJournal on legacy machine dir = %v, want actionable ErrJournal", err)
+	}
+	afterRefusedBytes, err := os.ReadFile(leasePath)
+	if err != nil || !bytes.Equal(afterRefusedBytes, beforeLeaseBytes) {
+		t.Fatalf("lease.json modified after refused non-elevated open: err=%v", err)
+	}
+	currentWindowsPrincipalFn = defaultCurrentWindowsPrincipal
+
+	// 3b. Under an authorized elevated Administrator / LocalSystem context
+	// (e.g. GitHub Actions windows-2025 CI), OpenJournal MUST migrate BOTH Owner
+	// (even when the previous default Owner was the individual creator user SID)
+	// and DACL on the directory and existing state files, preserve lease.json
+	// bytes identically, and produce a descriptor valid for both LocalSystem and
+	// elevated Administrators.
+	if canNormalizeMachineState(realPrincipal) {
+		// Ensure Scenario A explicitly exercises migrating an individual
+		// creator user SID Owner (even on hosts where an elevated token's
+		// default TokenOwner is BUILTIN\Administrators).
+		if !realPrincipal.UserSID.Equals(sysSID) && !realPrincipal.UserSID.Equals(adminSID) {
+			for _, target := range []struct {
+				path  string
+				isDir bool
+			}{
+				{path: journalDir, isDir: true},
+				{path: leasePath, isDir: false},
+			} {
+				ptr, err := windows.UTF16PtrFromString(target.path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+				if target.isDir {
+					flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
+				}
+				h, err := windows.CreateFile(
+					ptr,
+					windows.READ_CONTROL|windows.WRITE_OWNER,
+					windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+					nil,
+					windows.OPEN_EXISTING,
+					flags,
+					0,
+				)
+				if err != nil {
+					t.Fatalf("open %q for WRITE_OWNER: %v", target.path, err)
+				}
+				setErr := windows.SetSecurityInfo(
+					h,
+					windows.SE_FILE_OBJECT,
+					windows.OWNER_SECURITY_INFORMATION,
+					realPrincipal.UserSID,
+					nil,
+					nil,
+					nil,
+				)
+				windows.CloseHandle(h)
+				if setErr != nil {
+					t.Fatalf("set legacy creator owner on %q: %v", target.path, setErr)
+				}
+			}
+			preOwner, _, err := readPathSD(t, journalDir, true).Owner()
+			if err != nil || !preOwner.Equals(realPrincipal.UserSID) {
+				t.Fatalf("pre-migration owner = %v (err=%v), want creator SID %s", preOwner, err, realPrincipal.UserSID)
+			}
+		}
+
 		reopened, err := OpenJournal(journalDir)
 		if err != nil {
-			t.Fatalf("elevated OpenJournal normalization failed: %v", err)
+			t.Fatalf("elevated OpenJournal legacy migration failed: %v", err)
 		}
 		defer reopened.Close()
 		gotPlan, err := reopened.Load()
 		if err != nil || gotPlan == nil || gotPlan.Link != wantPlan.Link || len(gotPlan.Routes) != 1 {
-			t.Fatalf("lease.json did not survive normalization: got=%+v err=%v", gotPlan, err)
+			t.Fatalf("lease.json did not survive migration: got=%+v err=%v", gotPlan, err)
 		}
-	} else {
-		// Non-elevated host: directory owner is the unprivileged user SID (not
-		// SYSTEM/Administrators), so OpenJournal MUST refuse without normalizing
-		// or deleting lease.json, returning an actionable repair diagnostic.
-		if got, err := OpenJournal(journalDir); err == nil || !errors.Is(err, ErrJournal) || !strings.Contains(err.Error(), "administrative repair") {
-			if got != nil {
-				_ = got.Close()
-			}
-			t.Fatalf("non-elevated OpenJournal on machine root = %v, want actionable ErrJournal", err)
-		}
-		// Verify lease.json survived untouched by switching back to per-user policy.
-		windowsMachineStateRootFn = func() (string, error) { return machineRoot, nil }
-		reopened, err := OpenJournal(journalDir)
-		if err != nil {
-			t.Fatalf("per-user reopen after refused machine check: %v", err)
-		}
-		gotPlan, err := reopened.Load()
-		_ = reopened.Close()
-		if err != nil || gotPlan == nil || gotPlan.Link != wantPlan.Link || len(gotPlan.Routes) != 1 {
-			t.Fatalf("lease.json was damaged after refused machine open: got=%+v err=%v", gotPlan, err)
+		afterMigratedBytes, err := os.ReadFile(leasePath)
+		if err != nil || !bytes.Equal(afterMigratedBytes, beforeLeaseBytes) {
+			t.Fatalf("lease.json bytes changed during migration: err=%v", err)
 		}
 
-		// Also verify real NTFS DACL replacement via applyProtectedMachineDACL
-		// leaves lease.json bytes intact, then restore user DACL for TempDir cleanup.
+		// Verify final directory Owner is BUILTIN\Administrators (or SYSTEM),
+		// DACL contains ONLY SYSTEM + Administrators, and both simulated
+		// LocalSystem and elevated Administrator identities validate it.
+		finalDirSD := readPathSD(t, journalDir, true)
+		finalOwner, _, err := finalDirSD.Owner()
+		if err != nil || (!finalOwner.Equals(adminSID) && !finalOwner.Equals(sysSID)) {
+			t.Fatalf("migrated directory owner = %v (err=%v), want BUILTIN\\Administrators or SYSTEM", finalOwner, err)
+		}
+		finalDACL, _, err := finalDirSD.DACL()
+		if err != nil || finalDACL == nil || finalDACL.AceCount != 2 {
+			t.Fatalf("migrated directory ACE count = %v (err=%v), want 2 (SYSTEM + Administrators)", finalDACL, err)
+		}
+		simSys := windowsPrincipalIdentity{UserSID: sysSID, Elevated: true, IsAdmin: true}
+		simAdmin := windowsPrincipalIdentity{UserSID: mustParseSID(t, "S-1-5-21-111111111-222222222-333333333-1002"), Elevated: true, IsAdmin: true}
+		if err := verifyWindowsSecurityDescriptor(finalDirSD, windowsACLPolicyMachine, simSys); err != nil {
+			t.Fatalf("LocalSystem validation failed after migration: %v", err)
+		}
+		if err := verifyWindowsSecurityDescriptor(finalDirSD, windowsACLPolicyMachine, simAdmin); err != nil {
+			t.Fatalf("elevated Admin validation failed after migration: %v", err)
+		}
+
+		// Verify lease.json and lease.lock Owners and DACLs were also normalized strictly.
+		for _, child := range []string{leasePath, filepath.Join(journalDir, "lease.lock")} {
+			finalChildSD := readPathSD(t, child, false)
+			if err := verifyWindowsSecurityDescriptor(finalChildSD, windowsACLPolicyMachine, simSys); err != nil {
+				t.Fatalf("migrated %s failed LocalSystem strict machine validation: %v", filepath.Base(child), err)
+			}
+			if err := verifyWindowsSecurityDescriptor(finalChildSD, windowsACLPolicyMachine, simAdmin); err != nil {
+				t.Fatalf("migrated %s failed elevated Admin strict machine validation: %v", filepath.Base(child), err)
+			}
+		}
+	} else {
+		// Non-elevated local workstation: verify real NTFS DACL replacement on
+		// lease.json leaves bytes intact, then restore user DACL for TempDir cleanup.
 		userSD, err := privateJournalSecurityDescriptor()
 		if err != nil {
 			t.Fatal(err)
@@ -368,11 +620,6 @@ func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t
 			t.Fatal(err)
 		}
 		fileDACL, _, err := fileSD.DACL()
-		if err != nil {
-			t.Fatal(err)
-		}
-		leasePath := filepath.Join(journalDir, "lease.json")
-		beforeBytes, err := os.ReadFile(leasePath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -393,7 +640,6 @@ func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t
 			t.Fatalf("open lease.json for WRITE_DAC: %v", err)
 		}
 		t.Cleanup(func() {
-			// Restore current user access so t.TempDir() cleanup can remove lease.json.
 			if ch, err := windows.CreateFile(
 				lPtr,
 				windows.WRITE_DAC,
@@ -411,7 +657,6 @@ func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t
 			windows.CloseHandle(lh)
 			t.Fatalf("applyProtectedMachineDACL(lease.json): %v", err)
 		}
-		// Verify applied DACL on lease.json has only SYSTEM + Administrators.
 		appliedSD, err := windows.GetSecurityInfo(lh, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 		if err != nil {
 			windows.CloseHandle(lh)
@@ -422,14 +667,13 @@ func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t
 			windows.CloseHandle(lh)
 			t.Fatalf("normalized lease.json ACE count = %v (err=%v), want 2", appliedDACL, err)
 		}
-		// Restore user read access and verify lease.json bytes are byte-for-byte identical.
 		if err := applyProtectedMachineDACL(lh, userDACL); err != nil {
 			windows.CloseHandle(lh)
 			t.Fatalf("restore user DACL: %v", err)
 		}
 		windows.CloseHandle(lh)
 		afterBytes, err := os.ReadFile(leasePath)
-		if err != nil || string(afterBytes) != string(beforeBytes) {
+		if err != nil || !bytes.Equal(afterBytes, beforeLeaseBytes) {
 			t.Fatalf("lease.json bytes changed after ACL normalization: err=%v", err)
 		}
 	}
