@@ -31,9 +31,23 @@ type windowsPrincipalIdentity struct {
 }
 
 var (
-	windowsMachineStateRootFn = defaultWindowsMachineStateRoot
-	currentWindowsPrincipalFn = defaultCurrentWindowsPrincipal
+	windowsMachineStateRootFn       = defaultWindowsMachineStateRoot
+	currentWindowsPrincipalFn       = defaultCurrentWindowsPrincipal
+	getHandleSecurityInfoFn         = defaultGetHandleSecurityInfo
+	applyProtectedMachineSecurityFn = defaultApplyProtectedMachineSecurity
 )
+
+func defaultGetHandleSecurityInfo(_ string, handle windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) {
+	return windows.GetSecurityInfo(
+		handle,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+}
+
+func defaultApplyProtectedMachineSecurity(_ string, handle windows.Handle, owner *windows.SID, dacl *windows.ACL) error {
+	return applyProtectedMachineSecurity(handle, owner, dacl)
+}
 
 func defaultWindowsMachineStateRoot() (string, error) {
 	base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0)
@@ -481,7 +495,10 @@ func legacyCreatorMachineSID(sd *windows.SECURITY_DESCRIPTOR) (*windows.SID, boo
 }
 
 // isAcceptableLegacyChildSD validates an existing regular state file inside a
-// legacy machine-state directory prior to migrating its Owner and DACL.
+// legacy machine-state directory prior to migrating its Owner and DACL. It
+// accepts both valid legacy creator child descriptors and already-normalized
+// strict machine-wide child descriptors so interrupted migrations can safely
+// resume when the parent directory is still legacy.
 func isAcceptableLegacyChildSD(sd *windows.SECURITY_DESCRIPTOR, expectedCreator *windows.SID) bool {
 	_, _, ok := inspectWindowsLegacySD(sd, false, expectedCreator)
 	return ok
@@ -548,11 +565,7 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 		info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return ErrJournal
 	}
-	curSD, err := windows.GetSecurityInfo(
-		writeHandle,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-	)
+	curSD, err := getHandleSecurityInfoFn(".", writeHandle)
 	if err != nil {
 		return ErrJournal
 	}
@@ -585,10 +598,14 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 	// Open and validate all pre-existing expected regular state files BEFORE
 	// modifying any Owner or DACL, so unexpected files or reparse points fail
 	// cleanly without partial ACL changes or data loss.
-	var childHandles []windows.Handle
+	type childTarget struct {
+		name   string
+		handle windows.Handle
+	}
+	var children []childTarget
 	defer func() {
-		for _, ch := range childHandles {
-			windows.CloseHandle(ch)
+		for _, ch := range children {
+			windows.CloseHandle(ch.handle)
 		}
 	}()
 	for _, child := range []string{"lease.json", "lease.lock", "windows-managed-host.lock"} {
@@ -619,43 +636,37 @@ func normalizeLegacyMachineStateDir(abs string, id windowsPrincipalIdentity) err
 			windows.CloseHandle(ch)
 			return ErrJournal
 		}
-		childSD, sdErr := windows.GetSecurityInfo(
-			ch,
-			windows.SE_FILE_OBJECT,
-			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-		)
+		childSD, sdErr := getHandleSecurityInfoFn(child, ch)
 		if sdErr != nil || !isAcceptableLegacyChildSD(childSD, creatorSID) {
 			windows.CloseHandle(ch)
 			return ErrJournal
 		}
-		childHandles = append(childHandles, ch)
+		children = append(children, childTarget{name: child, handle: ch})
 	}
 
-	if err := applyProtectedMachineSecurity(writeHandle, targetOwner, targetDACL); err != nil {
-		return err
-	}
-	for _, ch := range childHandles {
-		if err := applyProtectedMachineSecurity(ch, targetOwner, fileDACL); err != nil {
-			return err
+	// Normalize and verify every existing child file FIRST so the parent
+	// directory remains the legacy migration-completion marker until all
+	// children are strictly migrated. If any child update fails, the parent
+	// stays legacy and a subsequent authorized invocation resumes cleanly.
+	for _, child := range children {
+		if err := applyProtectedMachineSecurityFn(child.name, child.handle, targetOwner, fileDACL); err != nil {
+			return fmt.Errorf("normalize %s: %w", child.name, err)
 		}
-		childVerifiedSD, err := windows.GetSecurityInfo(
-			ch,
-			windows.SE_FILE_OBJECT,
-			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-		)
+		childVerifiedSD, err := getHandleSecurityInfoFn(child.name, child.handle)
 		if err != nil {
 			return ErrJournal
 		}
 		if err := verifyWindowsSecurityDescriptor(childVerifiedSD, windowsACLPolicyMachine, id); err != nil {
-			return err
+			return fmt.Errorf("verify %s: %w", child.name, err)
 		}
 	}
 
-	verifiedSD, err := windows.GetSecurityInfo(
-		writeHandle,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-	)
+	// Normalize and verify the parent directory LAST so migration is marked
+	// complete only after all existing child state files are strictly verified.
+	if err := applyProtectedMachineSecurityFn(".", writeHandle, targetOwner, targetDACL); err != nil {
+		return fmt.Errorf("normalize directory: %w", err)
+	}
+	verifiedSD, err := getHandleSecurityInfoFn(".", writeHandle)
 	if err != nil {
 		return ErrJournal
 	}
@@ -667,11 +678,7 @@ func verifyWindowsJournalSecurity(abs string, handle windows.Handle, policy wind
 	if err != nil {
 		return ErrJournal
 	}
-	sd, err := windows.GetSecurityInfo(
-		handle,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
-	)
+	sd, err := getHandleSecurityInfoFn(".", handle)
 	if err != nil || sd == nil {
 		return ErrJournal
 	}

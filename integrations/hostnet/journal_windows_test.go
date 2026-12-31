@@ -678,3 +678,546 @@ func TestWindowsMachineStatePathBoundaryAndLegacyNormalizationPreservesJournal(t
 		}
 	}
 }
+
+func TestWindowsMachineStateLegacyMigrationResumable(t *testing.T) {
+	origRootFn := windowsMachineStateRootFn
+	origPrincipalFn := currentWindowsPrincipalFn
+	origGetSD := getHandleSecurityInfoFn
+	origApplySD := applyProtectedMachineSecurityFn
+	t.Cleanup(func() {
+		windowsMachineStateRootFn = origRootFn
+		currentWindowsPrincipalFn = origPrincipalFn
+		getHandleSecurityInfoFn = origGetSD
+		applyProtectedMachineSecurityFn = origApplySD
+	})
+
+	sysSID, adminSID, err := wellKnownMachineSIDs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	creatorSIDStr := "S-1-5-21-111111111-222222222-333333333-1001"
+	creatorSID := mustParseSID(t, creatorSIDStr)
+	elevatedAdmin := windowsPrincipalIdentity{UserSID: creatorSID, Elevated: true, IsAdmin: true}
+	localSystem := windowsPrincipalIdentity{UserSID: sysSID, Elevated: true, IsAdmin: true}
+
+	legacyDirSD := func() *windows.SECURITY_DESCRIPTOR {
+		return mustParseSD(t, "O:"+creatorSIDStr+"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;"+creatorSIDStr+")")
+	}
+	legacyChildSD := func() *windows.SECURITY_DESCRIPTOR {
+		return mustParseSD(t, "O:"+creatorSIDStr+"D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;"+creatorSIDStr+")")
+	}
+	strictDirSD := func() *windows.SECURITY_DESCRIPTOR {
+		return mustParseSD(t, "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	}
+	strictChildSD := func() *windows.SECURITY_DESCRIPTOR {
+		return mustParseSD(t, "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	}
+
+	wantPlan := Plan{
+		Link:      "ovpn0",
+		Table:     1050,
+		Addresses: []netip.Prefix{netip.MustParsePrefix("10.49.0.2/24")},
+		Routes:    []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")},
+	}
+
+	type migrationFixture struct {
+		journalDir  string
+		leasePath   string
+		leaseBytes  []byte
+		sds         map[string]*windows.SECURITY_DESCRIPTOR
+		applyOrder  []string
+		failTarget  string
+		failEnabled bool
+	}
+
+	newFixture := func(t *testing.T, createScopeLock bool) *migrationFixture {
+		t.Helper()
+		// Restore defaults while creating real staging files on disk.
+		windowsMachineStateRootFn = origRootFn
+		currentWindowsPrincipalFn = origPrincipalFn
+		getHandleSecurityInfoFn = origGetSD
+		applyProtectedMachineSecurityFn = origApplySD
+
+		base := t.TempDir()
+		machineRoot := filepath.Join(base, "ProgramData", "openvpn-go", "state")
+		journalDir := filepath.Join(machineRoot, "journal-resumable")
+		// Create journalDir with legacy per-user descriptor and write a real lease.json via FileJournal.Save.
+		windowsMachineStateRootFn = func() (string, error) { return filepath.Join(base, "unrelated-root"), nil }
+		if err := EnsureJournalDir(journalDir); err != nil {
+			t.Fatal(err)
+		}
+		j, err := OpenJournal(journalDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := j.Save(wantPlan); err != nil {
+			j.Close()
+			t.Fatal(err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if createScopeLock {
+			if err := os.WriteFile(filepath.Join(journalDir, "windows-managed-host.lock"), nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		leasePath := filepath.Join(journalDir, "lease.json")
+		beforeBytes, err := os.ReadFile(leasePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		fx := &migrationFixture{
+			journalDir: journalDir,
+			leasePath:  leasePath,
+			leaseBytes: beforeBytes,
+			sds: map[string]*windows.SECURITY_DESCRIPTOR{
+				".":                         legacyDirSD(),
+				"lease.json":                legacyChildSD(),
+				"lease.lock":                legacyChildSD(),
+				"windows-managed-host.lock": legacyChildSD(),
+			},
+		}
+
+		windowsMachineStateRootFn = func() (string, error) { return machineRoot, nil }
+		currentWindowsPrincipalFn = func() (windowsPrincipalIdentity, error) { return elevatedAdmin, nil }
+		getHandleSecurityInfoFn = func(target string, _ windows.Handle) (*windows.SECURITY_DESCRIPTOR, error) {
+			sd, ok := fx.sds[target]
+			if !ok {
+				return nil, ErrJournal
+			}
+			return sd, nil
+		}
+		applyProtectedMachineSecurityFn = func(target string, _ windows.Handle, owner *windows.SID, dacl *windows.ACL) error {
+			fx.applyOrder = append(fx.applyOrder, target)
+			if owner == nil || !owner.Equals(adminSID) {
+				t.Fatalf("applyProtectedMachineSecurity(%q) owner = %v, want BUILTIN\\Administrators", target, owner)
+			}
+			if dacl == nil || dacl.AceCount != 2 {
+				t.Fatalf("applyProtectedMachineSecurity(%q) DACL = %v, want 2 ACEs", target, dacl)
+			}
+			if fx.failEnabled && target == fx.failTarget {
+				return windows.ERROR_ACCESS_DENIED
+			}
+			if target == "." {
+				fx.sds[target] = strictDirSD()
+			} else {
+				fx.sds[target] = strictChildSD()
+			}
+			return nil
+		}
+		return fx
+	}
+
+	assertAllStrict := func(t *testing.T, fx *migrationFixture, targets ...string) {
+		t.Helper()
+		for _, target := range targets {
+			sd := fx.sds[target]
+			if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, elevatedAdmin); err != nil {
+				t.Fatalf("%s failed strict admin verify: %v", target, err)
+			}
+			if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, localSystem); err != nil {
+				t.Fatalf("%s failed strict LocalSystem verify: %v", target, err)
+			}
+		}
+		afterBytes, err := os.ReadFile(fx.leasePath)
+		if err != nil || !bytes.Equal(afterBytes, fx.leaseBytes) {
+			t.Fatalf("lease.json bytes changed during migration: err=%v", err)
+		}
+	}
+
+	assertParentStillLegacy := func(t *testing.T, fx *migrationFixture) {
+		t.Helper()
+		if err := verifyWindowsSecurityDescriptor(fx.sds["."], windowsACLPolicyMachine, elevatedAdmin); !errors.Is(err, ErrJournal) {
+			t.Fatalf("parent directory became strict prematurely: err=%v", err)
+		}
+		gotCreator, ok := legacyCreatorMachineSID(fx.sds["."])
+		if !ok || !gotCreator.Equals(creatorSID) {
+			t.Fatalf("parent directory no longer recognized as resumable legacy dir: (%v, %t)", gotCreator, ok)
+		}
+		afterBytes, err := os.ReadFile(fx.leasePath)
+		if err != nil || !bytes.Equal(afterBytes, fx.leaseBytes) {
+			t.Fatalf("lease.json bytes changed after failed migration: err=%v", err)
+		}
+	}
+
+	// Scenario A: All operations succeed — children normalized first, parent last.
+	t.Run("scenario_a_all_succeed_children_before_parent", func(t *testing.T) {
+		fx := newFixture(t, true)
+		j, err := OpenJournal(fx.journalDir)
+		if err != nil {
+			t.Fatalf("OpenJournal migration failed: %v", err)
+		}
+		defer j.Close()
+		wantOrder := []string{"lease.json", "lease.lock", "windows-managed-host.lock", "."}
+		if strings.Join(fx.applyOrder, ",") != strings.Join(wantOrder, ",") {
+			t.Fatalf("migration order = %v, want %v (children before parent)", fx.applyOrder, wantOrder)
+		}
+		assertAllStrict(t, fx, ".", "lease.json", "lease.lock", "windows-managed-host.lock")
+		gotPlan, err := j.Load()
+		if err != nil || gotPlan == nil || gotPlan.Link != wantPlan.Link {
+			t.Fatalf("Load after migration = (%+v, %v), want %+v", gotPlan, err, wantPlan)
+		}
+	})
+
+	// Scenario B: First child update fails -> parent remains legacy -> retry completes.
+	t.Run("scenario_b_first_child_fails_parent_stays_legacy_and_retry_succeeds", func(t *testing.T) {
+		fx := newFixture(t, true)
+		fx.failTarget = "lease.json"
+		fx.failEnabled = true
+
+		if j, err := OpenJournal(fx.journalDir); !errors.Is(err, ErrJournal) {
+			if j != nil {
+				_ = j.Close()
+			}
+			t.Fatalf("attempt 1 OpenJournal = %v, want ErrJournal", err)
+		}
+		if strings.Join(fx.applyOrder, ",") != "lease.json" {
+			t.Fatalf("attempt 1 applyOrder = %v, want [lease.json] only", fx.applyOrder)
+		}
+		assertParentStillLegacy(t, fx)
+		if !isAcceptableLegacyChildSD(fx.sds["lease.json"], creatorSID) {
+			t.Fatal("failed first child is no longer recoverable")
+		}
+
+		// Retry without fault completes migration cleanly.
+		fx.failEnabled = false
+		fx.applyOrder = nil
+		j, err := OpenJournal(fx.journalDir)
+		if err != nil {
+			t.Fatalf("retry OpenJournal failed: %v", err)
+		}
+		defer j.Close()
+		assertAllStrict(t, fx, ".", "lease.json", "lease.lock", "windows-managed-host.lock")
+	})
+
+	// Scenario C: Later child update fails -> earlier child is strict, parent remains legacy -> retry accepts strict child and finishes.
+	t.Run("scenario_c_later_child_fails_retry_accepts_strict_earlier_child", func(t *testing.T) {
+		fx := newFixture(t, true)
+		fx.failTarget = "lease.lock"
+		fx.failEnabled = true
+
+		if j, err := OpenJournal(fx.journalDir); !errors.Is(err, ErrJournal) {
+			if j != nil {
+				_ = j.Close()
+			}
+			t.Fatalf("attempt 1 OpenJournal = %v, want ErrJournal", err)
+		}
+		if strings.Join(fx.applyOrder, ",") != "lease.json,lease.lock" {
+			t.Fatalf("attempt 1 applyOrder = %v, want [lease.json lease.lock]", fx.applyOrder)
+		}
+		// Earlier child is already strict; failed/remaining children remain legacy; parent remains legacy.
+		if err := verifyWindowsSecurityDescriptor(fx.sds["lease.json"], windowsACLPolicyMachine, elevatedAdmin); err != nil {
+			t.Fatalf("earlier child lease.json should already be strict: %v", err)
+		}
+		if err := verifyWindowsSecurityDescriptor(fx.sds["lease.lock"], windowsACLPolicyMachine, elevatedAdmin); !errors.Is(err, ErrJournal) {
+			t.Fatalf("failed child lease.lock should still be legacy: %v", err)
+		}
+		if err := verifyWindowsSecurityDescriptor(fx.sds["windows-managed-host.lock"], windowsACLPolicyMachine, elevatedAdmin); !errors.Is(err, ErrJournal) {
+			t.Fatalf("remaining child should still be legacy: %v", err)
+		}
+		assertParentStillLegacy(t, fx)
+
+		// Retry accepts already-strict lease.json and finishes all remaining children + parent.
+		fx.failEnabled = false
+		fx.applyOrder = nil
+		j, err := OpenJournal(fx.journalDir)
+		if err != nil {
+			t.Fatalf("retry OpenJournal failed: %v", err)
+		}
+		defer j.Close()
+		assertAllStrict(t, fx, ".", "lease.json", "lease.lock", "windows-managed-host.lock")
+	})
+
+	// Scenario D: Parent update fails after all children became strict -> parent remains legacy -> retry accepts strict children and finishes parent.
+	t.Run("scenario_d_parent_fails_after_strict_children_and_retry_completes", func(t *testing.T) {
+		fx := newFixture(t, true)
+		fx.failTarget = "."
+		fx.failEnabled = true
+
+		if j, err := OpenJournal(fx.journalDir); !errors.Is(err, ErrJournal) {
+			if j != nil {
+				_ = j.Close()
+			}
+			t.Fatalf("attempt 1 OpenJournal = %v, want ErrJournal", err)
+		}
+		// All children are strict; parent remains legacy!
+		assertAllStrict(t, fx, "lease.json", "lease.lock", "windows-managed-host.lock")
+		assertParentStillLegacy(t, fx)
+
+		// Retry accepts all strict children and completes parent migration.
+		fx.failEnabled = false
+		fx.applyOrder = nil
+		j, err := OpenJournal(fx.journalDir)
+		if err != nil {
+			t.Fatalf("retry OpenJournal failed: %v", err)
+		}
+		defer j.Close()
+		assertAllStrict(t, fx, ".", "lease.json", "lease.lock", "windows-managed-host.lock")
+	})
+
+	// Scenario E: Malicious or invalid child fails closed with ZERO mutations and intact lease.json.
+	t.Run("scenario_e_malicious_or_invalid_child_fails_closed_without_mutation", func(t *testing.T) {
+		t.Run("reparse_point_child", func(t *testing.T) {
+			fx := newFixture(t, false)
+			lockPath := filepath.Join(fx.journalDir, "lease.lock")
+			if err := os.Remove(lockPath); err != nil {
+				t.Fatal(err)
+			}
+			targetDir := filepath.Join(t.TempDir(), "junc-target")
+			if err := os.MkdirAll(targetDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmdExe := filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+			if out, err := exec.Command(cmdExe, "/c", "mklink", "/J", lockPath, targetDir).CombinedOutput(); err != nil {
+				t.Fatalf("mklink /J failed: %v %s", err, out)
+			}
+			t.Cleanup(func() { _ = os.Remove(lockPath) })
+
+			if j, err := OpenJournal(fx.journalDir); !errors.Is(err, ErrJournal) {
+				if j != nil {
+					_ = j.Close()
+				}
+				t.Fatalf("reparse-point child OpenJournal = %v, want ErrJournal", err)
+			}
+			if len(fx.applyOrder) != 0 {
+				t.Fatalf("mutated security descriptors despite reparse-point child: %v", fx.applyOrder)
+			}
+			assertParentStillLegacy(t, fx)
+		})
+
+		t.Run("directory_instead_of_regular_file", func(t *testing.T) {
+			fx := newFixture(t, false)
+			badDir := filepath.Join(fx.journalDir, "windows-managed-host.lock")
+			if err := os.Mkdir(badDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if j, err := OpenJournal(fx.journalDir); !errors.Is(err, ErrJournal) {
+				if j != nil {
+					_ = j.Close()
+				}
+				t.Fatalf("directory child OpenJournal = %v, want ErrJournal", err)
+			}
+			if len(fx.applyOrder) != 0 {
+				t.Fatalf("mutated security descriptors despite directory child: %v", fx.applyOrder)
+			}
+			assertParentStillLegacy(t, fx)
+		})
+
+		badChildCases := []struct {
+			name string
+			sddl string
+		}{
+			{
+				name: "unexpected_owner",
+				sddl: "O:S-1-5-21-111111111-222222222-333333333-1009D:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + creatorSIDStr + ")",
+			},
+			{
+				name: "everyone_ace",
+				sddl: "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;WD)",
+			},
+			{
+				name: "builtin_users_ace",
+				sddl: "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FRFX;;;BU)",
+			},
+			{
+				name: "multiple_creator_sids",
+				sddl: "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + creatorSIDStr + ")(A;;FA;;;S-1-5-21-111111111-222222222-333333333-1002)",
+			},
+			{
+				name: "explicit_deny_ace",
+				sddl: "O:BAD:(D;;FA;;;S-1-5-21-111111111-222222222-333333333-1009)(A;;FA;;;SY)(A;;FA;;;BA)",
+			},
+			{
+				name: "unexpected_callback_ace",
+				sddl: "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)(XA;;FA;;;" + creatorSIDStr + ";(Member_of {SID(BA)}))",
+			},
+			{
+				name: "empty_dacl",
+				sddl: "O:BAD:P",
+			},
+		}
+		for _, tc := range badChildCases {
+			t.Run(tc.name, func(t *testing.T) {
+				fx := newFixture(t, false)
+				fx.sds["lease.lock"] = mustParseSD(t, tc.sddl)
+				if j, err := OpenJournal(fx.journalDir); !errors.Is(err, ErrJournal) {
+					if j != nil {
+						_ = j.Close()
+					}
+					t.Fatalf("invalid child %s OpenJournal = %v, want ErrJournal", tc.name, err)
+				}
+				if len(fx.applyOrder) != 0 {
+					t.Fatalf("mutated security descriptors despite invalid child %s: %v", tc.name, fx.applyOrder)
+				}
+				assertParentStillLegacy(t, fx)
+			})
+		}
+	})
+
+	// Scenario F: Per-user LocalAppData state policy remains unchanged and never triggers machine migration.
+	t.Run("scenario_f_per_user_localappdata_policy_unchanged", func(t *testing.T) {
+		windowsMachineStateRootFn = origRootFn
+		currentWindowsPrincipalFn = origPrincipalFn
+		getHandleSecurityInfoFn = origGetSD
+		applyProtectedMachineSecurityFn = origApplySD
+
+		base := t.TempDir()
+		windowsMachineStateRootFn = func() (string, error) {
+			return filepath.Join(base, "ProgramData", "openvpn-go", "state"), nil
+		}
+		migrated := false
+		applyProtectedMachineSecurityFn = func(target string, handle windows.Handle, owner *windows.SID, dacl *windows.ACL) error {
+			migrated = true
+			return applyProtectedMachineSecurity(handle, owner, dacl)
+		}
+
+		userDir := filepath.Join(base, "LocalAppData", "openvpn-go", "state", "journal-user")
+		if windowsPolicyForPath(userDir) != windowsACLPolicyPerUser {
+			t.Fatalf("LocalAppData path did not select per-user policy")
+		}
+		if err := EnsureJournalDir(userDir); err != nil {
+			t.Fatalf("EnsureJournalDir(per-user): %v", err)
+		}
+		j, err := OpenJournal(userDir)
+		if err != nil {
+			t.Fatalf("OpenJournal(per-user): %v", err)
+		}
+		if err := j.Save(wantPlan); err != nil {
+			j.Close()
+			t.Fatalf("Save(per-user): %v", err)
+		}
+		if err := j.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if migrated {
+			t.Fatal("per-user state unexpectedly triggered machine-wide migration")
+		}
+		// Unrelated user must still be rejected for per-user directory SD.
+		realUser, err := defaultCurrentWindowsPrincipal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		userSD := readPathSD(t, userDir, true)
+		if err := verifyWindowsSecurityDescriptor(userSD, windowsACLPolicyPerUser, realUser); err != nil {
+			t.Fatalf("current user rejected on own per-user dir: %v", err)
+		}
+		otherUser := windowsPrincipalIdentity{UserSID: mustParseSID(t, "S-1-5-21-111111111-222222222-333333333-1099"), Elevated: false, IsAdmin: false}
+		if !realUser.UserSID.Equals(sysSID) && !realUser.UserSID.Equals(adminSID) {
+			if err := verifyWindowsSecurityDescriptor(userSD, windowsACLPolicyPerUser, otherUser); !errors.Is(err, ErrJournal) {
+				t.Fatalf("unrelated user accepted on per-user dir: %v", err)
+			}
+		}
+	})
+
+	// Real-NTFS elevated resumability check (executes on GitHub Actions windows-2025 CI):
+	// wraps real SetSecurityInfo to inject transient failures in Scenarios B, C, and D
+	// against actual NTFS security descriptors on disk.
+	t.Run("real_ntfs_elevated_resumable_scenarios_b_c_d", func(t *testing.T) {
+		windowsMachineStateRootFn = origRootFn
+		currentWindowsPrincipalFn = origPrincipalFn
+		getHandleSecurityInfoFn = origGetSD
+		applyProtectedMachineSecurityFn = origApplySD
+
+		realPrincipal, err := defaultCurrentWindowsPrincipal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !canNormalizeMachineState(realPrincipal) || realPrincipal.UserSID.Equals(sysSID) || realPrincipal.UserSID.Equals(adminSID) {
+			t.Skip("requires elevated individual Windows Administrator account for real NTFS legacy-creator SetSecurityInfo test")
+		}
+
+		for _, failOn := range []string{"lease.json", "lease.lock", "."} {
+			t.Run("fail_then_resume_"+failOn, func(t *testing.T) {
+				base := t.TempDir()
+				journalDir := filepath.Join(base, "ProgramData", "openvpn-go", "state", "journal-real")
+				windowsMachineStateRootFn = func() (string, error) { return filepath.Join(base, "unrelated"), nil }
+				applyProtectedMachineSecurityFn = origApplySD
+				if err := EnsureJournalDir(journalDir); err != nil {
+					t.Fatal(err)
+				}
+				j, err := OpenJournal(journalDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := j.Save(wantPlan); err != nil {
+					j.Close()
+					t.Fatal(err)
+				}
+				if err := j.Close(); err != nil {
+					t.Fatal(err)
+				}
+				leasePath := filepath.Join(journalDir, "lease.json")
+				beforeBytes, err := os.ReadFile(leasePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				windowsMachineStateRootFn = func() (string, error) { return filepath.Dir(journalDir), nil }
+				injected := false
+				applyProtectedMachineSecurityFn = func(target string, handle windows.Handle, owner *windows.SID, dacl *windows.ACL) error {
+					if !injected && target == failOn {
+						injected = true
+						return windows.ERROR_ACCESS_DENIED
+					}
+					return applyProtectedMachineSecurity(handle, owner, dacl)
+				}
+
+				// Attempt 1 fails -> real NTFS parent directory MUST remain legacy!
+				if got, err := OpenJournal(journalDir); !errors.Is(err, ErrJournal) {
+					if got != nil {
+						_ = got.Close()
+					}
+					t.Fatalf("attempt 1 (failOn=%s) = %v, want ErrJournal", failOn, err)
+				}
+				if !injected {
+					t.Fatalf("fault for %s was never triggered", failOn)
+				}
+				midDirSD := readPathSD(t, journalDir, true)
+				if err := verifyWindowsSecurityDescriptor(midDirSD, windowsACLPolicyMachine, realPrincipal); !errors.Is(err, ErrJournal) {
+					t.Fatalf("real NTFS parent became strict after %s failure: %v", failOn, err)
+				}
+				if failOn == "lease.lock" || failOn == "." {
+					midLeaseSD := readPathSD(t, leasePath, false)
+					if err := verifyWindowsSecurityDescriptor(midLeaseSD, windowsACLPolicyMachine, localSystem); err != nil {
+						t.Fatalf("real NTFS lease.json should already be strict before retry (failOn=%s): %v", failOn, err)
+					}
+				}
+				if failOn == "." {
+					midLockSD := readPathSD(t, filepath.Join(journalDir, "lease.lock"), false)
+					if err := verifyWindowsSecurityDescriptor(midLockSD, windowsACLPolicyMachine, localSystem); err != nil {
+						t.Fatalf("real NTFS lease.lock should already be strict before retry (failOn=%s): %v", failOn, err)
+					}
+				}
+
+				// Attempt 2 resumes and finishes cleanly on real NTFS!
+				reopened, err := OpenJournal(journalDir)
+				if err != nil {
+					t.Fatalf("retry OpenJournal (after %s failure) failed: %v", failOn, err)
+				}
+				defer reopened.Close()
+				afterBytes, err := os.ReadFile(leasePath)
+				if err != nil || !bytes.Equal(afterBytes, beforeBytes) {
+					t.Fatalf("lease.json bytes changed across real NTFS retry: err=%v", err)
+				}
+				for _, check := range []struct {
+					path  string
+					isDir bool
+				}{
+					{journalDir, true},
+					{leasePath, false},
+					{filepath.Join(journalDir, "lease.lock"), false},
+				} {
+					sd := readPathSD(t, check.path, check.isDir)
+					if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, localSystem); err != nil {
+						t.Fatalf("final real NTFS %s failed LocalSystem verify: %v", check.path, err)
+					}
+					if err := verifyWindowsSecurityDescriptor(sd, windowsACLPolicyMachine, elevatedAdmin); err != nil {
+						t.Fatalf("final real NTFS %s failed admin verify: %v", check.path, err)
+					}
+				}
+			})
+		}
+	})
+}
