@@ -62,6 +62,9 @@ jobs:
           ' "$version" > "$RUNNER_TEMP/version_info.txt"
           validated=$(sed -n '1p' "$RUNNER_TEMP/version_info.txt")
           prerelease=$(sed -n '2p' "$RUNNER_TEMP/version_info.txt")
+          if [ "$REF_TYPE" = "tag" ] || [ "$INPUT_PUBLISH" = "true" ]; then
+            python3 tools/verify_release_tag.py --repo "$GITHUB_REPOSITORY" --tag "$validated" --commit "$GITHUB_SHA" >/dev/null
+          fi
           if [ "$INPUT_PUBLISH" = "true" ]; then
             if [ "$REF_TYPE" != "tag" ] || [ "$REF_NAME" != "$validated" ]; then
               echo "Publication requires dispatching directly on refs/tags/$validated" >&2
@@ -284,6 +287,7 @@ jobs:
             exit 1
           fi
           python3 tools/check_release_files.py --version "$RELEASE_VERSION" dist
+          python3 tools/verify_release_tag.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_VERSION" --commit "$GITHUB_SHA" >/dev/null
           gh api "repos/$GITHUB_REPOSITORY/environments/beta-release" > "$RUNNER_TEMP/beta-environment.json"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/environments/beta-release/deployment-branch-policies?per_page=100" > "$RUNNER_TEMP/beta-policies.json" || printf '{}' > "$RUNNER_TEMP/beta-policies.json"
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/3/comments?per_page=100" > "$RUNNER_TEMP/beta-reviews.json"
@@ -306,6 +310,7 @@ jobs:
           if [ "$IS_PRERELEASE" = "true" ]; then
             pre_flag+=(--prerelease)
           fi
+          python3 tools/verify_release_tag.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_VERSION" --commit "$GITHUB_SHA" >/dev/null
           gh release create "$RELEASE_VERSION" "${upload_args[@]}" \
             "${pre_flag[@]}" --verify-tag --title "OpenVPN-Go $RELEASE_VERSION" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
