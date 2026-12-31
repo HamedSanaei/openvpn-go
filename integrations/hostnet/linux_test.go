@@ -1071,3 +1071,295 @@ func TestLinuxForeignRouteInManagedTableNamespace(t *testing.T) {
 		t.Fatalf("IPv4 policy rule installed despite foreign IPv6 route: %s", out)
 	}
 }
+
+func TestLinuxRuleAbsentStrictValidation(t *testing.T) {
+	v4Rule := PolicyRule{Priority: 1050, Prefix: netip.MustParsePrefix("10.9.0.0/24")}
+	v6Rule := PolicyRule{Priority: 1050, Prefix: netip.MustParsePrefix("fd00:50::/48")}
+
+	cases := []struct {
+		name    string
+		rule    PolicyRule
+		out     string
+		cmdErr  error
+		wantAbs bool
+	}{
+		{
+			name:    "valid_empty_array_ipv4",
+			rule:    v4Rule,
+			out:     "[]\n",
+			wantAbs: true,
+		},
+		{
+			name:    "valid_empty_array_ipv6",
+			rule:    v6Rule,
+			out:     "[]",
+			wantAbs: true,
+		},
+		{
+			name:    "owned_ipv4_rule_present",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.9.0.0","dstlen":24,"table":"1050"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "owned_ipv6_rule_present",
+			rule:    v6Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"fd00:50::","dstlen":48,"table":"1050"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "valid_unrelated_rule_different_table",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.88.0.0","dstlen":24,"table":"1051"}]`,
+			wantAbs: true,
+		},
+		{
+			name:    "valid_unrelated_rule_same_table_different_dst",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.88.0.0","dstlen":24,"table":"1050"}]`,
+			wantAbs: true,
+		},
+		{
+			name:    "valid_unrelated_ipv6_rule",
+			rule:    v6Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"fd00:88::","dstlen":48,"table":"1051"}]`,
+			wantAbs: true,
+		},
+		{
+			name:    "json_null",
+			rule:    v4Rule,
+			out:     `null`,
+			wantAbs: false,
+		},
+		{
+			name:    "empty_output",
+			rule:    v4Rule,
+			out:     ``,
+			wantAbs: false,
+		},
+		{
+			name:    "whitespace_only_output",
+			rule:    v4Rule,
+			out:     "   \n\t ",
+			wantAbs: false,
+		},
+		{
+			name:    "malformed_json",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,`,
+			wantAbs: false,
+		},
+		{
+			name:    "top_level_object_not_array",
+			rule:    v4Rule,
+			out:     `{"priority":1050,"dst":"10.88.0.0","dstlen":24,"table":"1051"}`,
+			wantAbs: false,
+		},
+		{
+			name:    "trailing_json_data",
+			rule:    v4Rule,
+			out:     `[] []`,
+			wantAbs: false,
+		},
+		{
+			name:    "null_element_in_array",
+			rule:    v4Rule,
+			out:     `[null]`,
+			wantAbs: false,
+		},
+		{
+			name:    "missing_priority",
+			rule:    v4Rule,
+			out:     `[{"src":"all","dst":"10.88.0.0","dstlen":24,"table":"1051"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "missing_table",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.88.0.0","dstlen":24}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "missing_destination",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dstlen":24,"table":"1050"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "wildcard_all_destination",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"all","dstlen":24,"table":"1050"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "invalid_destination_ip",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"not-an-ip","dstlen":24,"table":"1051"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "wrong_address_family_destination",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"fd00:50::","dstlen":48,"table":"1051"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "missing_destination_prefix_length",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.9.0.0","table":"1050"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "invalid_destination_prefix_length_zero",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.88.0.0","dstlen":0,"table":"1051"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "invalid_destination_prefix_length_negative",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.88.0.0","dstlen":-1,"table":"1051"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "invalid_destination_prefix_length_ipv4_overflow",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.88.0.0","dstlen":33,"table":"1051"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "invalid_destination_prefix_length_ipv6_overflow",
+			rule:    v6Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"fd00:88::","dstlen":129,"table":"1051"}]`,
+			wantAbs: false,
+		},
+		{
+			name:    "command_failure",
+			rule:    v4Rule,
+			out:     "[]",
+			cmdErr:  errors.New("ip rule show failed"),
+			wantAbs: false,
+		},
+		{
+			name:    "valid_unrelated_followed_by_incomplete_record",
+			rule:    v4Rule,
+			out:     `[{"priority":1050,"src":"all","dst":"10.88.0.0","dstlen":24,"table":"1051"},{"priority":1050,"src":"all","dst":"10.9.0.0","table":"1050"}]`,
+			wantAbs: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := func(_ context.Context, _ string, _ ...string) ([]byte, []byte, int, error) {
+				if tc.cmdErr != nil {
+					return []byte(tc.out), []byte("command failed"), 2, tc.cmdErr
+				}
+				return []byte(tc.out), nil, 0, nil
+			}
+			b, err := newLinuxBackend("testvpn", 1050, false, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := b.(linuxBackend).ruleAbsent(t.Context(), tc.rule)
+			if got != tc.wantAbs {
+				t.Fatalf("ruleAbsent(%s) = %t, want %t", tc.name, got, tc.wantAbs)
+			}
+		})
+	}
+
+	// Transactional verification: when rule deletion fails and ruleAbsent
+	// receives ambiguous/malformed output (e.g. JSON null, empty output, missing
+	// dstlen, or query error), Clear must return ErrCleanup and Controller must
+	// retain the durable journal until a valid subsequent recovery confirms cleanup.
+	for _, tc := range []struct {
+		name   string
+		out    string
+		cmdErr error
+	}{
+		{name: "null_json_retains_journal", out: "null"},
+		{name: "empty_stdout_retains_journal", out: ""},
+		{name: "missing_dstlen_retains_journal", out: `[{"priority":1050,"src":"all","dst":"10.9.0.0","table":"1050"}]`},
+		{name: "command_failure_retains_journal", cmdErr: errors.New("netlink error")},
+	} {
+		t.Run("transactional_"+tc.name, func(t *testing.T) {
+			pol := Policy{
+				Link:              "testvpn",
+				Table:             1050,
+				AddressAllow:      []netip.Prefix{netip.MustParsePrefix("10.49.0.0/24")},
+				RouteAllow:        []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")},
+				ManagePolicyRules: true,
+			}
+			plan := Plan{
+				Link:      "testvpn",
+				Table:     1050,
+				Addresses: []netip.Prefix{netip.MustParsePrefix("10.49.0.2/24")},
+				Routes:    []netip.Prefix{netip.MustParsePrefix("10.9.0.0/24")},
+				Rules:     []PolicyRule{{Priority: 1050, Prefix: netip.MustParsePrefix("10.9.0.0/24")}},
+			}
+			ruleShowOut := tc.out
+			ruleShowErr := tc.cmdErr
+			var foreignDeleted bool
+
+			runner := func(_ context.Context, _ string, args ...string) ([]byte, []byte, int, error) {
+				cmd := strings.Join(args, " ")
+				switch {
+				case strings.Contains(cmd, " rule del "):
+					if !strings.Contains(cmd, "10.9.0.0/24") {
+						foreignDeleted = true
+					}
+					return nil, []byte("RTNETLINK answers: No such file or directory\n"), 2, errors.New("exit status 2")
+				case strings.Contains(cmd, " rule show "):
+					if ruleShowErr != nil {
+						return nil, []byte("failed"), 2, ruleShowErr
+					}
+					return []byte(ruleShowOut), nil, 0, nil
+				case strings.Contains(cmd, " route del "), strings.Contains(cmd, " address flush "):
+					return nil, nil, 0, nil
+				default:
+					return []byte("[]"), nil, 0, nil
+				}
+			}
+
+			jDir := filepath.Join(t.TempDir(), "journal")
+			if err := EnsureJournalDir(jDir); err != nil {
+				t.Fatal(err)
+			}
+			journal, err := OpenJournal(jDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer journal.Close()
+			if err := journal.Save(plan); err != nil {
+				t.Fatal(err)
+			}
+			b, err := newLinuxBackend("testvpn", 1050, false, runner)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctrl, err := New(pol, b, journal)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ctrl.Recover(t.Context()); !errors.Is(err, ErrCleanup) {
+				t.Fatalf("Recover with invalid rule inventory = %v, want ErrCleanup", err)
+			}
+			if foreignDeleted {
+				t.Fatal("foreign rule was deleted during recovery")
+			}
+			// Durable journal MUST be retained when cleanup fails.
+			if pending, err := journal.Load(); err != nil || pending == nil {
+				t.Fatalf("journal was deleted despite ErrCleanup: pending=%+v err=%v", pending, err)
+			}
+
+			// Subsequent recovery receiving a valid empty array succeeds and deletes the journal.
+			ruleShowOut = "[]"
+			ruleShowErr = nil
+			if err := ctrl.Recover(t.Context()); err != nil {
+				t.Fatalf("subsequent Recover with valid empty inventory failed: %v", err)
+			}
+			if pending, err := journal.Load(); err != nil || pending != nil {
+				t.Fatalf("journal remained after successful recovery: pending=%+v err=%v", pending, err)
+			}
+		})
+	}
+}

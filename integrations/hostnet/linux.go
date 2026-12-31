@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/netip"
 	"os/exec"
 	"strconv"
+	"strings"
 )
 
 const ipCommand = "/usr/sbin/ip"
@@ -222,35 +224,52 @@ func (b linuxBackend) Clear(ctx context.Context, plan Plan) error {
 }
 
 type ipRuleJSON struct {
-	Priority uint32 `json:"priority"`
-	Dst      string `json:"dst"`
-	DstLen   *int   `json:"dstlen"`
-	Table    string `json:"table"`
+	Priority *uint32 `json:"priority"`
+	Dst      string  `json:"dst"`
+	DstLen   *int    `json:"dstlen"`
+	Table    string  `json:"table"`
 }
 
 func (b linuxBackend) ruleAbsent(ctx context.Context, rule PolicyRule) bool {
+	if ctx.Err() != nil || !rule.Prefix.IsValid() || rule.Prefix.Addr().Is4In6() || rule.Prefix.Addr().Zone() != "" {
+		return false
+	}
 	out, _, _, err := b.runCmd(ctx, ipCommand, "-j", family(rule.Prefix), "rule", "show", "pref", strconv.FormatUint(uint64(rule.Priority), 10))
-	if err != nil {
+	if err != nil || ctx.Err() != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(out)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
 		return false
 	}
 	var entries []ipRuleJSON
-	if json.Unmarshal(out, &entries) != nil {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(&entries); err != nil || entries == nil {
+		return false
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
 		return false
 	}
 	wantTable := strconv.FormatUint(uint64(b.table), 10)
+	wantIPv4 := rule.Prefix.Addr().Is4()
 	for _, e := range entries {
-		if e.Priority != rule.Priority || e.Table != wantTable || e.Dst == "" || e.Dst == "all" {
-			continue
+		if e.Priority == nil || e.Table == "" || strings.TrimSpace(e.Table) != e.Table {
+			return false
 		}
-		addr, err := netip.ParseAddr(e.Dst)
-		if err != nil || !addr.IsValid() {
-			continue
+		dst := strings.TrimSpace(e.Dst)
+		if dst == "" || dst == "all" {
+			return false
 		}
-		bits := addr.BitLen()
-		if e.DstLen != nil {
-			bits = *e.DstLen
+		addr, err := netip.ParseAddr(dst)
+		if err != nil || !addr.IsValid() || addr.Is4In6() || addr.Zone() != "" || addr.Is4() != wantIPv4 {
+			return false
 		}
-		if netip.PrefixFrom(addr, bits).Masked() == rule.Prefix {
+		if e.DstLen == nil || *e.DstLen < 1 || *e.DstLen > addr.BitLen() {
+			return false
+		}
+		if *e.Priority == rule.Priority && e.Table == wantTable &&
+			netip.PrefixFrom(addr, *e.DstLen).Masked() == rule.Prefix {
 			return false
 		}
 	}
