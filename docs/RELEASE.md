@@ -23,16 +23,17 @@ builds and verifies one authoritative asset set defined in
 | `install.ps1` | Standalone Windows PowerShell installer (SLSA provenance attested) |
 | `sbom.spdx.json` | Standalone SPDX 2.3 runtime dependency inventory |
 | `SHA256SUMS` | Exact sorted canonical SHA-256 manifest covering the seven assets above |
-| `RELEASE_APPROVALS.json` | Attached on approved publication; binds two independent `#3` decisions to exact commit and `SHA256SUMS` digest |
 
 Windows `arm64` is cross-build tested and has a pinned Wintun 0.14.1 DLL
 digest in `integrations/tun`, but is not yet included in the release matrix
 pending dedicated Windows `arm64` hardware runtime verification.
 
 > **Historical releases:** `v0.1.0-beta` shipped `ovpn-inspect` and Linux
-> `ovpn-xray` under a one-time maintainer-directed exception to `#3`. `v0.1.1`
-> and `v0.2.0` were Go-module tags without uploaded binary assets. Historical
-> tags are not retroactively rewritten or overwritten.
+> `ovpn-xray` (historically under a one-time maintainer exception to the
+> former `#3` manual approval experiment, which was later closed as not
+> planned under `#304`). `v0.1.1` and `v0.2.0` were Go-module tags without
+> uploaded binary assets. Historical tags are not retroactively rewritten or
+> overwritten.
 
 ## Candidate build and reproducibility
 
@@ -73,71 +74,61 @@ In [`.github/workflows/release.yml`](../.github/workflows/release.yml):
    verified install commands with exact installer SHA-256 digests to the run
    summary, and uploads `verified-release-candidate`. Pushing a `v*` tag builds
    and verifies the candidate automatically but **never** publishes a GitHub
-   Release — publication always requires an explicit manual `workflow_dispatch`
-   with `publish=true` on `refs/tags/<VERSION>` after independent `#3`
-   approvals are recorded.
+   Release — publication always requires an explicit maintainer
+   `workflow_dispatch` with `publish=true` on `refs/tags/<VERSION>`.
 
-## Independent approval gate (#3)
+## Publication workflow and tag integrity
 
-Publication remains blocked until two independent human reviewers (security
-and license/provenance) inspect the exact candidate commit, attestations and
-`SHA256SUMS` digest and record unedited decisions on
-[issue #3](https://github.com/HamedSanaei/openvpn-go/issues/3):
+Release publication relies on automated candidate verification plus explicit
+maintainer dispatch (the former manual two-reviewer `beta-release` approval
+gate tracked in `#3` was removed under `#304` and `#3` remains closed as not
+planned):
 
-```text
-openvpn-go approve security COMMIT_SHA MANIFEST_SHA256
-openvpn-go approve provenance COMMIT_SHA MANIFEST_SHA256
-```
+1. Maintainer creates and pushes a valid SemVer release tag (`vMAJOR.MINOR.PATCH`
+   or `vMAJOR.MINOR.PATCH-prerelease`).
+2. Pushing the tag triggers `.github/workflows/release.yml` to build, attest
+   and verify the release candidate (without publishing).
+3. Maintainer inspects the verified candidate summary (`GITHUB_SHA`,
+   `SHA256SUMS`, installer digests and attestations) and explicitly dispatches
+   `release.yml` on `refs/tags/<VERSION>` with `version=<VERSION>` and
+   `publish=true`.
+4. The `publish` job (serialized via concurrency group
+   `openvpn-go-release-publication` with `cancel-in-progress: false` and
+   least-privilege `contents: write`) refuses to overwrite any existing GitHub
+   Release, re-verifies exact tag-to-`GITHUB_SHA` binding via
+   `tools/verify_release_tag.py`, re-verifies `SHA256SUMS` and internal archive
+   contents via `tools/check_release_files.py --version <VERSION> dist`,
+   extracts version-specific notes from `CHANGELOG.md`, and re-verifies
+   tag-to-`GITHUB_SHA` binding one final time immediately before
+   `gh release create --verify-tag`.
+5. The workflow publishes the exact canonical asset set plus `SHA256SUMS`.
 
-Repository owners must configure the protected `beta-release` deployment
-environment with:
-
-- Two distinct human GitHub user accounts as required reviewers.
-- **Prevent self-review** enabled.
-- Administrator bypass disabled where GitHub supports it.
-- Deployment branches/tags restricted to release tags.
-- Environment/repository variables `BETA_SECURITY_REVIEWER_ID` and
-  `BETA_PROVENANCE_REVIEWER_ID` set to the two numeric GitHub user IDs.
-
-The one-time `v0.1.0-beta` exception recorded in `#3` does not extend to
-future releases. When both approvals are present, dispatch `release.yml` on
-`refs/tags/<VERSION>` with `version=<VERSION>` and `publish=true`. The
-`publish` job re-verifies `check_release_files.py`, re-verifies that
-`refs/tags/<VERSION>` still resolves to exact `GITHUB_SHA` via
-`tools/verify_release_tag.py`, runs `tools/release_approvals.py` fail-closed,
-extracts version-specific notes from `CHANGELOG.md`, re-verifies tag-to-commit
-binding one final time immediately before `gh release create`, and creates the
-GitHub release using the exact canonical asset list.
+Removing the manual reviewer approval gate does **not** constitute an
+independent external security audit, formal clean-room certification or
+production capacity qualification; those engineering activities remain
+separately tracked and unverified unless explicitly documented.
 
 ### Tag-to-commit binding and immutability
 
 Git tags are mutable references, and `gh release create --verify-tag` checks
 only tag existence rather than the target commit. To prevent a tag from being
-moved between candidate build, approval and publication:
+moved between candidate build and publication:
 
 - **Runtime tag verification ([`tools/verify_release_tag.py`](../tools/verify_release_tag.py)):**
   Resolves `repos/<owner>/<repo>/git/ref/tags/<VERSION>` via the GitHub REST
-  API in `prepare`, again in `publish` immediately before approval validation,
+  API in `prepare`, again in `publish` before candidate re-verification,
   and again in `publish` immediately before `gh release create`. Lightweight
   tags are verified directly; annotated tags (including nested annotated tags)
   are dereferenced in a bounded, cycle-safe loop until reaching the final
   `commit` object. Missing refs, malformed JSON, non-commit targets
   (`tree`/`blob`), tag-object SHAs treated as commits, cycles, excessive
   nesting and any commit mismatch against `GITHUB_SHA` fail closed.
-- **Owner-side tag ruleset prerequisite (defense in depth):** As a
-  complementary control to runtime verification, repository owners must
-  configure a GitHub **tag ruleset** covering release tags (`v*`) that blocks
-  unauthorized tag updates, deletion and replacement. This ruleset is an owner
-  prerequisite and is **not** automatically created or verified as active by
-  automation.
-- **Deployment policy API qualification status:** `tools/release_approvals.py`
-  enforces fail-closed `type == "tag"` validation on every entry returned by
-  `environments/beta-release/deployment-branch-policies` (never inferring `tag`
-  from missing `type` or pattern names such as `v*`). Because GitHub's REST
-  API documentation omits `type` in list/get examples and the repository's
-  protected `beta-release` environment is not yet configured, capturing and
-  qualifying a sanitized live deployment-policy payload remains an explicit
-  pre-release blocker tracked under `#3`.
+- **Recommended owner-side tag ruleset (defense in depth):** As a
+  complementary control to runtime verification, repository owners are
+  encouraged to configure a GitHub **tag ruleset** covering release tags (`v*`)
+  that blocks unauthorized tag updates, deletion and replacement. This ruleset
+  is an owner-side setting and is **not** automatically created or verified as
+  active by automation.
 
 ## SDK candidate evidence (#265)
 

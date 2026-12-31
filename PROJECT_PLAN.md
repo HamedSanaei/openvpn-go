@@ -2,7 +2,7 @@
 
 This is the working entry point for the new independent OpenVPN client library.
 
-- **Status** · M6 engineering checks and M7 candidate integration passed. Independent review and release approval are pending.
+- **Status** · M6 engineering checks and M7 integration/release automation passed; no independent third-party security audit or production certification is claimed.
 - **Module** · `github.com/hamedsanaei/openvpn-go`
 - **License** · [MIT](LICENSE)
 - **SPDX-License-Identifier** · MIT
@@ -35,4 +35,4 @@ control interoperability. The [M3 exit checks](docs/MILESTONES.md#m3--data-chann
 tunnel traffic and rekey. The [M4 exit checks](docs/MILESTONES.md#m4--profile-parser-and-configuration)
 record profile parsing and connection evidence. The [M5 exit checks](docs/MILESTONES.md#m5--failover-reconnect-and-observability)
 record failover, reconnect and observability evidence. The [M6 results](docs/HARDENING.md)
-and [M7 release policy](docs/RELEASE.md) record verification and the remaining independent sign-offs.
+and [M7 release policy](docs/RELEASE.md) record automated release verification and remaining limitations.

@@ -23,10 +23,12 @@
   and config preservation, plus `systemd` unit templates and Windows SCM
   service helper (`packaging/`). [Install guide](docs/INSTALL.md)
 - Generalized SemVer release pipeline (`tools/build-release.sh`,
-  `tools/check_release_files.py`, `.github/workflows/release.yml`) producing
-  reproducible Linux/Darwin `.tar.gz` and Windows `.zip` archives, attested
-  installers, exact manifest validation and version-specific changelog notes
-  while retaining `#3` independent approval gates.
+  `tools/check_release_files.py`, `tools/verify_release_tag.py`,
+  `.github/workflows/release.yml`) producing reproducible Linux/Darwin
+  `.tar.gz` and Windows `.zip` archives, attested installers, exact manifest
+  validation, 3-checkpoint tag-to-commit verification and version-specific
+  changelog notes with explicit maintainer `workflow_dispatch` publication
+  (removing the former `#3` manual two-reviewer approval gate under `#304`).
 - Experimental multi-client TCP and UDP server with bounded admission,
   address pools, account policy, session accounting, opt-in UDP float and
   a [Linux TUN example](examples/server/README.md).

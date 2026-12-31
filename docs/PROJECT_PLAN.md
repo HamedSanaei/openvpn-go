@@ -134,7 +134,9 @@ exchanges IP traffic with the pinned peer. M4 validates OVPN profiles and
 their file references and preserves each remote's connection settings.
 M5 adds cancellable fallback and reconnect with redacted lifecycle
 statistics. M6 records platform, interoperability and security evidence.
-M7 connects the Linux host tunnel to the stock Xray outbound. The beta
-release requires the independent security, provenance and license reviews.
+M7 connects the Linux host tunnel to the stock Xray outbound. Release
+publication uses automated candidate verification (exact tag-to-commit binding,
+reproducible builds, `SHA256SUMS`, SBOM and SLSA provenance) plus explicit
+maintainer dispatch; no independent third-party security audit is claimed.
 [Hardening evidence](HARDENING.md) · [Release policy](RELEASE.md)
 [Delivery gates](MILESTONES.md) · [Engineering work](TASKS.md)
