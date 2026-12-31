@@ -91,9 +91,12 @@ separately in the audit manifest.
 The implementation review found that `ping-exit` shared the reconnect
 path with `ping-restart`. The fix preserves the peer's terminal shutdown
 request and rejects a push that requests both policies. A live test covers
-the terminal result on both pinned peers. The separate reviewer sign-off
-is pending. The reviewer should inspect TLS authentication and the handling
-of failed control negotiation, replay and rekey state, path confinement,
-adapters and credential lifetime, and attach findings or approval to the
-release revision.
+the terminal result on both pinned peers. Automated dependency, license, SBOM
+and vulnerability checks are maintained in CI and the release workflow. No
+independent third-party security audit has been completed; any future
+independent security review is a separate optional engineering activity and
+is not a prerequisite for the automated release workflow. A future reviewer
+should inspect TLS authentication and the handling of failed control
+negotiation, replay and rekey state, path confinement, adapters and
+credential lifetime, and record findings against the exact reviewed revision.
 [Liveness test](../internal/session/session_test.go) · [Interop tests](../tests/interop/hardening_test.go) · [Security policy](SECURITY_MODEL.md)

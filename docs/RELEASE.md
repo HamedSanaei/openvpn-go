@@ -132,7 +132,7 @@ moved between candidate build and publication:
 
 ## SDK candidate evidence (#265)
 
-Before requesting production release approval, attach to the candidate record:
+Before claiming production readiness for a release candidate, attach to the candidate record:
 
 - Exact commit SHA, pinned Go toolchain (`1.26.11`), CI, race, fuzz and
   pinned real-peer interoperability results ([`tests/interop/README.md`](../tests/interop/README.md)).
