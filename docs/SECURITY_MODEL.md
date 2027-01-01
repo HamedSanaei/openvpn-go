@@ -1,10 +1,16 @@
 # Security model and acceptance gates
 
 This model covers the M0 client scope and documents additional boundaries
-for the experimental native server. Tests in M1–M7 provide client
-implementation evidence. Independent review remains a release gate.
-Use the [audit plan](INDEPENDENT_AUDIT_PLAN.md) and explicitly record the
-roles and adapters reviewed at the candidate revision.
+for the experimental native server. Automated CI, hardening and
+release-integrity checks (including exact tag-to-commit verification,
+reproducible builds, `SHA256SUMS`, SPDX SBOM and SLSA provenance) remain
+mandatory in the release workflow ([Release policy](RELEASE.md)). The former
+issue `#3` manual two-reviewer GitHub Environment approval gate was removed
+under `#304` and is no longer required to publish a release. No independent
+third-party security audit has been completed; any future external security
+audit is a separate optional engineering activity guided by the
+[audit plan](INDEPENDENT_AUDIT_PLAN.md) that must explicitly record the
+roles, adapters and exact commit reviewed.
 [Scope decision](adr/0006-m0-governance-and-scope.md) · [Acceptance criteria](TEST_STRATEGY.md)
 
 ## Assets and assumptions
@@ -255,5 +261,6 @@ and test captures follow the same redaction requirements.
 - [x] **M3** Independent exporter and packet vectors pass. Replay tests reject forged high IDs. Generation tests verify bounded overlap, expiry and rollover with fresh keys. [Data tests](../internal/data/channel_test.go) · [Live rekey evidence](COMPATIBILITY_MATRIX.md#evidence-records)
 - [x] **M4** Tests verify malformed profile diagnostics, unsafe file rejection, limit boundaries, and rejection of compression, insecure verification and unapproved ciphers. [Profile parser tests](../profile/parse_test.go) · [TLS identity tests](../internal/tlscontrol/identity_test.go) · [M4 evidence](MILESTONES.md#m4--profile-parser-and-configuration)
 - [x] **M5** Mixed-endpoint tests verify SNI, identity and token isolation. Retry tests cover terminal security failures, cancellation, bounded redacted events and joining workers on shutdown. [Interop tests](../tests/interop/failover_test.go) · [Lifecycle tests](../client/retry_test.go)
-- [ ] **M6** Fuzz, race, dependency, license and SBOM checks passed. The independent security review remains a release gate. [Hardening evidence](HARDENING.md)
+- [x] **M6 (automated checks)** Fuzz, race, dependency, license and SBOM checks pass. [Hardening evidence](HARDENING.md)
+- [ ] **M6 (optional external audit)** Independent third-party security audit has not been performed; this is an optional future engineering activity and is not required by the automated release workflow. [Audit plan](INDEPENDENT_AUDIT_PLAN.md)
 - [x] **M7** The stock Xray integration exercises TCP and UDP through OpenVPN, reconnect, bounded shutdown and interface-bind failure. [Boundary](adr/0007-xray-linux-egress.md) · [Interop test](../tests/interop/xray_test.go)

@@ -65,8 +65,8 @@ jobs:
         run: go vet ./...
       - name: Test live peer evidence checks
         run: python3 -m unittest discover -s tools -p test_check_interop.py
-      - name: Test release approval checks
-        run: python3 -m unittest discover -s tools -p test_release_approvals.py
+      - name: Test release tag verification checks
+        run: python3 -m unittest discover -s tools -p test_release_tag.py
       - name: Test release packaging and installer checks
         run: |
           python3 -m unittest discover -s tools -p test_release_packaging.py

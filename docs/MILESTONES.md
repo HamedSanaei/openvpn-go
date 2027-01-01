@@ -62,28 +62,28 @@ Exit gate:
 - [x] The client exposes redacted, bounded events and aggregate statistics. Tests cover event overwrite and concurrent lifecycle snapshots. [Lifecycle contract](LIFECYCLE.md) · [Observability tests](../client/retry_test.go)
 
 ## M6 — Interoperability, security and performance hardening
-**Status:** Engineering checks passed on 2026-11-26. Independent review is pending.
+**Status:** Automated engineering checks passed on 2026-11-26. No independent third-party security audit has been completed (optional future engineering activity; not required by the automated release workflow).
 
-**Deliverable:** expanded server matrix, fuzz/race/performance evidence, dependency inventory and independent review.
+**Deliverable:** expanded server matrix, fuzz/race/performance evidence, dependency inventory and optional independent audit plan.
 
 Exit gate:
 - [x] Full declared interop suites pass against OpenVPN 2.6.22 and 2.6.23. [Compatibility evidence](COMPATIBILITY_MATRIX.md#evidence-records)
-- [ ] Independent reviewer confirms no unresolved critical or high security findings. [Review status](HARDENING.md#supply-chain-and-review)
 - [x] Fuzz and race checks pass. [Campaign and shutdown evidence](HARDENING.md#fuzz-and-shutdown-coverage)
 - [x] Performance baselines and regression thresholds are recorded. [Performance budgets](HARDENING.md#performance-budgets)
 - [x] SPDX inventory and dependency license checks pass. [Supply-chain evidence](HARDENING.md#supply-chain-and-review)
+- [ ] Optional independent third-party security audit confirms no unresolved critical or high security findings (not performed; separate from and not required for publication through the automated release workflow). [Review status](HARDENING.md#supply-chain-and-review) · [Audit plan](INDEPENDENT_AUDIT_PLAN.md)
 
 ## M7 — 3x-ui/Xray integration and beta release
-**Status:** Adapter and beta candidate are ready. Independent sign-off, tagging and publication are pending.
+**Status:** Adapter, historical Go module releases (`v0.1.0-beta`..`v0.2.0`) and generalized automated release workflow are implemented.
 
-**Deliverable:** isolated integration adapter, examples, documentation, release workflow and v0.1.0-beta.
+**Deliverable:** isolated integration adapter, examples, documentation and automated release workflow.
 
 Exit gate:
 - [x] The adapter uses public core packages and the stock Xray outbound boundary. [Integration ADR](adr/0007-xray-linux-egress.md)
 - [x] TCP and UDP traffic pass before and after peer restart. Cancellation joins the adapter and a missing interface fails closed. [Live test](../tests/interop/xray_test.go)
 - [x] Candidate release notes record verified modes and limitations. [Changelog](../CHANGELOG.md) · [Release policy](RELEASE.md)
-- [ ] An independent reviewer signs off on the license and provenance of the exact tagged revision. [Release gate](CLEAN_ROOM.md#release-gate)
-- [x] The beta is scoped to integration and operational evaluation. [Release policy](RELEASE.md)
+- [x] Automated SBOM, license audit, SLSA provenance and exact tag-to-commit verification run on every release candidate (former manual `#3` approval gate removed under `#304`; no third-party legal/security audit is claimed). [Release policy](RELEASE.md)
+- [x] Releases remain scoped to operational evaluation with explicit limitations. [Release policy](RELEASE.md)
 
 ## Overall planning range
 

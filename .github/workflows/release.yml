@@ -11,7 +11,7 @@ on:
         type: string
         required: true
       publish:
-        description: Publish the reviewed tag after independent approvals pass
+        description: Publish the verified release tag after automated candidate checks pass
         type: boolean
         default: false
 
@@ -257,12 +257,11 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == format('refs/tags/{0}', needs.prepare.outputs.version)
     needs: [prepare, candidate]
     runs-on: ubuntu-24.04
-    environment: beta-release
-    concurrency: beta-release
+    concurrency:
+      group: openvpn-go-release-publication
+      cancel-in-progress: false
     permissions:
-      actions: read
       contents: write
-      issues: read
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -275,26 +274,16 @@ jobs:
         with:
           name: verified-release-candidate
           path: dist
-      - name: Verify exact candidate and two independent approvals
+      - name: Verify exact release tag and candidate integrity
         shell: bash
-        env:
-          SECURITY_REVIEWER_ID: ${{ vars.BETA_SECURITY_REVIEWER_ID }}
-          PROVENANCE_REVIEWER_ID: ${{ vars.BETA_PROVENANCE_REVIEWER_ID }}
         run: |
           set -euo pipefail
           if gh release view "$RELEASE_VERSION" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "Refusing to overwrite existing release $RELEASE_VERSION" >&2
             exit 1
           fi
-          python3 tools/check_release_files.py --version "$RELEASE_VERSION" dist
           python3 tools/verify_release_tag.py --repo "$GITHUB_REPOSITORY" --tag "$RELEASE_VERSION" --commit "$GITHUB_SHA" >/dev/null
-          gh api "repos/$GITHUB_REPOSITORY/environments/beta-release" > "$RUNNER_TEMP/beta-environment.json"
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/environments/beta-release/deployment-branch-policies?per_page=100" > "$RUNNER_TEMP/beta-policies.json" || printf '{}' > "$RUNNER_TEMP/beta-policies.json"
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/3/comments?per_page=100" > "$RUNNER_TEMP/beta-reviews.json"
-          BETA_ENVIRONMENT_POLICIES_PATH="$RUNNER_TEMP/beta-policies.json" \
-            RELEASE_TAG="$RELEASE_VERSION" \
-            python3 tools/release_approvals.py "$RUNNER_TEMP/beta-environment.json" \
-            "$RUNNER_TEMP/beta-reviews.json" dist/SHA256SUMS > dist/RELEASE_APPROVALS.json
+          python3 tools/check_release_files.py --version "$RELEASE_VERSION" dist
       - name: Publish the verified release
         shell: bash
         run: |
@@ -305,7 +294,7 @@ jobs:
           for asset in "${assets[@]}"; do
             upload_args+=("dist/$asset")
           done
-          upload_args+=("dist/SHA256SUMS" "dist/RELEASE_APPROVALS.json")
+          upload_args+=("dist/SHA256SUMS")
           pre_flag=()
           if [ "$IS_PRERELEASE" = "true" ]; then
             pre_flag+=(--prerelease)

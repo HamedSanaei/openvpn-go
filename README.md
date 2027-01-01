@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/HamedSanaei/openvpn-go/actions/workflows/ci.yml/badge.svg)](https://github.com/HamedSanaei/openvpn-go/actions/workflows/ci.yml)
 [![Go Reference](https://pkg.go.dev/badge/github.com/hamedsanaei/openvpn-go.svg)](https://pkg.go.dev/github.com/hamedsanaei/openvpn-go)
+[![GitHub Release](https://img.shields.io/github/v/release/HamedSanaei/openvpn-go)](https://github.com/HamedSanaei/openvpn-go/releases)
 [![Go version](https://img.shields.io/badge/go-1.26.11-00ADD8.svg)](https://go.dev/dl/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
@@ -10,14 +11,17 @@ multi-client server — usable both as an **embeddable Go SDK** (zero CGO,
 OpenSSL or external OpenVPN daemon) and as a **standalone Linux and Windows
 CLI** (`openvpn-go`).
 
-> **Release status** — The protocol core, profile inspector, Linux Xray
-> adapter and standalone CLI are in pre-1.0 operational evaluation.
-> Independent security and provenance release approvals ([#3](https://github.com/HamedSanaei/openvpn-go/issues/3))
-> and production capacity qualification ([#263](https://github.com/HamedSanaei/openvpn-go/issues/263),
-> [#265](https://github.com/HamedSanaei/openvpn-go/issues/265)) remain open.
-> The project does not claim production certification or capacity figures.
+> **Release status** — The project is in pre-1.0 operational evaluation.
+> The latest published Go module release on `proxy.golang.org` and GitHub
+> Releases is **`v0.2.0`** (client/profile SDK only; no standalone CLI binary
+> assets). The experimental `server/` package, standalone `openvpn-go` CLI and
+> Windows/Linux installers are on `main` and will ship in the next tagged
+> SemVer release. No independent external security audit, production
+> certification or sustained server capacity figures
+> ([#263](https://github.com/HamedSanaei/openvpn-go/issues/263),
+> [#265](https://github.com/HamedSanaei/openvpn-go/issues/265)) are claimed.
 
-[Install](docs/INSTALL.md) · [Quick Start](docs/QUICKSTART.md) · [CLI Reference](docs/CLI.md) · [Compatibility Matrix](docs/COMPATIBILITY_MATRIX.md) · [Migration Guide](docs/MIGRATION.md)
+[Install](docs/INSTALL.md) · [Quick Start](docs/QUICKSTART.md) · [CLI Reference](docs/CLI.md) · [Compatibility Matrix](docs/COMPATIBILITY_MATRIX.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Issues](https://github.com/HamedSanaei/openvpn-go/issues)
 
 ## Platform & role support
 
@@ -30,9 +34,16 @@ CLI** (`openvpn-go`).
 
 ## Install standalone binaries
 
-Download a verified release artifact (no Go toolchain or external OpenVPN
-daemon needed on the target host). Replace `VERSION` and `EXPECTED_SHA256`
-with the exact values published in the GitHub Release summary, or use
+> **Availability note:** Standalone `openvpn-go` release archives and
+> `install.sh` / `install.ps1` ship starting with the next SemVer release built
+> from the generalized release workflow (`v0.2.0` is a Go-module-only release
+> without standalone CLI artifacts). Until that tag is published, build the CLI
+> from `main` with Go `1.26.11`: `CGO_ENABLED=0 go build ./cmd/openvpn-go`.
+
+For releases published through the generalized pipeline, download a verified
+release artifact (no Go toolchain or external OpenVPN daemon needed on the
+target host). Replace `VERSION` and `EXPECTED_SHA256` with the exact values
+published in the GitHub Release summary, or use
 [offline/manual archive installation](docs/INSTALL.md).
 
 **Linux (amd64 / arm64):**
@@ -81,7 +92,12 @@ Windows SCM (`service.ps1`, `Start-Service`/`Stop-Service`), see
 ## Embeddable Go SDK
 
 Canonical module path: `github.com/hamedsanaei/openvpn-go` (pure Go,
-`CGO_ENABLED=0`, no dependency on CLI, installers or OS networking).
+`CGO_ENABLED=0`, no dependency on CLI, installers or OS networking). Latest
+published module tag on `proxy.golang.org` and `pkg.go.dev`: `v0.2.0` (client
+and profile packages). The `server/` package and `cmd/openvpn-go` live on
+`main` and await the next public SemVer tag for tagged `pkg.go.dev` indexing.
+The nested `integrations/netstack` module is versioned separately and remains
+untagged.
 
 ```sh
 go get github.com/hamedsanaei/openvpn-go

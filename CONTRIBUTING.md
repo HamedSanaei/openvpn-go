@@ -86,6 +86,6 @@ Community behavior is governed by [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 
 External contributors must sign off each commit with `git commit --signoff` under the project's MIT contribution policy. Maintainers verify the sign-off and the provenance disclosure during review. The sign-off represents the contributor's certification that they have the right to submit the contribution. [Developer Certificate of Origin 1.1](https://developercertificate.org/)
 
-Independent security, license and provenance reviews refer to the exact
-candidate revision. Retain the review record with the release evidence.
-[Release policy](docs/RELEASE.md)
+Release candidates are built and verified through the automated release
+workflow (exact tag-to-commit binding, reproducible archives, `SHA256SUMS`,
+SPDX SBOM and SLSA provenance attestations). [Release policy](docs/RELEASE.md)

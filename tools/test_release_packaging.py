@@ -13,6 +13,7 @@ import unittest
 import zipfile
 
 from check_release_files import (
+    check_candidate,
     check_release_candidate,
     expected_release_assets,
     extract_release_notes,
@@ -231,6 +232,37 @@ class ReleasePackagingTest(unittest.TestCase):
                 extract_release_notes(cl, "v0.4.0")
             cand_notes = extract_release_notes(cl, "v0.4.0-rc.1", allow_unreleased=True)
             self.assertIn("Draft change", cand_notes)
+
+
+    def test_exact_reviewed_files_legacy_candidate(self):
+        with TemporaryDirectory() as name:
+            root = Path(name)
+            assets = [f"openvpn-go-v0.1.0-beta-{target}.tar.gz" for target in
+                      ("darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64")]
+            assets.append("sbom.spdx.json")
+            for item in assets:
+                (root / item).write_bytes(item.encode())
+            lines = [f"{hashlib.sha256(item.encode()).hexdigest()}  {item}\n" for item in assets]
+            manifest = root / "SHA256SUMS"
+            manifest.write_bytes("".join(lines).encode())
+            check_candidate(root)
+            extra = root / "unexpected.tar.gz"
+            extra.touch()
+            with self.assertRaises(ValueError):
+                check_candidate(root)
+            extra.unlink()
+            for bad in (lines[:-1], lines[1:], lines + lines[:1], lines[::-1]):
+                manifest.write_bytes("".join(bad).encode())
+                with self.assertRaises(ValueError):
+                    check_candidate(root)
+            candidate = root / assets[0]
+            manifest.write_bytes("".join(lines).encode())
+            candidate.write_bytes(b"changed")
+            with self.assertRaises(ValueError):
+                check_candidate(root)
+            candidate.unlink()
+            with self.assertRaises(ValueError):
+                check_candidate(root)
 
 
 if __name__ == "__main__":

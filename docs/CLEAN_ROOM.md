@@ -55,9 +55,12 @@ Describe the project as a spec-driven independent implementation. If a formal se
 - Record protocol decisions in docs/adr/.
 - Review license compatibility before accepting any dependency or fixture.
 
-## Release gate
+## Optional provenance review checklist
 
-Before the first public release, an independent reviewer must verify:
+When an optional independent provenance review is conducted (distinct from
+the automated release verification workflow in [RELEASE.md](RELEASE.md), which
+no longer enforces the removed `#3` manual approval gate), the reviewer should
+verify:
 - no inherited legacy source or test code is present;
 - all source files have known provenance;
 - dependency and generated-code licenses are compatible;

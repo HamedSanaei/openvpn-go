@@ -1,12 +1,12 @@
 # Product plan: OpenVPN Go
 
-- **Project status** · M6 and M7 engineering work verified, independent review pending
+- **Project status** · M6 and M7 engineering work and automated release verification implemented; no independent third-party security audit is claimed
 - **Project name** · OpenVPN Go
 - **Module** · `github.com/hamedsanaei/openvpn-go`
 - **Target** · An independently implemented, modular OpenVPN client library in Go
 - **Primary integration** · A Linux 3x-ui/Xray egress adapter
 - **License** · [MIT](../LICENSE)
-- **Release target** · v0.1.0-beta after interoperability and security gates pass
+- **Release target** · Historical initial milestone `v0.1.0-beta` (subsequently published alongside `v0.1.1` and `v0.2.0`); future SemVer releases follow [docs/RELEASE.md](RELEASE.md)
 
 ## 1. Product vision
 
@@ -134,7 +134,9 @@ exchanges IP traffic with the pinned peer. M4 validates OVPN profiles and
 their file references and preserves each remote's connection settings.
 M5 adds cancellable fallback and reconnect with redacted lifecycle
 statistics. M6 records platform, interoperability and security evidence.
-M7 connects the Linux host tunnel to the stock Xray outbound. The beta
-release requires the independent security, provenance and license reviews.
+M7 connects the Linux host tunnel to the stock Xray outbound. Release
+publication uses automated candidate verification (exact tag-to-commit binding,
+reproducible builds, `SHA256SUMS`, SBOM and SLSA provenance) plus explicit
+maintainer dispatch; no independent third-party security audit is claimed.
 [Hardening evidence](HARDENING.md) · [Release policy](RELEASE.md)
 [Delivery gates](MILESTONES.md) · [Engineering work](TASKS.md)

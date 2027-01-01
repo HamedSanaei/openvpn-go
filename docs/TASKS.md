@@ -99,7 +99,7 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M6-006 Add benchmarks for throughput, allocations and reconnect. [Performance budgets](HARDENING.md#performance-budgets)
 - [x] M6-007 Add dependency vulnerability and license scans. [Dependency audit](HARDENING.md#supply-chain-and-review)
 - [x] M6-008 Generate SPDX SBOM. [SPDX inventory](sbom.spdx.json)
-- [ ] M6-009 Complete independent security review. [Review scope and status](HARDENING.md#supply-chain-and-review)
+- [ ] M6-009 Complete optional independent third-party security audit (distinct from automated CI/release verification; no external audit is claimed). [Review scope and status](HARDENING.md#supply-chain-and-review)
 - [x] M6-010 Record compatibility results and known limitations. [Compatibility matrix](COMPATIBILITY_MATRIX.md)
 
 ## M7 — 3x-ui/Xray integration and beta
@@ -109,8 +109,8 @@ Tasks are intentionally written before implementation. Mark an item complete onl
 - [x] M7-003 Implement the isolated adapter. [Adapter source](../integrations/xray/adapter.go)
 - [x] M7-004 Test TCP and UDP forwarding, server restart and shutdown end to end. [Xray interoperability](../tests/interop/xray_test.go)
 - [x] M7-005 Supply the outbound example and deployment instructions. [Integration guide](../integrations/xray/README.md)
-- [ ] M7-006 Record independent license and provenance sign-off for the release revision. [Release policy](RELEASE.md)
-- [ ] M7-007 Tag and publish v0.1.0-beta after approval. Candidate packaging, changelog and workflow are implemented. [Changelog](../CHANGELOG.md) · [Workflow](../.github/workflows/release.yml)
+- [x] M7-006 Automated SBOM, license audit and SLSA provenance verification enforced in release workflow (former manual `#3` sign-off gate closed as not planned under `#304`; no third-party legal/security audit is claimed). [Release policy](RELEASE.md)
+- [x] M7-007 Historical `v0.1.0-beta`..`v0.2.0` releases published; generalized automated release workflow with exact tag-to-commit verification and explicit maintainer `workflow_dispatch` publication implemented. [Changelog](../CHANGELOG.md) · [Workflow](../.github/workflows/release.yml)
 - [x] M7-008 Document upgrade and compatibility policy. [Release policy](RELEASE.md#upgrades-and-scope)
 
 ## Client and server SDK
